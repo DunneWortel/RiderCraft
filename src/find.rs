@@ -10,12 +10,16 @@ use std::{
     },
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui_kit::{SharedString, component::input::Position};
-use regex::{Regex, RegexBuilder};
+use lsp_types::{Range as Place, TextEdit};
+use regex::{Captures, Regex, RegexBuilder};
 use ropey::Rope;
 
-use crate::{csharp::floor, document};
+use crate::{
+    csharp::{Edits, floor},
+    document,
+};
 
 pub const MAX_MATCHES: usize = 5_000;
 /// Files above this are data rather than something to read.
@@ -112,6 +116,90 @@ pub fn find(files: &[(PathBuf, Option<Rope>)], pattern: &Regex, stop: &AtomicBoo
     Found { list, files, more, skipped: skipped.into_inner() }
 }
 
+/// What to put in place of each match.
+#[derive(Clone, Debug)]
+pub struct Replacement {
+    pub text: String,
+    /// `$1`, `${name}` and `$&` stand for what was found, as in .NET.
+    pub groups: bool,
+}
+
+impl Replacement {
+    fn of(&self, found: &Captures) -> String {
+        let mut out = String::new();
+        let mut rest = self.text.as_str();
+        while let Some(at) = rest.find('$').filter(|_| self.groups) {
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let braced = rest.strip_prefix('{').and_then(|rest| rest.split_once('}'));
+            let numbered = |name: &str| name.parse().ok().filter(|index| *index < found.len());
+            let (group, after) = if let Some(after) = rest.strip_prefix('$') {
+                (Some("$"), after)
+            } else if let Some(after) = rest.strip_prefix('&') {
+                (found.get(0).map(|group| group.as_str()), after)
+            } else if let Some((name, after)) = braced {
+                let known = found.name(name).map(|group| group.as_str());
+                (known.or_else(|| Some(found.get(numbered(name)?).map_or("", |g| g.as_str()))), after)
+            } else {
+                let index = numbered(&rest[..digits]);
+                (index.map(|index| found.get(index).map_or("", |g| g.as_str())), &rest[digits..])
+            };
+            // What names no group means itself.
+            match group {
+                Some(group) => (out.push_str(group), rest = after).1,
+                None => out.push('$'),
+            }
+        }
+        out + rest
+    }
+}
+
+/// The edits that replace exactly the matches in `list`, which `find` gave
+/// for the same pattern. `open` are the texts of the open files.
+pub fn replace(
+    list: &[Match],
+    open: &[(PathBuf, Rope)],
+    pattern: &Regex,
+    with: &Replacement,
+) -> Result<Edits> {
+    let mut edits = Edits::default();
+    for listed in list.chunk_by(|a, b| a.path == b.path) {
+        let path = &listed[0].path;
+        let text = match open.iter().find(|(open, _)| open == path) {
+            Some((_, text)) => Some(text.to_string()),
+            None => read(path).ok().flatten(),
+        };
+        let text = text.with_context(|| format!("could not read {}", path.display()))?;
+        ensure!(
+            matches(path, &text, pattern) == listed,
+            "{} changed after the search",
+            path.file_name().unwrap_or_default().display()
+        );
+        let mut changes = Vec::new();
+        for (number, line) in lines(&text) {
+            for found in pattern.captures_iter(line) {
+                let hit = found.get(0).expect("the match itself");
+                let new = with.of(&found);
+                if hit.is_empty() || new == hit.as_str() {
+                    continue;
+                }
+                let at = |byte| Position::new(number, line[..byte].encode_utf16().count() as u32);
+                changes.push(TextEdit::new(Place::new(at(hit.start()), at(hit.end())), new));
+            }
+        }
+        if !changes.is_empty() {
+            edits.files.push((path.clone(), changes));
+        }
+    }
+    Ok(edits)
+}
+
+fn lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    let lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line));
+    (0..).zip(lines)
+}
+
 /// `None` for what is not text or no longer there.
 fn read(path: &Path) -> Result<Option<String>, ()> {
     let bytes = std::fs::metadata(path).and_then(|about| {
@@ -126,15 +214,14 @@ fn read(path: &Path) -> Result<Option<String>, ()> {
 
 fn matches(path: &Path, text: &str, pattern: &Regex) -> Vec<Match> {
     let mut found = Vec::new();
-    for (number, line) in text.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for (number, line) in lines(text) {
         // A pattern like `x*` also matches nothing at all, everywhere.
         for hit in pattern.find_iter(line).filter(|hit| !hit.is_empty()) {
             let column = line[..hit.start()].encode_utf16().count();
             let (line, hit) = shown(line, hit.range());
             found.push(Match {
                 path: path.to_path_buf(),
-                at: Position::new(number as u32, column as u32),
+                at: Position::new(number, column as u32),
                 line: line.into(),
                 hit,
             });
@@ -176,6 +263,19 @@ mod tests {
 
     fn query(text: &str) -> Query {
         Query { text: text.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn groups_are_filled_in_like_in_dotnet() {
+        let replaced = |pattern: &str, with: &str, groups| {
+            let pattern = Regex::new(pattern).unwrap();
+            Replacement { text: with.into(), groups }.of(&pattern.captures("ab").unwrap())
+        };
+        assert_eq!(replaced("(a)(b)", "$2$1x$&", true), "baxab");
+        assert_eq!(replaced("(?<first>a)(b)", "${first}1${2}2", true), "a1b2");
+        assert_eq!(replaced("(a)(x)?", "[$2]$$1", true), "[]$1");
+        assert_eq!(replaced("(a)", "$7 ${no} $ $x", true), "$7 ${no} $ $x");
+        assert_eq!(replaced("(a)", "$1", false), "$1");
     }
 
     #[test]

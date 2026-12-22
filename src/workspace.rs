@@ -47,7 +47,9 @@ mod hint;
 mod tests;
 
 use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
-use find::{Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, match_list};
+use find::{
+    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
+};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
@@ -57,10 +59,11 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 11] = [
+    let keys: [(&str, Box<dyn Action>); 12] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
+        ("secondary-shift-h", Box::new(ReplaceInFiles)),
         ("secondary-p", Box::new(ParameterInfo)),
         ("secondary-s", Box::new(Save)),
         ("secondary-shift-s", Box::new(SaveAll)),
@@ -96,6 +99,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextSignature, hint),
         KeyBinding::new("up", PreviousSignature, hint),
         KeyBinding::new("escape", HideHint, hint),
+        KeyBinding::new("alt-a", ReplaceAll, find),
         KeyBinding::new("down", NextMatch, find),
         KeyBinding::new("up", PreviousMatch, find),
         KeyBinding::new("escape", LeaveFind, find),
@@ -1272,6 +1276,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::search))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::replace_in_files))
+            .on_action(cx.listener(Self::replace_all))
             .on_action(cx.listener(Self::next_match))
             .on_action(cx.listener(Self::previous_match))
             .on_action(cx.listener(Self::leave_find))

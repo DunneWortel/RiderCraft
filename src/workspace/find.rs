@@ -11,30 +11,35 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, FontWeight, HighlightStyle, ScrollStrategy, SharedString, StyledText,
+    Context, Entity, FontWeight, HighlightStyle, PromptButton, PromptLevel, ScrollStrategy, SharedString, StyledText,
     Subscription, Task, UniformList, UniformListScrollHandle, Window, actions, div, px,
     uniform_list,
 };
 
-use super::{Panel, Workspace};
+use super::{Panel, Workspace, code::Report};
 use crate::{
-    find::{self, Found, MAX_MATCHES, Match, Query},
+    find::{self, Found, MAX_MATCHES, Match, Query, Replacement},
     search,
 };
 
-actions!([FindInFiles, NextMatch, PreviousMatch, LeaveFind]);
+actions!([FindInFiles, ReplaceInFiles, ReplaceAll, NextMatch, PreviousMatch, LeaveFind]);
 
 /// How long typing has to pause before the files are read.
 const DELAY: Duration = Duration::from_millis(200);
 
 pub struct Find {
     pub input: Entity<InputState>,
+    /// What to put in place of the matches, and whether that is shown.
+    with: Entity<InputState>,
+    replacing: bool,
+    /// Not every match is in the list.
+    more: bool,
     /// What was last searched for.
     query: Query,
     pub list: Rc<Vec<Match>>,
@@ -45,6 +50,7 @@ pub struct Find {
     /// Enter was pressed before the search was done.
     open_first: bool,
     _task: Task<()>,
+    _asking: Task<()>,
     _events: Subscription,
 }
 
@@ -70,6 +76,9 @@ impl Find {
         });
         Self {
             input,
+            with: cx.new(|cx| InputState::new(window, cx).placeholder("Replace with")),
+            replacing: false,
+            more: false,
             query: Query::default(),
             list: Rc::default(),
             selected: 0,
@@ -78,8 +87,19 @@ impl Find {
             searching: false,
             open_first: false,
             _task: Task::ready(()),
+            _asking: Task::ready(()),
             _events: events,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_regex(&mut self) {
+        self.query.regex = true;
+    }
+
+    #[cfg(test)]
+    pub fn set_replacement(&mut self, text: &str, window: &mut Window, cx: &mut Context<Workspace>) {
+        self.with.update(cx, |input, cx| input.set_value(text.to_string(), window, cx));
     }
 
     /// Forgets what was found.
@@ -99,6 +119,19 @@ impl Find {
 
 impl Workspace {
     pub(super) fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find(false, window, cx);
+    }
+
+    pub(super) fn replace_in_files(
+        &mut self,
+        _: &ReplaceInFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_find(true, window, cx);
+    }
+
+    fn show_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -107,6 +140,7 @@ impl Workspace {
             editor.text().slice(editor.selected_range()).to_string()
         });
         self.panel = Some(Panel::Find);
+        self.find.replacing = replacing;
         self.find.input.update(cx, |input, cx| {
             if let Some(text) = selected.filter(|text| !text.is_empty() && !text.contains('\n')) {
                 input.set_value(text, window, cx);
@@ -116,6 +150,68 @@ impl Workspace {
         });
         // Also with the same text: the files may have changed.
         self.find_text(Duration::ZERO, window, cx);
+    }
+
+    /// After files were changed.
+    pub(super) fn find_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.list.is_empty() {
+            self.find_text(Duration::ZERO, window, cx);
+        }
+    }
+
+    /// Asks before replacing: only open files can undo it.
+    pub(super) fn replace_all(&mut self, _: &ReplaceAll, window: &mut Window, cx: &mut Context<Self>) {
+        let find = &self.find;
+        if !find.replacing || find.searching || find.list.is_empty() || window.has_active_dialog(cx) {
+            return;
+        }
+        if find.more {
+            return self.set_status("Too many matches to replace at once: narrow the search", cx);
+        }
+        let Ok(pattern) = find.query.pattern() else { return };
+        let list = find.list.clone();
+        let with = Replacement { text: find.with.read(cx).value().to_string(), groups: find.query.regex };
+        let count = count(list.len(), "match", "es");
+        let files = self::count(list.chunk_by(|a, b| a.path == b.path).count(), "file", "s");
+        let question = if with.text.is_empty() {
+            format!("Remove {count} in {files}?")
+        } else {
+            format!("Replace {count} in {files} with “{}”?", with.text)
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some("Files that are not open are changed on disk, without undo."),
+            &[PromptButton::ok("Replace"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        self.find._asking = cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| this.replace(&list, pattern, with, &count, window, cx))
+                    .ok();
+            }
+        });
+    }
+
+    fn replace(
+        &mut self,
+        list: &[Match],
+        pattern: regex::Regex,
+        with: Replacement,
+        count: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (list, open) = (list.to_vec(), self.texts(cx));
+        let edits = cx.background_spawn(async move {
+            find::replace(&list, &open, &pattern, &with).map(|edits| Some(edits).filter(|e| !e.files.is_empty()))
+        });
+        let report = Report {
+            done: format!("Replaced {count}"),
+            failed: "Nothing was replaced",
+            refused: "The matches are like that already".into(),
+        };
+        self.carry_out(edits, report, window, cx);
     }
 
     /// Searches after `delay`, in place of any search that still runs.
@@ -162,6 +258,7 @@ impl Workspace {
             let found = found.await;
             this.update_in(cx, |this, window, cx| {
                 let summary = summary(&found);
+                this.find.more = found.more;
                 this.find.show(Rc::new(found.list), summary);
                 if std::mem::take(&mut this.find.open_first) {
                     this.open_match(0, window, cx);
@@ -214,8 +311,24 @@ impl Workspace {
             )
         };
         let Query { case, word, regex, .. } = self.find.query;
-        div()
-            .key_context("Find")
+        let replace = self.find.replacing.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .child(div().w(px(360.)).child(Input::new(&self.find.with).small()))
+                .child(
+                    Button::new("replace-all")
+                        .small()
+                        .label("Replace All")
+                        .tooltip("Replace every match (Alt+A)")
+                        .disabled(self.find.searching || self.find.list.is_empty())
+                        .on_click(cx.listener(|this, _, w, cx| this.replace_all(&ReplaceAll, w, cx))),
+                )
+        });
+        let row = div()
             .flex()
             .items_center()
             .gap_1()
@@ -233,23 +346,25 @@ impl Workspace {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(self.find.summary.clone()),
-            )
+            );
+        div().key_context("Find").child(row).children(replace)
     }
 }
 
+fn count(number: usize, what: &str, plural: &str) -> String {
+    format!("{number} {what}{}", if number == 1 { "" } else { plural })
+}
+
 fn summary(found: &Found) -> String {
-    let s = |count| if count == 1 { "" } else { "s" };
-    let (count, files) = (found.list.len(), found.files);
-    let es = if count == 1 { "" } else { "es" };
     let mut text = if found.more {
         format!("More than {MAX_MATCHES} matches, not all are listed")
-    } else if count == 0 {
+    } else if found.list.is_empty() {
         "Nothing found".into()
     } else {
-        format!("{count} match{es} in {files} file{}", s(files))
+        format!("{} in {}", count(found.list.len(), "match", "es"), count(found.files, "file", "s"))
     };
     if found.skipped > 0 {
-        text += &format!(", {} file{} not searched", found.skipped, s(found.skipped));
+        text += &format!(", {} not searched", count(found.skipped, "file", "s"));
     }
     text
 }

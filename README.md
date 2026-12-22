@@ -22,6 +22,7 @@ your own copy.
 | --- | --- |
 | Ctrl+T | Search everywhere: types, members and files |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
+| Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |
 | Alt+Enter | Fixes and refactorings for the cursor or selection |
 | Ctrl+P, Ctrl+Shift+Space | Parameter info; Up and Down choose an overload |
 | F12 | Go to definition |

@@ -60,10 +60,10 @@ struct Rewrite {
 }
 
 /// What the status bar says about a change.
-struct Report {
-    done: String,
-    failed: &'static str,
-    refused: String,
+pub(super) struct Report {
+    pub done: String,
+    pub failed: &'static str,
+    pub refused: String,
 }
 
 impl Workspace {
@@ -277,8 +277,8 @@ impl Workspace {
         self.carry_out(answer, report, window, cx);
     }
 
-    /// Changes what the server answers, unless a file changes before that.
-    fn carry_out(
+    /// Makes the changes in `answer`, unless a file changes before it is there.
+    pub(super) fn carry_out(
         &mut self,
         answer: impl Future<Output = Result<Option<Edits>>> + 'static,
         report: Report,
@@ -389,6 +389,7 @@ impl Workspace {
             }
             let status = if failed.is_empty() { done } else { format!("Could not change {failed}") };
             this.set_status(status, cx);
+            this.find_again(window, cx);
             if created {
                 this.refresh(window, cx);
             }

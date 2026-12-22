@@ -22,7 +22,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Rename | Whole solution; no conflict warning, does not rename the file | test, server |
 | Format file | Yes | test, server |
 | Find in files | Case, whole words, regular expressions; no file mask | test |
-| Replace in files | Missing | |
+| Replace in files | All matches at once, with .NET groups; not one by one | test |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | test, server |
 | Parameter info | Yes | test, server |
 | Go to implementation, file structure | Yes | test, server |

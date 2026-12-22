@@ -649,6 +649,47 @@ fn text_is_found_in_all_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn matches_are_replaced_in_all_files(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Models/User.cs", "class User;\r\n// 😀 two of two\r\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_keystrokes("secondary-shift-h");
+    cx.simulate_input("t(w)o");
+    this.update_in(cx, |this, window, cx| {
+        this.find.set_regex();
+        this.find.set_replacement("$1$1", window, cx);
+    });
+    cx.simulate_input(" ?");
+    wait_for_matches(cx);
+    assert_eq!(matches(&this, cx).len(), 3);
+
+    // Another program is first: what is replaced has to be what is listed.
+    sample.write("App/Models/User.cs", "class User;\r\n// two\r\n");
+    cx.simulate_keystrokes("alt-a");
+    cx.simulate_prompt_answer("Replace");
+    cx.run_until_parked();
+    assert_eq!(status(&this, cx), "Nothing was replaced: User.cs changed after the search");
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
+
+    sample.write("App/Models/User.cs", "class User;\r\n// 😀 two of two\r\n");
+    cx.simulate_keystrokes("secondary-shift-h");
+    wait_for_matches(cx);
+    cx.simulate_keystrokes("alt-a");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
+    cx.simulate_keystrokes("alt-a");
+    cx.simulate_prompt_answer("Replace");
+    wait_for_matches(cx);
+    assert_eq!(status(&this, cx), "Replaced 3 matches in 2 files");
+    assert_eq!(sample.read("App/Models/User.cs"), "class User;\r\n// 😀 wwof ww\r\n");
+    assert_eq!(sample.read("App/Program.cs"), "one\nww\nthree\n");
+    // The list is searched again.
+    assert_eq!(matches(&this, cx), Vec::<String>::new());
+}
+
+#[gpui_kit::test]
 fn enter_waits_for_the_search(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);
