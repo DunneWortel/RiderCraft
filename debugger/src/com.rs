@@ -13,7 +13,8 @@ pub struct Failed(pub i32);
 
 pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 pub const E_POINTER: i32 = 0x8000_4003_u32 as i32;
-pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+/// A change added the field, and the program has not used it in this object.
+pub const NEW_FIELD: i32 = 0x8013_1342_u32 as i32;
 
 impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -25,6 +26,7 @@ impl fmt::Display for Failed {
             0x8013_1309 | 0x8013_130A => "there is no code for this method",
             0x8013_1313 | 0x8013_1C23 => "the thread is not at a place where code can be run",
             0x8013_131A => "the static member is not available yet",
+            0x8013_1342 => "the program has not used the new field yet",
             0x8013_134F => "the value is no longer valid",
             0x8013_1C26 => "code cannot be run from optimized code",
             code => return write!(f, "the .NET runtime refused (0x{code:08x})"),

@@ -28,6 +28,71 @@ public static class Edited
             Console.WriteLine($"slow {slow}"); // @end
         }
     }
+
+    static int turns;
+
+    static bool Done()
+    {
+        turns++;
+        return false; // @done
+    }
+
+    public static void Again()
+    {
+        Console.WriteLine("ready");
+        while (!Done())
+        {
+            Thread.Sleep(1);
+        }
+        Outside(3); // @again
+        Console.WriteLine("left"); // @left
+    }
+
+    static void Outside(int n)
+    {
+        string text = "outside";
+        Inside(n); // @call
+        Console.WriteLine(text); // @back
+    }
+
+    static void Inside(int n)
+    {
+        int one = n; // @one
+        Console.WriteLine("gone"); // @gone
+        Console.WriteLine(one); // @kept
+    }
+
+    static T Pick<T>(T one, T other, bool first)
+    {
+        return first ? one : other;
+    }
+
+    static async Task<string> Wait(TaskCompletionSource<int> until)
+    {
+        string text = "before ";
+        int got = await until.Task;
+        text += got; // @woke
+        return text;
+    }
+
+    public static async Task Busy()
+    {
+        var source = new TaskCompletionSource<int>();
+        var waits = Wait(source);
+        int from = 1;
+        Func<int, int> plus = n =>
+        {
+            int sum = n + from; // @lambda
+            return sum;
+        };
+        int first = 0; // @first
+        int second = plus(1); // @plus
+        Console.WriteLine(Pick("one", "other", true)); // @second
+        source.SetResult(5);
+        Console.WriteLine(await waits + second); // @last
+        Console.WriteLine(await Wait(source));
+        Console.WriteLine(plus(2));
+    }
 }
 
 public class Holder

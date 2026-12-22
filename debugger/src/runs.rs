@@ -59,7 +59,7 @@ impl Engine {
         let mut callers = Vec::new();
         let mut waiting = 0;
         let mut chain = None;
-        for frame in &frames[1.min(frames.len())..] {
+        for frame in frames.iter().skip(1) {
             if let Some(spot) = self.can_wait(frame) {
                 callers.push((spot, Some(frame.clone())));
                 continue;
@@ -83,13 +83,11 @@ impl Engine {
             }
             break;
         }
-        let on_stack = callers.len().min(frames.len() - 1);
         // Frames that wait are no longer anywhere on the stack.
-        let physical = frames[1..].iter().take_while(|frame| self.can_wait(frame).is_some()).count();
+        let physical = frames.iter().skip(1).take_while(|frame| self.can_wait(frame).is_some()).count();
         let depth = physical + waiting;
         let place = |frame: &com::Frame| frame.range().ok().map(|(_, end)| (thread, end));
         let run = Run { at: frames.first().and_then(place), chain: chain.clone(), depth };
-        debug_assert!(physical <= on_stack);
         let callers = callers.into_iter().enumerate().filter_map(|(index, (spot, frame))| {
             let frame = frame?;
             let at = if index < physical { place(&frame) } else { None };

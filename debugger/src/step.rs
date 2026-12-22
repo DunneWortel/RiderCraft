@@ -5,9 +5,7 @@ use anyhow::{Context as _, Result};
 use crate::{
     com::{self, Interface as _},
     engine::{Engine, NEWEST, Spot},
-    metadata::row_of,
     runs::Run,
-    units::{Ty, made},
     values::{Kind, Val},
 };
 
@@ -500,16 +498,6 @@ impl Engine {
         let method = methods.first().context("no notification")?;
         let spot = Spot { unit: method.unit, method: method.token, version: NEWEST, offset: 0, point: None };
         self.trap(&spot, 0, What::Completed)
-    }
-
-    /// Whether a type was made for a method that waits or yields.
-    pub fn is_machine(&self, ty: &Ty) -> bool {
-        let Ty::Class { unit, token, .. } = ty else {
-            return false;
-        };
-        let meta = self.units.meta(*unit);
-        let name = meta.string(crate::metadata::table::TYPE_DEF, row_of(*token), 1);
-        made::split(name).is_some_and(|(_, rest)| rest.starts_with("d__"))
     }
 }
 

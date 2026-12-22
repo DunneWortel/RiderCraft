@@ -904,24 +904,6 @@ impl<'a> Image<'a> {
         symbols
     }
 
-    /// A method's instructions.
-    pub fn body(&self, metadata: &Metadata, method: u32) -> &'a [u8] {
-        self.whole_body(metadata, method).1
-    }
-
-    /// The signature of a method's local variables.
-    pub fn locals<'m>(&self, metadata: &'m Metadata, method: u32) -> &'m [u8] {
-        let mut reader = Reader(self.whole_body(metadata, method).0);
-        if reader.u8() & 3 == 2 {
-            return &[];
-        }
-        reader.bytes(7);
-        match reader.u32() {
-            0 => &[],
-            of => metadata.blob(STANDALONE_SIG, row_of(of), 0),
-        }
-    }
-
     /// A method's body with its header, and the instructions in it.
     pub fn whole_body(&self, metadata: &Metadata, method: u32) -> (&'a [u8], &'a [u8]) {
         let address = metadata.cell(METHOD, row_of(method), 0);

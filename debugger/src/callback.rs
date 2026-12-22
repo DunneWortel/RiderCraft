@@ -30,7 +30,6 @@ pub enum Callback {
         thread: Thread,
         kind: u32,
         frame: Option<Frame>,
-        offset: u32,
     },
     Evaluated {
         failed: bool,
@@ -192,10 +191,9 @@ unsafe extern "system" fn remapped(this: Raw, _: Raw, thread: Raw, _: Raw) -> i3
     unsafe { send::<1>(this, lent(thread).map(Callback::Remapped)) }
 }
 
-unsafe extern "system" fn exception(this: Raw, _: Raw, thread: Raw, frame: Raw, offset: u32, kind: i32, _: u32) -> i32 {
+unsafe extern "system" fn exception(this: Raw, _: Raw, thread: Raw, frame: Raw, _: u32, kind: i32, _: u32) -> i32 {
     unsafe {
-        let what =
-            || Ok(Callback::Exception { thread: lent(thread)?, kind: kind as u32, frame: lent(frame).ok(), offset });
+        let what = || Ok(Callback::Exception { thread: lent(thread)?, kind: kind as u32, frame: lent(frame).ok() });
         send::<1>(this, what())
     }
 }

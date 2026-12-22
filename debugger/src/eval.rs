@@ -8,7 +8,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::{
     engine::Engine,
-    metadata::{Reader, Sig, row_of, table::TYPE_DEF},
+    metadata::{Reader, Sig},
     number,
     pdb::Import,
     scene::{FrameRef, Scene},
@@ -75,7 +75,7 @@ fn expression(tree: &tree_sitter::Tree) -> Option<Node<'_>> {
     while node.kind() != "variable_declarator" {
         node = node.named_child(node.named_child_count().checked_sub(1)? as u32)?;
     }
-    node.child(node.child_count().checked_sub(1)? as u32)
+    node.child(node.child_count().checked_sub(1)?)
 }
 
 fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
@@ -1190,10 +1190,10 @@ impl<'e> Eval<'e> {
     fn index(&mut self, of: Val, subscript: Node) -> Result<Val> {
         ensure!(!of.is_null(), "System.NullReferenceException: there is nothing in null");
         let args = named(subscript);
-        if let Some(only) = args.first().and_then(|arg| named(*arg).last().copied()) {
-            if only.kind() == "range_expression" {
-                return self.slice(of, only);
-            }
+        if let Some(only) = args.first().and_then(|arg| named(*arg).last().copied())
+            && only.kind() == "range_expression"
+        {
+            return self.slice(of, only);
         }
         let at = args.iter().map(|arg| self.position(&of, *named(*arg).last().context("no index")?));
         let at = at.collect::<Result<Vec<Val>>>()?;

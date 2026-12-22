@@ -240,7 +240,15 @@ impl Engine {
     }
 
     pub fn again(&self, place: &Rc<Place>) -> Result<Val> {
-        let mut val = self.read(&self.fetch(place)?)?;
+        let mut val = match (self.fetch(place), &**place) {
+            (Ok(value), _) => self.read(&value)?,
+            (Err(error), Place::Field { field, .. } | Place::Static(field))
+                if error.downcast_ref() == Some(&com::Failed(com::NEW_FIELD)) =>
+            {
+                self.zero(&field.ty)
+            }
+            (Err(error), _) => return Err(error),
+        };
         // An interface or a base class says less than the value itself, but
         // for a null it is all there is.
         if val.is_null() {
@@ -251,6 +259,20 @@ impl Engine {
         }
         val.place = Some(place.clone());
         Ok(val)
+    }
+
+    /// What a field holds before anything is put in it.
+    fn zero(&self, ty: &Ty) -> Val {
+        let kind = match ty {
+            Ty::Prim(BOOL..=R8 | INTPTR | UINTPTR) | Ty::Pointer(_) | Ty::Function => Kind::Bits(0),
+            _ if self.units.is_enum(ty) => Kind::Bits(0),
+            _ if ty.is_value() => {
+                let fields = self.units.fields(ty).into_iter().filter(|field| !field.is_static());
+                Kind::Struct(Rc::new(fields.map(|field| (field.clone(), self.zero(&field.ty))).collect()))
+            }
+            _ => Kind::Null,
+        };
+        Val::new(ty.clone(), kind)
     }
 
     fn fetch(&self, place: &Place) -> Result<com::Value> {
@@ -716,7 +738,8 @@ impl Engine {
 pub fn constant(kind: u8, value: &[u8], ty: Ty) -> Val {
     match kind {
         STRING => {
-            let text: Vec<u16> = value.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+            let text: Vec<u16> =
+                value.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
             Val::new(ty, Kind::Text(text.into(), None))
         }
         0x12 => Val::new(ty, Kind::Null),

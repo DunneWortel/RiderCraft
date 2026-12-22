@@ -541,13 +541,14 @@ struct Copy {
 }
 
 impl Copy {
-    fn new(net: Net) -> (Self, PathBuf) {
-        let sources = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("Edit{net:?}/src"));
+    fn new(net: Net, name: &str) -> (Self, PathBuf) {
+        let name = format!("{name}{net:?}");
+        let sources = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name).join("src");
         std::fs::create_dir_all(&sources).unwrap();
         for file in ["App.csproj", "Program.cs", "Edited.cs"] {
             std::fs::copy(Path::new(SOURCES).join(file), sources.join(file)).unwrap();
         }
-        let program = build(&sources, net, &format!("Edit{net:?}"));
+        let program = build(&sources, net, &name);
         (Self { net, sources, count: 0 }, program)
     }
 
@@ -584,6 +585,15 @@ impl Copy {
 }
 
 impl Session {
+    fn start_copy(copy: &Copy, program: PathBuf, scenario: &str, marks: &[&str]) -> Self {
+        let mut session = Self::new();
+        session.ask("launch", json!({ "program": program, "args": [scenario] }));
+        session.mark(copy, marks);
+        session.ask("setExceptionBreakpoints", json!({ "filters": ["user-unhandled"] }));
+        session.ask("configurationDone", json!({}));
+        session
+    }
+
     fn reload(&mut self, copy: &mut Copy, edits: &[(&str, &str)]) -> Result<(u64, u64), String> {
         let assembly = copy.change(edits);
         let body = self.try_ask("hotReload", json!({ "assemblies": [assembly] }))?;
@@ -601,12 +611,8 @@ impl Session {
 #[ignore]
 fn code_changes_while_the_program_runs() {
     each(&ALL, |net| {
-        let (mut copy, program) = Copy::new(net);
-        let mut s = Session::new();
-        s.ask("launch", json!({ "program": program, "args": ["edit"] }));
-        s.mark(&copy, &["got"]);
-        s.ask("setExceptionBreakpoints", json!({ "filters": ["user-unhandled"] }));
-        s.ask("configurationDone", json!({}));
+        let (mut copy, program) = Copy::new(net, "Edit");
+        let mut s = Session::start_copy(&copy, program, "edit", &["got"]);
         assert_eq!(s.stop(), "breakpoint got");
         assert_eq!(s.eval("got"), "10");
 
@@ -625,7 +631,7 @@ fn code_changes_while_the_program_runs() {
             "            string text = $\"text {got}\";\n            Console.WriteLine(text); // @text\n            int slow =",
         )];
         assert_eq!(s.reload(&mut copy, &edit), Ok((1, 0)), "{net:?}");
-        s.mark(&copy, &["text"]);
+        s.mark(&copy, &["got", "text"]);
         assert_eq!(place(&s.stack()[0]), "got");
         check!(net, s, "continue" => "breakpoint text");
         assert_eq!(s.eval("text"), "\"text 111\"");
@@ -685,5 +691,90 @@ fn code_changes_while_the_program_runs() {
         s.mark(&copy, &[]);
         assert_eq!(s.go("continue"), "exited 7", "{net:?}");
         assert!(s.output.contains("slow 39"), "{net:?}: {}", s.output);
+    });
+}
+
+#[test]
+#[ignore]
+fn steps_go_on_in_changed_code() {
+    each(&ALL, |net| {
+        let (mut copy, program) = Copy::new(net, "Busy");
+        let mut s = Session::start_copy(&copy, program, "busy", &["first"]);
+        assert_eq!(s.stop(), "breakpoint first");
+        // The method that runs, a lambda, one that waits, and a generic one.
+        let edit = [
+            (
+                "        int first = 0; // @first\n",
+                "        int first = 0; // @first\n        int between = first + 40; // @between\n",
+            ),
+            ("int sum = n + from;", "int sum = n + from + 1000;"),
+            (
+                "        text += got; // @woke\n",
+                "        text += got; // @woke\n        text += \" after \"; // @after\n",
+            ),
+            (
+                "return first ? one : other;",
+                "ReadOnlySpan<int> odd = [1, 3, 5, 7, 9];\n        return first && odd.Length == 4 ? one : other;",
+            ),
+        ];
+        let (changed, _) = s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
+        assert!(changed >= 4, "{net:?}: {changed}");
+        s.mark(&copy, &["lambda"]);
+        assert_eq!(s.eval("source.Task.IsCompleted"), "false", "{net:?}");
+        check!(net, s, "next" => "step between");
+        // The object that keeps the variables is older than this one.
+        assert_eq!(s.eval("between"), "0", "{net:?}");
+        assert!(s.locals().contains(&("between".into(), "0".into())), "{net:?}: {:?}", s.locals());
+        check!(net, s, "next" => "step plus");
+        assert_eq!(s.eval("between"), "40", "{net:?}");
+        check!(net, s, "next" => "breakpoint lambda", "stepOut" => "step plus", "next" => "step second");
+        assert_eq!(s.eval("second"), "1002", "{net:?}");
+        check!(net, s, "continue" => "breakpoint lambda", "continue" => "exited 7");
+        // The one that was waiting in the old code goes on in the new.
+        let lines: Vec<_> = s.output.lines().collect();
+        assert_eq!(lines, ["other", "before 5 after 1002", "before 5 after ", "1003", "done"], "{net:?}");
+    });
+}
+
+#[test]
+#[ignore]
+fn a_running_program_and_waiting_callers_change() {
+    each(&ALL, |net| {
+        let (mut copy, program) = Copy::new(net, "Again");
+        let mut s = Session::start_copy(&copy, program, "again", &["gone"]);
+        while !s.output.contains("ready") {
+            s.event(&["output"]);
+        }
+        let assembly = copy.change(&[("return false; // @done", "return turns > 5; // @done")]);
+        s.ask("hotReload", json!({ "assemblies": [assembly] }));
+        assert_eq!(s.stop(), "breakpoint gone", "{net:?}");
+        // The line it is at goes away, and so does one in the caller.
+        let edit = [
+            ("        Console.WriteLine(\"gone\"); // @gone\n", ""),
+            (
+                "        string text = \"outside\";\n",
+                "        string text = \"outside\";\n        text += \" more\";\n",
+            ),
+            ("Console.WriteLine(text); // @back", "Console.WriteLine(text + n); // @back"),
+            (
+                "        Console.WriteLine(\"left\"); // @left\n",
+                "        int turn = 9;\n        Console.WriteLine($\"left {turn}\"); // @left\n",
+            ),
+        ];
+        assert_eq!(s.reload(&mut copy, &edit), Ok((3, 0)), "{net:?}");
+        s.mark(&copy, &["back", "left"]);
+        let lines: Vec<u64> = s.stack().iter().take(3).map(|frame| frame["line"].as_u64().unwrap()).collect();
+        assert_eq!(lines, [copy.line("kept"), copy.line("call"), copy.line("again")], "{net:?}");
+        s.go("next");
+        assert!(s.output.trim_end().ends_with("\n3") && !s.output.contains("gone"), "{net:?}: {}", s.output);
+        let mut nexts = || {
+            s.go("next");
+            s.stack()[0]["line"].as_u64().unwrap()
+        };
+        let (call, back, again, left) = (copy.line("call"), copy.line("back"), copy.line("again"), copy.line("left"));
+        assert_eq!([(); 6].map(|_| nexts()), [call, back, back + 1, again, left - 1, left], "{net:?}");
+        s.mark(&copy, &[]);
+        assert_eq!(s.go("continue"), "exited 7", "{net:?}");
+        assert!(s.output.contains("outside3") && s.output.contains("left 9"), "{net:?}: {}", s.output);
     });
 }

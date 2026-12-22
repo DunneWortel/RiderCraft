@@ -62,7 +62,7 @@ impl HitRule {
             Self::AtMost(n) => hits <= n,
             Self::AtLeast(n) => hits >= n,
             Self::More(n) => hits > n,
-            Self::Multiple(n) => hits % n == 0,
+            Self::Multiple(n) => hits.is_multiple_of(n),
         }
     }
 }

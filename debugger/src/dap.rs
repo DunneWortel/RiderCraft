@@ -1,7 +1,7 @@
 //! The Debug Adapter Protocol: requests in, answers and events out.
 
 use std::{
-    io::{BufRead, BufReader, Read as _, Write as _},
+    io::{BufRead, BufReader, Write as _},
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc,
@@ -263,12 +263,22 @@ impl Engine {
                 let path = ask["source"]["path"].as_str().context("no file")?;
                 let thread = self.focus.context("the program is running")?.0;
                 let spot = self.spot(&self.frame(thread, 0)?)?;
-                let pdb = self.units.all[spot.unit].symbols(&spot).context("no symbols")?;
-                let found = places(pdb, Path::new(path), line).into_iter().filter(|(method, _)| *method == spot.method);
+                let unit = &self.units.all[spot.unit];
+                let (now, here) = (unit.pdb.as_deref().context("no symbols")?, unit.symbols(&spot));
+                let found = places(now, Path::new(path), line).into_iter().filter(|(method, _)| *method == spot.method);
+                // The thread may still be in code from before an edit.
+                let found = found.flat_map(|(method, point)| {
+                    let before = here.into_iter().flat_map(move |pdb| pdb.points(method));
+                    let spot = &spot;
+                    before.filter_map(move |old| {
+                        let moved = unit.moved(&Spot { offset: old.offset, ..spot.clone() });
+                        (moved == Some(point.offset)).then_some(crate::pdb::Point { offset: old.offset, ..point })
+                    })
+                });
                 let frame = self.frame(thread, 0)?.cast::<com::IlFrame>()?;
                 let found: Vec<Value> = found
-                    .filter(|(_, point)| frame.can_set_ip(point.offset).is_ok())
-                    .map(|(_, p)| json!({ "id": p.offset, "label": format!("Line {}", p.line), "line": p.line }))
+                    .filter(|point| frame.can_set_ip(point.offset).is_ok())
+                    .map(|p| json!({ "id": p.offset, "label": format!("Line {}", p.line), "line": p.line }))
                     .collect();
                 ensure!(!found.is_empty(), "the program cannot jump there from here");
                 Ok(json!({ "targets": found }))
@@ -407,10 +417,7 @@ impl Engine {
             if let Some(spot) = spot {
                 shown["name"] = self.frame_name(&spot).into();
                 shown["moduleId"] = spot.unit.into();
-                let pdb = self.units.all[spot.unit].symbols(&spot);
-                if let Some(point) = spot.point
-                    && let Some(path) = pdb.and_then(|pdb| pdb.document(point.document))
-                {
+                if let Some((path, point)) = self.units.all[spot.unit].shown(&spot) {
                     let name = path.to_string_lossy();
                     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
                     shown["source"] = json!({ "name": name, "path": path });

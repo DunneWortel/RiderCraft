@@ -13,8 +13,8 @@ use crate::{
     body::{self, Header},
     com::{self, Interface as _},
     engine::Spot,
-    metadata::{Image, Metadata, Reader, Sig, Signature, row_of, table::*, table_of, token},
-    pdb::Pdb,
+    metadata::{Image, Metadata, Reader, Sig, Signature, row_of, table::*, table_of},
+    pdb::{Pdb, Point},
     reload::{Bodies, Slots, Update},
 };
 
@@ -234,6 +234,18 @@ impl Unit {
 
     pub fn is_old(&self, spot: &Spot) -> bool {
         self.past(spot).is_some()
+    }
+
+    /// The statement a spot is at, in the sources as they are now.
+    pub fn shown(&self, spot: &Spot) -> Option<(&Path, Point)> {
+        let (mut pdb, mut point) = (self.symbols(spot)?, spot.point?);
+        if self.is_old(spot)
+            && let Some(offset) = self.moved(&Spot { offset: point.offset, ..spot.clone() })
+        {
+            pdb = self.pdb.as_deref()?;
+            point = pdb.line_at(spot.method, offset)?;
+        }
+        Some((pdb.document(point.document)?, point))
     }
 
     /// What is known about the code that a spot is in.
@@ -856,11 +868,6 @@ impl Units {
                 Ok(class.parameterized(element, raw.len() as u32, raw.as_ptr())?)
             }
         }
-    }
-
-    /// Finds the unit of a file on disk.
-    pub fn by_path(&self, path: &Path) -> Option<usize> {
-        self.all.iter().rposition(|unit| unit.loaded && same_path(&unit.path, path))
     }
 }
 

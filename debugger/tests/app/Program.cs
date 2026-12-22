@@ -35,7 +35,7 @@ public static class Program
             case "asyncthrow": await Fails(); break;
             case "throw": Throws(args[1]); break;
             case "wait": Wait(); break;
-            case "edit": Edited.Run(); break;
+            case "edit": Edited.Run(); break; case "again": Edited.Again(); break; case "busy": await Edited.Busy(); break;
         }
         Console.WriteLine("done");
         return 7;
