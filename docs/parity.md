@@ -35,7 +35,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Attach to process | .NET programs of this user, the solution's own first; stopping lets the program run on | window, test |
 | Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; not from the editor | window |
 | Dependent breakpoints, remove once hit | Yes; a breakpoint can wait for another once or each time | window, test |
-| Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; no loading of symbols from the modules list | window, test |
+| Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
 | More debugging | Missing: input to the program | |
 | Terminal | Missing | |
 | Git | Missing | |

@@ -30,6 +30,11 @@ was hit, or to remove it after its first stop. While the program is stopped, hov
 value; double-click a value in the Debug panel to change it. The panel also shows the stacks of all
 threads together, memory (the objects on the heap by class, what was added since the last look, and each object), bytes (by address or C#; double-click one to change it), modules and tasks.
 
+Right-click a module to load its symbols. If they are not beside it, RiderCraft downloads them from
+Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks can be listed or drawn
+as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
+Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
+
 Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
 that RiderCraft attached to lets it run on.
 
