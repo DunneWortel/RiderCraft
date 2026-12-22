@@ -163,6 +163,21 @@ impl Buffer {
         async move { Edits::read(&answer.await?["edit"]) }
     }
 
+    /// What implements, overrides or derives from the symbol.
+    pub fn implementations(
+        &self,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Vec<Location>>> + use<> {
+        let answer = self.ask_at("textDocument/implementation", text, offset);
+        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+    }
+
+    /// Everything declared in the file, as nested `DocumentSymbol`s.
+    pub fn members(&self, text: &Rope) -> impl Future<Output = Result<Value>> + use<> {
+        self.ask("textDocument/documentSymbol", text, json!({}))
+    }
+
     /// The signatures of the call around `offset`.
     pub fn signatures(
         &self,
@@ -666,7 +681,7 @@ fn words(
     })
 }
 
-fn to_utf16(text: &Rope, offset: usize) -> Position {
+pub fn to_utf16(text: &Rope, offset: usize) -> Position {
     let at = text.offset_to_point(offset);
     Position::new(at.row as u32, text.slice_line(at.row).byte_to_utf16_idx(at.column) as u32)
 }
@@ -774,7 +789,15 @@ pub fn line_of(text: &Rope, range: lsp_types::Range) -> (String, Range<usize>) {
     let line = text.slice_line(range.start.line as usize);
     let byte = |column: u32| line.utf16_to_byte_idx((column as usize).min(line.len_utf16()));
     let start = byte(range.start.character);
-    let end = if range.end.line == range.start.line { byte(range.end.character) } else { line.len() };
+    let end = match range.end {
+        // Only a place: take the name there.
+        end if end == range.start => {
+            let name = line.slice(start..).chars().take_while(|c| is_word(*c));
+            start + name.map(char::len_utf8).sum::<usize>()
+        }
+        end if end.line == range.start.line => byte(end.character),
+        _ => line.len(),
+    };
     crate::find::shown(&line.to_string(), start..end)
 }
 

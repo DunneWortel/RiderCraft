@@ -46,7 +46,7 @@ mod hint;
 #[cfg(test)]
 mod tests;
 
-use code::{FindUsages, Fixes, FormatFile, Rename, Usages};
+use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
 use find::{Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, match_list};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 
@@ -83,7 +83,9 @@ pub fn bind_keys(cx: &mut App) {
     let hint = Some("Hint > Input");
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
+        KeyBinding::new("ctrl-f12", GoToImplementation, editor),
         KeyBinding::new("shift-f12", FindUsages, editor),
+        KeyBinding::new("alt-\\", FileMembers, editor),
         KeyBinding::new("alt-enter", ToggleCodeActions, editor),
         KeyBinding::new("f2", Rename, editor),
         KeyBinding::new("ctrl-r ctrl-r", Rename, editor),
@@ -356,11 +358,15 @@ impl Workspace {
         let Some(scan) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
+        let client = self.server.clone();
+        let search = cx.new(|cx| Search::new(scan, client, window, cx));
+        self.show_search(search, window, cx);
+    }
+
+    fn show_search(&mut self, search: Entity<Search>, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
-        let client = self.server.clone();
-        let search = cx.new(|cx| Search::new(scan, client, window, cx));
         cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
             window.close_dialog(cx);
             this.open_file(&hit.path, hit.at, window, cx);
@@ -1179,7 +1185,7 @@ impl Workspace {
                     ))
                     .child(tab("show-find", "Find".into(), Panel::Find))
                     .children(self.usages.as_ref().map(|found| {
-                        let label = format!("Usages of {} {}", found.name, found.list.len());
+                        let label = format!("{} {}", found.title, found.list.len());
                         tab("show-usages", label, Panel::Usages)
                     })),
             )
@@ -1270,6 +1276,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_match))
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::go_to_implementation))
+            .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::format_file))

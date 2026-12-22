@@ -339,6 +339,73 @@ fn usages_are_listed_with_their_lines(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn implementations_open_or_are_listed(cx: &mut TestAppContext) {
+    const ASK: &str = "textDocument/implementation";
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    let place = |name, line, column| {
+        json!({ "uri": lsp::uri(&sample.path(name)).unwrap(), "range": range(line, column, column) })
+    };
+    let (itself, two) = (place("App/Program.cs", 0, 0), place("App/Program.cs", 1, 0));
+    let user = place("App/Models/User.cs", 0, 6);
+
+    cx.simulate_keystrokes("end ctrl-f12");
+    server.answer(ASK, json!([itself]), cx);
+    assert_eq!(status(&this, cx), "one has no other implementations");
+
+    cx.simulate_keystrokes("ctrl-f12");
+    server.answer(ASK, json!([itself, two, user]), cx);
+    assert_eq!(status(&this, cx), "2 implementations of one");
+    this.read_with(cx, |this, _| {
+        let found = this.usages.as_ref().unwrap();
+        let shown: Vec<_> = found.list.iter().map(|u| &u.line[u.hit.clone()]).collect();
+        assert_eq!((found.title.as_ref(), shown), ("Implementations of one", vec!["User", "two"]));
+    });
+
+    cx.simulate_keystrokes("ctrl-f12");
+    server.answer(ASK, json!([itself, user]), cx);
+    assert_eq!(text(&this, cx), "class User;\n");
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "class xUser;\n");
+}
+
+#[gpui_kit::test]
+fn members_of_a_file_are_searched(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    let symbol = |name, kind, line, children: Value| {
+        json!({ "name": name, "kind": kind, "children": children,
+            "range": range(line, 0, 5), "selectionRange": range(line, 1, 3) })
+    };
+    let (two, three) = (symbol("Two() : one", 6, 1, json!([])), symbol("three : int", 8, 2, json!([])));
+    let one = symbol("One", 5, 0, json!([two, three]));
+    let answer = json!([symbol("N", 3, 0, json!([one]))]);
+
+    // Enter takes what is around the cursor.
+    cx.simulate_keystrokes("down down alt-\\");
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    server.answer("textDocument/documentSymbol", answer.clone(), cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "one\ntxwo\nthree\n");
+
+    // The type of `Two` is not its name. Typed before the answer.
+    cx.simulate_keystrokes("alt-\\");
+    cx.simulate_input("one");
+    server.answer("textDocument/documentSymbol", answer, cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_input("y");
+    assert_eq!(text(&this, cx), "oyne\ntxwo\nthree\n");
+}
+
+#[gpui_kit::test]
 fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);

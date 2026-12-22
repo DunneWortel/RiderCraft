@@ -122,6 +122,7 @@ impl Client {
                                 "parameterInformation": { "labelOffsetSupport": true },
                                 "activeParameterSupport": true,
                             }},
+                            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "diagnostic": {},
                             "semanticTokens": {
                                 "requests": { "range": true },
@@ -357,6 +358,8 @@ mod tests {
         std::fs::write(dir.join("Bad.cs"), bad).unwrap();
         let call = "class Call {\n/// <summary>Adds.</summary>\n/// <param name=\"a\">The first.</param>\nint Add(int a, params int[] b) => Add(1, 2, 3); int L = \"x\".Substring(1, 2).Length; }\n";
         std::fs::write(dir.join("Call.cs"), call).unwrap();
+        let shape = "namespace N;\ninterface IShape { int Area(); }\nclass Dot : IShape { public int Area() => 0; }\nclass Box<T> : IShape { public int Area() => 1; }\n";
+        std::fs::write(dir.join("Shape.cs"), shape).unwrap();
         futures::executor::block_on(async {
             use crate::csharp::{self, Buffer};
             use futures::StreamExt as _;
@@ -411,6 +414,20 @@ mod tests {
             assert_eq!((found.list.len(), found.selected, found.parameter), (2, 1, 1));
             assert_eq!(found.list[0].parameter(1), None);
             assert_eq!(signatures("class ").await, None);
+
+            let path = dir.join("Shape.cs");
+            let text = ropey::Rope::from_str(shape);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
+            let found = buffer.implementations(&text, shape.find("Area").unwrap()).await.unwrap();
+            let lines: Vec<_> = found.iter().map(|place| csharp::line_of(&text, place.range)).collect();
+            let names: Vec<_> = lines.iter().map(|(line, hit)| &line[hit.clone()]).collect();
+            assert_eq!(names, ["Area", "Area"]);
+            let answer = buffer.members(&text).await.unwrap();
+            let (members, at) = crate::search::members(&answer, &path, lsp_types::Position::new(2, 35));
+            let names: Vec<_> = members.iter().map(|member| member.name.as_ref()).collect();
+            let area = "Area() : int";
+            assert_eq!(names, ["IShape", area, "Dot", area, "Box<T>", area]);
+            assert_eq!(at, Some(3));
 
             let path = dir.join("Bad.cs");
             let text = ropey::Rope::from_str(bad);

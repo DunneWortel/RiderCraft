@@ -25,7 +25,9 @@ your own copy.
 | Alt+Enter | Fixes and refactorings for the cursor or selection |
 | Ctrl+P, Ctrl+Shift+Space | Parameter info; Up and Down choose an overload |
 | F12 | Go to definition |
+| Ctrl+F12 | Go to implementation |
 | Shift+F12 | Find usages |
+| Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | Ctrl+K, Ctrl+D | Format the file |
 

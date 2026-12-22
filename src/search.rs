@@ -1,4 +1,5 @@
-//! Search everywhere: types, members and files in one list.
+//! Search everywhere: types, members and files in one list. Also the members
+//! of one file.
 
 use std::{
     ops::Range,
@@ -6,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Result;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _,
@@ -15,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, FontWeight, HighlightStyle, Hsla, SharedString, StyledText, Task,
-    Window, div,
+    Window, div, rems,
 };
 use serde_json::{Value, json};
 
@@ -39,6 +41,8 @@ pub struct Hit {
     /// Where it is, shown behind the name.
     note: SharedString,
     kind: Kind,
+    /// How far it is nested in others of the list.
+    depth: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +61,10 @@ pub struct Search {
     files: Vec<Hit>,
     client: Option<Client>,
     symbols: Vec<Hit>,
+    /// The symbols are all there are: those of one file.
+    one_file: bool,
+    /// To be selected once it is listed.
+    select: Option<usize>,
     /// What is listed, with the matched parts of each name.
     listed: [Vec<Listed>; 2],
     _ask: Task<()>,
@@ -73,8 +81,47 @@ impl Search {
             files: files(scan),
             client,
             symbols: Vec::new(),
+            one_file: false,
+            select: None,
             listed: Default::default(),
             _ask: Task::ready(()),
+        }
+    }
+
+    /// Lists what is in the file at `path`, with what is around `cursor`
+    /// selected.
+    pub fn in_file(
+        path: PathBuf,
+        cursor: Position,
+        answer: impl Future<Output = Result<Value>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        state.update(cx, |state, cx| state.set_loading(true, window, cx));
+        let _ask = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                match answer {
+                    Ok(answer) => (this.symbols, this.select) = members(&answer, &path, cursor),
+                    Err(error) => log::warn!("listing the members of {}: {error:#}", path.display()),
+                }
+                this.state.update(cx, |state, cx| state.set_loading(false, window, cx));
+                let typed = this.state.read(cx).query(cx);
+                this.list(typed.trim());
+                cx.notify();
+            })
+            .ok();
+        });
+        Self {
+            state,
+            files: Vec::new(),
+            client: None,
+            symbols: Vec::new(),
+            one_file: true,
+            select: None,
+            listed: Default::default(),
+            _ask,
         }
     }
 
@@ -86,6 +133,9 @@ impl Search {
         let typed = typed.trim().to_string();
         self.list(&typed);
         cx.notify();
+        if self.one_file {
+            return;
+        }
         let client = self.client.clone().filter(|_| !typed.is_empty());
         let state = self.state.clone();
         state.update(cx, |state, cx| state.set_loading(client.is_some(), window, cx));
@@ -112,7 +162,12 @@ impl Search {
 
     /// Earlier symbols that still fit stay listed until the server answers.
     fn list(&mut self, typed: &str) {
-        self.listed = if typed.is_empty() {
+        self.listed = if self.one_file {
+            if !typed.is_empty() {
+                self.select = None;
+            }
+            [rank_members(typed, &self.symbols), Vec::new()]
+        } else if typed.is_empty() {
             Default::default()
         } else {
             [rank_symbols(typed, &self.symbols), rank_files(typed, &self.files)]
@@ -127,7 +182,17 @@ impl Search {
 }
 
 impl Render for Search {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(row) = self.select.take() {
+            // The palette knows its items after this frame.
+            let state = self.state.clone();
+            window.defer(cx, move |window, cx| {
+                state.update(cx, |state, cx| {
+                    state.set_selected_index(Some(IndexPath::new(row)), window, cx);
+                });
+            });
+        }
+        let one_file = self.one_file;
         let quiet = cx.theme().muted_foreground;
         let marked = cx.theme().primary;
         let [symbols, files] = &self.listed;
@@ -138,17 +203,19 @@ impl Render for Search {
         Command::new(&self.state)
             .filterable(false)
             .bordered(false)
-            .placeholder(if self.client.is_some() {
+            .placeholder(if one_file {
+                "Search this file"
+            } else if self.client.is_some() {
                 "Search types, members and files"
             } else {
                 "Search files (C# support is not ready yet)"
             })
             // Both groups are always there, so that a late answer about
             // symbols leaves a selected file selected.
-            .group(group("Types and members", symbols))
-            .group(group("Files", files))
+            .group(group(if one_file { "In this file" } else { "Types and members" }, symbols))
+            .when(!one_file, |list| list.group(group("Files", files)))
             .empty(move |_, _, _| {
-                div().py_4().text_center().text_color(quiet).when(typed, |e| e.child("Nothing found"))
+                div().py_4().text_center().text_color(quiet).when(typed || one_file, |e| e.child("Nothing found"))
             })
             .on_query({
                 let this = cx.entity().downgrade();
@@ -187,6 +254,7 @@ fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
             .items_center()
             .gap_2()
             .whitespace_nowrap()
+            .pl(rems(hit.depth as f32))
             .child(Icon::new(icon.clone()).small().text_color(quiet))
             .child(div().flex_none().child(name))
             .child(div().min_w_0().truncate().text_color(quiet).child(hit.note.clone()))
@@ -222,6 +290,7 @@ fn files(scan: &Scan) -> Vec<Hit> {
             path,
             at: None,
             kind: Kind::File,
+            depth: 0,
         })
         .collect()
 }
@@ -251,15 +320,76 @@ pub fn symbols(answer: &Value) -> Vec<Hit> {
                 note: holder.map(|holder| format!("{holder}, {file}")).unwrap_or(file).into(),
                 path,
                 at: Some(at),
-                // The numbers are LSP's SymbolKind.
-                kind: match symbol["kind"].as_u64()? {
-                    5 | 10 | 11 | 23 => Kind::Type,
-                    6 | 9 | 12 => Kind::Method,
-                    _ => Kind::Member,
-                },
+                kind: kind(&symbol["kind"]),
+                depth: 0,
             })
         })
         .collect()
+}
+
+/// From the numbers of LSP's `SymbolKind`.
+fn kind(number: &Value) -> Kind {
+    match number.as_u64() {
+        Some(5 | 10 | 11 | 23) => Kind::Type,
+        Some(6 | 9 | 12 | 25) => Kind::Method,
+        _ => Kind::Member,
+    }
+}
+
+/// Reads the answer to `textDocument/documentSymbol`, without the namespaces,
+/// and finds the innermost member around `cursor`.
+pub fn members(answer: &Value, path: &Path, cursor: Position) -> (Vec<Hit>, Option<usize>) {
+    fn collect(symbols: &Value, holder: &str, depth: usize, add: &mut impl FnMut(&Value, &str, usize)) {
+        for symbol in symbols.as_array().into_iter().flatten() {
+            if symbol["kind"] == 3 {
+                collect(&symbol["children"], holder, depth, add);
+            } else {
+                add(symbol, holder, depth);
+                let name = symbol["name"].as_str().unwrap_or_default();
+                collect(&symbol["children"], name, depth + 1, add);
+            }
+        }
+    }
+    let (mut hits, mut around) = (Vec::new(), None);
+    let range = |value: &Value| serde_json::from_value::<lsp_types::Range>(value.clone()).ok();
+    collect(answer, "", 0, &mut |symbol, holder, depth| {
+        let (Some(name), Some(at)) = (symbol["name"].as_str(), range(&symbol["selectionRange"])) else {
+            return;
+        };
+        // What is inside comes after what it is in.
+        if range(&symbol["range"]).is_some_and(|range| range.start <= cursor && cursor <= range.end) {
+            around = Some(hits.len());
+        }
+        hits.push(Hit {
+            name: name.to_string().into(),
+            path: path.to_path_buf(),
+            at: Some(at.start),
+            note: holder.to_string().into(),
+            kind: kind(&symbol["kind"]),
+            depth,
+        });
+    });
+    (hits, around)
+}
+
+/// The whole tree, or the best matches with what they are in.
+fn rank_members(typed: &str, members: &[Hit]) -> Vec<Listed> {
+    if typed.is_empty() {
+        let plain = |hit: &Hit| Hit { note: SharedString::default(), ..hit.clone() };
+        return members.iter().map(|hit| (plain(hit), Vec::new())).collect();
+    }
+    let mut ranked: Vec<_> = members
+        .iter()
+        .filter_map(|hit| {
+            // Not the types behind the name.
+            let name = hit.name.split(['(', '<', '[']).next()?.split(" : ").next()?;
+            let (rank, ranges) = matched(typed, name)?;
+            Some((rank, (Hit { depth: 0, ..hit.clone() }, ranges)))
+        })
+        .collect();
+    // Keeps the order of the file among equals.
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, listed)| listed).collect()
 }
 
 /// The server also takes `Type.Member`; only the last part is in the name.
@@ -306,6 +436,7 @@ mod tests {
             at: None,
             note: folder.to_string().into(),
             kind: Kind::File,
+            depth: 0,
         }
     }
 

@@ -30,13 +30,15 @@ use crate::{
     document,
     find::Match,
     lsp,
+    search::Search,
 };
 
-actions!([FindUsages, Rename, FormatFile]);
+actions!([FindUsages, GoToImplementation, FileMembers, Rename, FormatFile]);
 
-/// The usages of one symbol.
+/// Places that have to do with one symbol.
 pub struct Usages {
-    pub name: SharedString,
+    /// Such as "Usages of Greet".
+    pub title: SharedString,
     pub list: Rc<Vec<Match>>,
 }
 
@@ -88,6 +90,73 @@ impl Workspace {
         place
     }
 
+    /// The texts in the editors, which may not be saved.
+    fn open_texts(&self, cx: &Context<Self>) -> HashMap<PathBuf, Rope> {
+        self.documents.iter().map(|d| (d.path.clone(), d.editor.read(cx).text().clone())).collect()
+    }
+
+    pub(super) fn go_to_implementation(
+        &mut self,
+        _: &GoToImplementation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = self.place(cx) else { return };
+        let name = csharp::name_at(&place.text, place.offset);
+        if name.is_empty() {
+            return self.set_status("Put the cursor on a name to find its implementations", cx);
+        }
+        let answer = place.buffer.implementations(&place.text, place.offset);
+        let open = self.open_texts(cx);
+        let here = self.documents[self.active].path.clone();
+        let cursor = csharp::to_utf16(&place.text, place.offset);
+        self.set_status(format!("Looking for implementations of {name}…"), cx);
+        self._code = cx.spawn_in(window, async move |this, cx| {
+            let found = match answer.await {
+                Ok(found) => Ok(cx.background_spawn(async move { read_usages(found, open) }).await),
+                Err(error) => Err(error),
+            };
+            this.update_in(cx, |this, window, cx| {
+                let mut list = match found {
+                    Ok(list) => list,
+                    Err(error) => {
+                        return this.set_status(format!("Could not find implementations: {error:#}"), cx);
+                    }
+                };
+                // The server also names the symbol itself, if it has a body.
+                list.retain(|found| {
+                    let length = found.line[found.hit.clone()].encode_utf16().count() as u32;
+                    let name = found.at.character..=found.at.character + length;
+                    let under_cursor = found.at.line == cursor.line && name.contains(&cursor.character);
+                    found.path != here || !under_cursor
+                });
+                match list.as_slice() {
+                    [] => this.set_status(format!("{name} has no other implementations"), cx),
+                    [only] => {
+                        this.set_status(format!("The implementation of {name}"), cx);
+                        this.open_file(&only.path, Some(only.at), window, cx);
+                    }
+                    several => {
+                        this.set_status(format!("{} implementations of {name}", several.len()), cx);
+                        let title = format!("Implementations of {name}").into();
+                        this.usages = Some(Rc::new(Usages { title, list: Rc::new(list) }));
+                        this.panel = Some(Panel::Usages);
+                    }
+                }
+            })
+            .ok();
+        });
+    }
+
+    pub(super) fn file_members(&mut self, _: &FileMembers, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(place) = self.place(cx) else { return };
+        let answer = place.buffer.members(&place.text);
+        let path = self.documents[self.active].path.clone();
+        let cursor = csharp::to_utf16(&place.text, place.offset);
+        let search = cx.new(|cx| Search::in_file(path, cursor, answer, window, cx));
+        self.show_search(search, window, cx);
+    }
+
     pub(super) fn find_usages(&mut self, _: &FindUsages, _: &mut Window, cx: &mut Context<Self>) {
         let Some(place) = self.place(cx) else { return };
         let name = csharp::name_at(&place.text, place.offset);
@@ -95,11 +164,7 @@ impl Workspace {
             return self.set_status("Put the cursor on a name to find its usages", cx);
         }
         let answer = place.buffer.usages(&place.text, place.offset);
-        let open: HashMap<PathBuf, Rope> = self
-            .documents
-            .iter()
-            .map(|d| (d.path.clone(), d.editor.read(cx).text().clone()))
-            .collect();
+        let open = self.open_texts(cx);
         self.set_status(format!("Looking for usages of {name}…"), cx);
         self._code = cx.spawn(async move |this, cx| {
             let found = match answer.await {
@@ -111,7 +176,7 @@ impl Workspace {
                     let count = list.len();
                     let s = if count == 1 { "" } else { "s" };
                     this.set_status(format!("{count} usage{s} of {name}"), cx);
-                    this.usages = Some(Rc::new(Usages { name: name.into(), list: Rc::new(list) }));
+                    this.usages = Some(Rc::new(Usages { title: format!("Usages of {name}").into(), list: Rc::new(list) }));
                     this.panel = Some(Panel::Usages);
                 }
                 Err(error) => this.set_status(format!("Could not find usages: {error:#}"), cx),
@@ -524,7 +589,9 @@ fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope
 pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: bool, cx: &App) -> NativeMenu {
     let menu = menu
         .menu_with_disabled("Fix or Refactor…", readonly, Box::new(ToggleCodeActions))
+        .menu("Go to Implementation", Box::new(GoToImplementation))
         .menu("Find Usages", Box::new(FindUsages))
+        .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile));
     default_context_menu(menu, editor.read(cx).context_menu_capabilities())
