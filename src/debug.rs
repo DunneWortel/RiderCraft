@@ -648,7 +648,11 @@ pub fn compile(project: &Path, framework: &str, fresh: &[PathBuf], into: &Path) 
     let done = dotnet::hidden(&mut command).output().context("starting dotnet")?;
     ensure!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
     let files = std::fs::read_dir(into)?.flatten().map(|entry| entry.path());
-    let mut files = files.filter(|path| path.extension().is_some_and(|kind| kind == "dll" || kind == "exe"));
+    // The program that starts a .NET program is there too.
+    let mut files = files.filter(|path| {
+        path.extension().is_some_and(|kind| kind == "dll" || kind == "exe")
+            && path.file_name().is_some_and(|name| name != "apphost.exe")
+    });
     files.next().context("the compiler made nothing")
 }
 
@@ -950,6 +954,7 @@ throw new InvalidOperationException("done for");
         let app = write(
             "App/App.csproj",
             "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType>\
+             <AssemblyName>Run</AssemblyName>\
              <TargetFramework>net11.0</TargetFramework></PropertyGroup><ItemGroup>\
              <ProjectReference Include=\"../Lib/Lib.csproj\" /></ItemGroup></Project>",
         );
