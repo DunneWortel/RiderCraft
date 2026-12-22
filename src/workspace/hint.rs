@@ -63,7 +63,11 @@ impl Workspace {
 
     /// Asks again when the cursor or the text is no longer what the popup is
     /// about.
-    pub(super) fn follow(&mut self, editor: Entity<EditorState>, cx: &mut Context<Self>) {
+    pub(super) fn follow(&mut self, editor: Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let document = self.documents.iter().find(|document| document.editor == editor);
+        if document.and_then(|document| document.buffer.as_ref()).is_some_and(|b| b.follow(editor.read(cx))) {
+            editor.update(cx, |editor, cx| editor.show_completions(window, cx));
+        }
         let Some(hint) = self.hint.as_ref().filter(|hint| hint.editor == editor) else { return };
         let state = editor.read(cx);
         if state.cursor() != hint.cursor || *state.text() != hint.text {

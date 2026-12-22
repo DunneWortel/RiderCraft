@@ -41,6 +41,10 @@ pub struct Buffer {
     version: Cell<i32>,
     sent: RefCell<Rope>,
     completions: Rc<RefCell<Option<Completions>>>,
+    /// Held by each question for a completion menu that is still out.
+    asking: Rc<()>,
+    /// The text and cursor that a completion menu, open or on its way, is for.
+    completing: RefCell<Option<(Rope, usize)>>,
 }
 
 impl Buffer {
@@ -58,6 +62,8 @@ impl Buffer {
             version: Cell::new(1),
             sent: RefCell::new(text.clone()),
             completions: Rc::default(),
+            asking: Rc::default(),
+            completing: RefCell::default(),
         })
     }
 
@@ -74,6 +80,23 @@ impl Buffer {
             let typed = query.trim_start_matches(|c| !is_word(c));
             matched(typed, &item.label).map(|(_, ranges)| ranges).unwrap_or_default()
         }));
+    }
+
+    /// Looks at the editor after each change to it. Deleting closes the menu
+    /// for good; this tells whether that was backspace inside the word, which
+    /// is still being completed.
+    pub fn follow(&self, editor: &EditorState) -> bool {
+        let (text, cursor) = (editor.text(), editor.cursor());
+        let completing = editor.completion_menu_state().open || Rc::strong_count(&self.asking) > 1;
+        let old = self.completing.replace(completing.then(|| (text.clone(), cursor)));
+        old.is_some_and(|(old, at)| {
+            !completing
+                && cursor < at
+                && old.len() - at == text.len() - cursor
+                && old.is_char_boundary(cursor)
+                && old.slice(..cursor) == text.slice(..cursor)
+                && text.slice(..cursor).chars_at(cursor).reversed().next().is_some_and(|c| c == '.' || is_word(c))
+        })
     }
 
     pub fn close(&self) {
@@ -427,7 +450,9 @@ impl CompletionProvider for Buffer {
         let params = json!({ "position": to_utf16(text, offset), "context": context });
         let answer = self.ask("textDocument/completion", text, params);
         let (client, store, text) = (self.client.clone(), self.completions.clone(), text.clone());
+        let asking = self.asking.clone();
         cx.spawn(async move |_| {
+            let _asking = asking;
             let list = answer.await?;
             let mut found = Completions {
                 before: text.slice(..start).into(),
@@ -441,10 +466,13 @@ impl CompletionProvider for Buffer {
             };
             let data = &list["itemDefaults"]["data"];
             let items = list["items"].as_array().or(list.as_array()).cloned().unwrap_or_default();
-            // An empty text means the edit has to be asked for, as with
-            // `override`. Those lists are short.
-            let (unfinished, ready): (Vec<_>, Vec<_>) =
-                items.into_iter().partition(|item| item["textEditText"] == "");
+            // An item that changes nothing has an edit that must be asked for,
+            // as with `override`. Those lists are short.
+            let now = text.slice(found.edit_start.min(offset)..offset).to_string();
+            let (unfinished, ready): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+                let text = &item["textEditText"];
+                *text == "" || *text == *now && item["label"] != *now
+            });
             found.items.extend(ready.iter().filter_map(Completion::read));
             let edits = unfinished.into_iter().take(MAX_COMPLETIONS).map(|mut item| {
                 if item["data"].is_null() {

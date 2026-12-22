@@ -569,7 +569,7 @@ impl Workspace {
                         .default_value(text)
                 });
                 let typed = cx.subscribe(&editor, Self::typed);
-                let moved = cx.observe(&editor, Self::follow);
+                let moved = cx.observe_in(&editor, window, Self::follow);
                 let changes = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Blur) {
                         this.hint = None;

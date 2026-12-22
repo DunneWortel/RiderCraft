@@ -853,3 +853,58 @@ fn test_results_are_listed_and_lead_to_the_failure(cx: &mut TestAppContext) {
     assert_eq!(status(&this, cx), "Test failed");
     assert_eq!(test_rows(&this, cx).len(), 7);
 }
+
+#[gpui_kit::test]
+fn backspace_keeps_completing(cx: &mut TestAppContext) {
+    const ASK: &str = "textDocument/completion";
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    let offered = |this: &Entity<Workspace>, cx: &VisualTestContext| {
+        this.read_with(cx, |this, cx| {
+            let menu = this.documents[0].editor.read(cx).completion_menu_state();
+            if menu.open { menu.items.len() } else { 0 }
+        })
+    };
+    let list = || json!({ "isIncomplete": false, "items": [{ "label": "abc" }, { "label": "abd" }, { "label": "ax" }] });
+
+    cx.simulate_input("ab");
+    server.answer(ASK, list(), cx);
+    assert_eq!(offered(&this, cx), 2);
+    cx.simulate_keystrokes("backspace");
+    server.answer(ASK, list(), cx);
+    assert_eq!(offered(&this, cx), 3);
+    // The word is gone, and so is the menu.
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(offered(&this, cx), 0);
+
+    // Without a menu, backspace opens none. The list is known by now.
+    cx.simulate_input("ab");
+    cx.run_until_parked();
+    assert_eq!(offered(&this, cx), 2);
+    cx.simulate_keystrokes("escape backspace");
+    cx.run_until_parked();
+    assert!(server.1.try_iter().all(|message| message["method"] != ASK));
+    assert_eq!(offered(&this, cx), 0);
+}
+
+#[gpui_kit::test]
+fn an_override_is_written_out(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+
+    cx.simulate_input("To");
+    // The server repeats what was typed when there is more to do than that.
+    let list = json!({ "isIncomplete": false, "items": [{ "label": "ToString()", "textEditText": "To" }] });
+    server.answer("textDocument/completion", list, cx);
+    let edit = json!({ "range": range(0, 0, 2), "newText": "public\r\nToString;" });
+    let item = json!({ "label": "ToString()", "command": { "arguments": [null, edit] } });
+    server.answer("completionItem/resolve", item, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(text(&this, cx), "public\nToString;one\ntwo\nthree\n");
+}
