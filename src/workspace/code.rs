@@ -14,7 +14,8 @@ use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{
-        CodeActionProvider, EditorState, Input, InputState, ToggleCodeActions, default_context_menu,
+        CodeActionProvider, Copy, Cut, EditorState, GoToDefinition, Input, InputState, Paste,
+        SelectAll, ToggleCodeActions,
     },
     native_menu::NativeMenu,
 };
@@ -478,13 +479,26 @@ impl Fixes {
     }
 }
 
-fn menu_items(fixes: Vec<Value>) -> Vec<CodeAction> {
+pub(super) fn menu_items(fixes: Vec<Value>) -> Vec<CodeAction> {
     let item = |fix: Value| {
         let more = if csharp::choices(&fix).is_empty() { "" } else { " ›" };
         let title = format!("{}{more}", fix["title"].as_str().unwrap_or_default());
         CodeAction { title, data: Some(fix), ..Default::default() }
     };
-    fixes.into_iter().map(item).collect()
+    let mut items: Vec<_> = fixes.into_iter().map(item).collect();
+    // The menu is as wide as its first item, and has room for this much.
+    const WIDEST: usize = 44;
+    let mut widest = 0;
+    for CodeAction { title, .. } in &mut items {
+        if title.chars().count() > WIDEST {
+            *title = title.chars().take(WIDEST - 1).chain(['…']).collect();
+        }
+        widest = widest.max(title.chars().count());
+    }
+    if let Some(CodeAction { title, .. }) = items.first_mut() {
+        title.extend(std::iter::repeat_n('\u{a0}', widest - title.chars().count()));
+    }
+    items
 }
 
 impl CodeActionProvider for Fixes {
@@ -588,12 +602,18 @@ fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope
 
 /// The right-click menu of a C# file.
 pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: bool, cx: &App) -> NativeMenu {
-    let menu = menu
-        .menu_with_disabled("Fix or Refactor…", readonly, Box::new(ToggleCodeActions))
+    let can = editor.read(cx).context_menu_capabilities();
+    menu.menu_with_disabled("Fix or Refactor…", readonly, Box::new(ToggleCodeActions))
+        .menu("Go to Definition", Box::new(GoToDefinition))
         .menu("Go to Implementation", Box::new(GoToImplementation))
         .menu("Find Usages", Box::new(FindUsages))
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
-        .menu_with_disabled("Format File", readonly, Box::new(FormatFile));
-    default_context_menu(menu, editor.read(cx).context_menu_capabilities())
+        .menu_with_disabled("Format File", readonly, Box::new(FormatFile))
+        .separator()
+        .menu_with_disabled("Cut", readonly || !can.is_copyable(), Box::new(Cut))
+        .menu_with_disabled("Copy", !can.is_copyable(), Box::new(Copy))
+        .menu_with_disabled("Paste", readonly, Box::new(Paste))
+        .separator()
+        .menu("Select All", Box::new(SelectAll))
 }
