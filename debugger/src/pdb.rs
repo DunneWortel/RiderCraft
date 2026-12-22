@@ -8,7 +8,11 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 
-use crate::metadata::{Metadata, Reader, Sig, Symbols, row_of, table::*, token};
+use crate::{
+    metadata::{Metadata, Reader, Sig, Symbols, row_of, table::*, token},
+    model::type_token,
+    units::{prim, size_of},
+};
 
 /// Code from `offset` on belongs to these lines. Lines and columns count
 /// from 1; a hidden point has line 0.
@@ -63,12 +67,48 @@ const ASYNC_STEPPING: [u8; 16] =
 const HOISTED_SCOPES: [u8; 16] =
     [0x1E, 0xA6, 0xA9, 0x6D, 0xC7, 0xF8, 0x74, 0x48, 0xBE, 0x62, 0x68, 0xBC, 0x56, 0x30, 0xDF, 0x71];
 
+/// What the variables of a method are for that have no name.
+const SLOTS: [u8; 16] =
+    [0xA8, 0x52, 0x5F, 0x75, 0xC5, 0x91, 0xBE, 0x45, 0xB4, 0xB8, 0x20, 0x95, 0x71, 0xE5, 0x52, 0xBD];
+
+/// How a program that was changed while it ran calls what its newest PDB is
+/// about.
+#[derive(Default)]
+pub struct View {
+    /// The tokens in the program, by those in the PDB.
+    pub tokens: HashMap<u32, u32>,
+    /// The methods the other way round.
+    pub methods: HashMap<u32, u32>,
+    /// By the program's method: where each instruction is, by where it is
+    /// for the PDB, if that differs.
+    pub offsets: HashMap<u32, Vec<(u32, u32)>>,
+    /// The variables of a method, by their numbers in the PDB.
+    pub slots: HashMap<u32, Vec<u32>>,
+    /// The numbers in the names of the fields that keep variables.
+    pub hoisted: HashMap<u32, Vec<(u32, u32)>>,
+}
+
+impl View {
+    fn offset(&self, method: u32, offset: u32) -> u32 {
+        self.offsets.get(&method).map_or(offset, |offsets| moved(offsets, offset))
+    }
+}
+
+/// Where an offset is after instructions have moved.
+pub fn moved(offsets: &[(u32, u32)], offset: u32) -> u32 {
+    match offsets.partition_point(|(from, _)| *from <= offset).checked_sub(1) {
+        Some(at) => offsets[at].1 + (offset - offsets[at].0),
+        None => offset,
+    }
+}
+
 pub struct Pdb {
-    pub metadata: Metadata,
+    metadata: Metadata,
     pub documents: Vec<PathBuf>,
     /// The methods with code of a document.
     by_document: HashMap<u32, Vec<u32>>,
     points: HashMap<u32, Vec<Point>>,
+    view: Option<View>,
 }
 
 impl Pdb {
@@ -107,11 +147,101 @@ impl Pdb {
             }
             points.insert(method, found);
         }
-        Ok(Self { metadata, documents, by_document, points })
+        Ok(Self { metadata, documents, by_document, points, view: None })
+    }
+
+    /// Answers for the program's tokens and offsets from now on.
+    pub fn seen_as(mut self, view: View) -> Self {
+        let method = |method: &u32| view.tokens.get(method).copied();
+        let points = self.points.into_iter().filter_map(|(of, mut points)| {
+            let of = method(&of)?;
+            points.iter_mut().for_each(|point| point.offset = view.offset(of, point.offset));
+            Some((of, points))
+        });
+        self.points = points.collect();
+        for methods in self.by_document.values_mut() {
+            *methods = methods.iter().filter_map(method).collect();
+        }
+        self.view = Some(view);
+        self
+    }
+
+    /// The row the PDB has for a method.
+    fn row(&self, method: u32) -> u32 {
+        row_of(match &self.view {
+            Some(view) => view.methods.get(&method).copied().unwrap_or(0),
+            None => method,
+        })
+    }
+
+    /// The program's token for one of the PDB.
+    fn token(&self, of: u32) -> u32 {
+        match &self.view {
+            Some(view) => view.tokens.get(&of).copied().unwrap_or(0),
+            None => of,
+        }
+    }
+
+    fn offset(&self, method: u32, offset: u32) -> u32 {
+        self.view.as_ref().map_or(offset, |view| view.offset(method, offset))
+    }
+
+    /// All types it mentions, as it calls them itself.
+    pub fn types(&self) -> Vec<u32> {
+        let pdb = &self.metadata;
+        let mut found = Vec::new();
+        for row in 1..=pdb.rows(LOCAL_CONSTANT) {
+            let mut reader = Reader(pdb.blob(LOCAL_CONSTANT, row, 1));
+            let kind = Sig::read(&mut reader);
+            found.extend(kind.tokens());
+            found.extend(enum_of(&kind, &mut reader));
+        }
+        for row in 1..=pdb.rows(IMPORT_SCOPE) {
+            found.extend(self.read_imports(row).iter().filter_map(|import| match import {
+                Import::Type(of) | Import::TypeAlias(_, of) => Some(*of),
+                _ => None,
+            }));
+        }
+        found
+    }
+
+    /// What tells the variables of a method apart, by their number: a name,
+    /// or what the compiler needs them for.
+    pub fn slot_names(&self, method: u32) -> HashMap<u32, String> {
+        let pdb = &self.metadata;
+        let mut found = HashMap::new();
+        let mut reader = Reader(self.debug_info(method, SLOTS).unwrap_or_default());
+        if reader.0.first() == Some(&0xFF) {
+            reader.u8();
+            reader.compressed();
+        }
+        let mut slot = 0;
+        while !reader.is_empty() {
+            let kind = reader.u8();
+            if kind != 0 {
+                reader.compressed();
+                if kind & 0x80 != 0 {
+                    reader.compressed();
+                }
+                found.insert(slot, format!("#{}", kind & 0x3F));
+            }
+            slot += 1;
+        }
+        for scope in self.scopes_of(method) {
+            for row in self.owned(scope, 2, LOCAL_VARIABLE) {
+                found.insert(pdb.cell(LOCAL_VARIABLE, row, 1), pdb.string(LOCAL_VARIABLE, row, 2).to_string());
+            }
+        }
+        found
     }
 
     pub fn document(&self, document: u32) -> Option<&Path> {
         self.documents.get((document as usize).checked_sub(1)?).map(|path| &**path)
+    }
+
+    /// The methods it knows the lines of.
+    pub fn methods(&self) -> impl Iterator<Item = u32> {
+        self.points.keys().copied()
     }
 
     /// A method's points, in the order of its code.
@@ -171,28 +301,33 @@ impl Pdb {
         places
     }
 
-    /// The local scopes around an offset, innermost first. Those of a method
-    /// are sorted by where they start.
+    /// The local scopes of a method, sorted by where they start.
+    fn scopes_of(&self, method: u32) -> std::ops::Range<u32> {
+        let (pdb, method) = (&self.metadata, self.row(method));
+        let rows = pdb.rows(LOCAL_SCOPE);
+        let first = |wanted: u32| {
+            let (mut low, mut high) = (1, rows + 1);
+            while low < high {
+                let middle = (low + high) / 2;
+                match pdb.cell(LOCAL_SCOPE, middle, 0) < wanted {
+                    true => low = middle + 1,
+                    false => high = middle,
+                }
+            }
+            low
+        };
+        first(method)..first(method + 1)
+    }
+
+    /// The local scopes around an offset, innermost first.
     fn scopes(&self, method: u32, offset: u32) -> Vec<u32> {
         let pdb = &self.metadata;
-        let rows = pdb.rows(LOCAL_SCOPE);
-        let (mut low, mut high) = (1, rows + 1);
-        while low < high {
-            let middle = (low + high) / 2;
-            match pdb.cell(LOCAL_SCOPE, middle, 0) < row_of(method) {
-                true => low = middle + 1,
-                false => high = middle,
-            }
-        }
-        let mut found: Vec<u32> = (low..=rows)
-            .take_while(|row| pdb.cell(LOCAL_SCOPE, *row, 0) == row_of(method))
-            .filter(|row| {
-                let start = pdb.cell(LOCAL_SCOPE, *row, 4);
-                offset >= start && offset < start + pdb.cell(LOCAL_SCOPE, *row, 5)
-            })
-            .collect();
-        found.reverse();
-        found
+        let around = |row: &u32| {
+            let start = pdb.cell(LOCAL_SCOPE, *row, 4);
+            let end = start + pdb.cell(LOCAL_SCOPE, *row, 5);
+            offset >= self.offset(method, start) && offset < self.offset(method, end)
+        };
+        self.scopes_of(method).rev().filter(around).collect()
     }
 
     /// The variables in scope, innermost first.
@@ -203,7 +338,10 @@ impl Pdb {
             for row in self.owned(scope, 2, LOCAL_VARIABLE) {
                 if pdb.cell(LOCAL_VARIABLE, row, 0) & 1 == 0 {
                     let name = pdb.string(LOCAL_VARIABLE, row, 2).to_string();
-                    found.push(Local { name, slot: pdb.cell(LOCAL_VARIABLE, row, 1) });
+                    let slot = pdb.cell(LOCAL_VARIABLE, row, 1);
+                    let slots = self.view.as_ref().and_then(|view| view.slots.get(&method));
+                    let slot = slots.and_then(|slots| slots.get(slot as usize)).copied().unwrap_or(slot);
+                    found.push(Local { name, slot });
                 }
             }
         }
@@ -217,8 +355,14 @@ impl Pdb {
             for row in self.owned(scope, 3, LOCAL_CONSTANT) {
                 let mut reader = Reader(pdb.blob(LOCAL_CONSTANT, row, 1));
                 let kind = Sig::read(&mut reader);
+                let mut value = reader.0.to_vec();
+                if let Some(of) = enum_of(&kind, &mut reader) {
+                    let Sig::Prim(size) = kind else { continue };
+                    value.truncate(size_of(size));
+                    type_token(self.token(of), &mut value);
+                }
                 let name = pdb.string(LOCAL_CONSTANT, row, 0).to_string();
-                found.push(Constant { name, kind, value: reader.0.to_vec() });
+                found.push(Constant { name, kind: kind.with(&|of| self.token(of)), value });
             }
         }
         found
@@ -237,41 +381,51 @@ impl Pdb {
     /// What `using` brings in where a method is.
     pub fn imports(&self, method: u32) -> Vec<Import> {
         let pdb = &self.metadata;
-        let rows = 1..=pdb.rows(LOCAL_SCOPE);
-        let scope = rows.into_iter().find(|row| pdb.cell(LOCAL_SCOPE, *row, 0) == row_of(method));
+        let scope = self.scopes_of(method).next();
         let mut import = scope.map_or(0, |scope| pdb.cell(LOCAL_SCOPE, scope, 1));
         let mut found = Vec::new();
         while import != 0 {
-            let mut reader = Reader(pdb.blob(IMPORT_SCOPE, import, 1));
-            let name = |at| String::from_utf8_lossy(pdb.blob_at(at)).into_owned();
-            while !reader.is_empty() {
-                match reader.compressed() {
-                    1 => found.push(Import::Namespace(name(reader.compressed()))),
-                    2 => {
-                        reader.compressed();
-                        found.push(Import::Namespace(name(reader.compressed())));
-                    }
-                    3 => found.push(Import::Type(reader.type_token())),
-                    4 => {
-                        reader.compressed();
-                        reader.compressed();
-                    }
-                    5 => drop(reader.compressed()),
-                    6 => {
-                        reader.compressed();
-                        reader.compressed();
-                    }
-                    7 => found.push(Import::Alias(name(reader.compressed()), name(reader.compressed()))),
-                    8 => {
-                        let alias = name(reader.compressed());
-                        reader.compressed();
-                        found.push(Import::Alias(alias, name(reader.compressed())));
-                    }
-                    9 => found.push(Import::TypeAlias(name(reader.compressed()), reader.type_token())),
-                    _ => break,
-                }
-            }
+            found.extend(self.read_imports(import).into_iter().map(|found| match found {
+                Import::Type(of) => Import::Type(self.token(of)),
+                Import::TypeAlias(name, of) => Import::TypeAlias(name, self.token(of)),
+                other => other,
+            }));
             import = pdb.cell(IMPORT_SCOPE, import, 0);
+        }
+        found
+    }
+
+    fn read_imports(&self, import: u32) -> Vec<Import> {
+        let pdb = &self.metadata;
+        let mut found = Vec::new();
+        let mut reader = Reader(pdb.blob(IMPORT_SCOPE, import, 1));
+        let name = |at| String::from_utf8_lossy(pdb.blob_at(at)).into_owned();
+        while !reader.is_empty() {
+            match reader.compressed() {
+                1 => found.push(Import::Namespace(name(reader.compressed()))),
+                2 => {
+                    reader.compressed();
+                    found.push(Import::Namespace(name(reader.compressed())));
+                }
+                3 => found.push(Import::Type(reader.type_token())),
+                4 => {
+                    reader.compressed();
+                    reader.compressed();
+                }
+                5 => drop(reader.compressed()),
+                6 => {
+                    reader.compressed();
+                    reader.compressed();
+                }
+                7 => found.push(Import::Alias(name(reader.compressed()), name(reader.compressed()))),
+                8 => {
+                    let alias = name(reader.compressed());
+                    reader.compressed();
+                    found.push(Import::Alias(alias, name(reader.compressed())));
+                }
+                9 => found.push(Import::TypeAlias(name(reader.compressed()), reader.type_token())),
+                _ => break,
+            }
         }
         found
     }
@@ -280,21 +434,22 @@ impl Pdb {
     pub fn kickoff(&self, method: u32) -> Option<u32> {
         let pdb = &self.metadata;
         let mut rows = 1..=pdb.rows(STATE_MACHINE);
-        let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 0) == row_of(method))?;
-        Some(token(METHOD, pdb.cell(STATE_MACHINE, row, 1)))
+        let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 0) == self.row(method))?;
+        Some(self.token(token(METHOD, pdb.cell(STATE_MACHINE, row, 1))))
     }
 
     /// The method with the code of one that only starts a state machine.
     pub fn machine_code(&self, kickoff: u32) -> Option<u32> {
         let pdb = &self.metadata;
         let mut rows = 1..=pdb.rows(STATE_MACHINE);
-        let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 1) == row_of(kickoff))?;
-        Some(token(METHOD, pdb.cell(STATE_MACHINE, row, 0)))
+        let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 1) == self.row(kickoff))?;
+        Some(self.token(token(METHOD, pdb.cell(STATE_MACHINE, row, 0))))
     }
 
     fn debug_info(&self, method: u32, kind: [u8; 16]) -> Option<&[u8]> {
         let pdb = &self.metadata;
         let rows = 1..=pdb.rows(CUSTOM_DEBUG);
+        let method = token(METHOD, self.row(method));
         let mut rows = rows.filter(|row| pdb.coded(CUSTOM_DEBUG, *row, 0) == method);
         rows.find(|row| pdb.guid(CUSTOM_DEBUG, *row, 1) == kind).map(|row| pdb.blob(CUSTOM_DEBUG, row, 2))
     }
@@ -305,7 +460,9 @@ impl Pdb {
         let mut found = Vec::new();
         while !reader.is_empty() {
             let (leaves, resumes) = (reader.u32(), reader.u32());
-            found.push(Await { leaves, resumes, method: token(METHOD, reader.compressed()) });
+            let code = self.token(token(METHOD, reader.compressed()));
+            let (leaves, resumes) = (self.offset(method, leaves), self.offset(code, resumes));
+            found.push(Await { leaves, resumes, method: code });
         }
         found
     }
@@ -317,10 +474,29 @@ impl Pdb {
         let mut found = Vec::new();
         while !reader.is_empty() {
             let start = reader.u32();
-            found.push((start, start + reader.u32()));
+            let end = start + reader.u32();
+            found.push((self.offset(method, start), self.offset(method, end)));
+        }
+        if let Some(numbers) = self.view.as_ref().and_then(|view| view.hoisted.get(&method)) {
+            let before = std::mem::take(&mut found);
+            for (from, to) in numbers {
+                let scope = before.get(*from as usize - 1).copied().unwrap_or_default();
+                found.resize(found.len().max(*to as usize), (0, 0));
+                found[*to as usize - 1] = scope;
+            }
         }
         found
     }
+}
+
+/// The enum that a constant's number belongs to.
+fn enum_of(kind: &Sig, value: &mut Reader) -> Option<u32> {
+    let Sig::Prim(kind) = kind else { return None };
+    if matches!(*kind, prim::STRING | prim::OBJECT) {
+        return None;
+    }
+    value.bytes(size_of(*kind));
+    (!value.is_empty()).then(|| value.type_token())
 }
 
 /// A path is stored as its parts, which many share.

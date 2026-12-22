@@ -5,6 +5,8 @@ use std::{collections::HashMap, ops::Range, sync::OnceLock};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use crate::model::LISTS;
+
 pub mod table {
     pub const MODULE: u8 = 0x00;
     pub const TYPE_REF: u8 = 0x01;
@@ -16,11 +18,21 @@ pub mod table {
     pub const MEMBER_REF: u8 = 0x0A;
     pub const CONSTANT: u8 = 0x0B;
     pub const CUSTOM_ATTRIBUTE: u8 = 0x0C;
+    pub const FIELD_MARSHAL: u8 = 0x0D;
+    pub const DECL_SECURITY: u8 = 0x0E;
+    pub const CLASS_LAYOUT: u8 = 0x0F;
+    pub const FIELD_LAYOUT: u8 = 0x10;
     pub const STANDALONE_SIG: u8 = 0x11;
+    pub const EVENT_MAP: u8 = 0x12;
+    pub const EVENT: u8 = 0x14;
     pub const PROPERTY_MAP: u8 = 0x15;
     pub const PROPERTY: u8 = 0x17;
     pub const METHOD_SEMANTICS: u8 = 0x18;
+    pub const METHOD_IMPL: u8 = 0x19;
+    pub const MODULE_REF: u8 = 0x1A;
     pub const TYPE_SPEC: u8 = 0x1B;
+    pub const IMPL_MAP: u8 = 0x1C;
+    pub const FIELD_RVA: u8 = 0x1D;
     pub const ENC_LOG: u8 = 0x1E;
     pub const ENC_MAP: u8 = 0x1F;
     pub const ASSEMBLY: u8 = 0x20;
@@ -29,6 +41,7 @@ pub mod table {
     pub const NESTED_CLASS: u8 = 0x29;
     pub const GENERIC_PARAM: u8 = 0x2A;
     pub const METHOD_SPEC: u8 = 0x2B;
+    pub const GENERIC_CONSTRAINT: u8 = 0x2C;
     pub const DOCUMENT: u8 = 0x30;
     pub const METHOD_DEBUG: u8 = 0x31;
     pub const LOCAL_SCOPE: u8 = 0x32;
@@ -247,15 +260,23 @@ pub struct Table {
     columns: Vec<(usize, bool)>,
 }
 
+/// Which member comes at each place, and the place of each member.
+struct Order {
+    rows: Vec<u32>,
+    places: Vec<u32>,
+}
+
 pub struct Metadata {
     data: Vec<u8>,
     pub tables: Vec<Table>,
-    strings: Range<usize>,
+    pub strings: Range<usize>,
     pub blobs: Range<usize>,
-    guids: Range<usize>,
+    pub guids: Range<usize>,
     pub user_strings: Range<usize>,
     /// The `#Pdb` stream: an id of 20 bytes, then what the assembly holds.
     pdb: Range<usize>,
+    /// Members that are not in the order of their owners, by their table.
+    orders: HashMap<u8, Order>,
     types: OnceLock<HashMap<String, u32>>,
     outer: OnceLock<HashMap<u32, u32>>,
     attributes: OnceLock<HashMap<u32, Vec<u32>>>,
@@ -334,7 +355,7 @@ impl Metadata {
         if start > main.end {
             bail!("the tables are cut off");
         }
-        Ok(Self {
+        let mut meta = Self {
             strings: stream("#Strings"),
             blobs: stream("#Blob"),
             guids: stream("#GUID"),
@@ -344,8 +365,26 @@ impl Metadata {
             types: OnceLock::new(),
             outer: OnceLock::new(),
             attributes: OnceLock::new(),
+            orders: HashMap::new(),
             data,
-        })
+        };
+        for (_, _, members, order) in LISTS {
+            let rows: Vec<u32> = (1..=meta.rows(order)).map(|row| meta.cell(order, row, 0)).collect();
+            if !rows.is_empty() {
+                let mut places = vec![0; meta.rows(members) as usize + 1];
+                for (place, row) in (1..).zip(&rows) {
+                    if let Some(at) = places.get_mut(*row as usize) {
+                        *at = place;
+                    }
+                }
+                meta.orders.insert(members, Order { rows, places });
+            }
+        }
+        Ok(meta)
+    }
+
+    pub fn heap(&self, range: &Range<usize>) -> &[u8] {
+        &self.data[range.clone()]
     }
 
     pub fn rows(&self, table: u8) -> u32 {
@@ -420,13 +459,19 @@ impl Metadata {
 
     /// The rows another table has for one: from the row it names up to the
     /// next one's.
-    fn span(&self, table: u8, row: u32, column: usize, to: u8) -> Range<u32> {
+    pub fn span(&self, table: u8, row: u32, column: usize, to: u8) -> std::vec::IntoIter<u32> {
+        let order = self.orders.get(&to);
         let start = self.cell(table, row, column);
         let end = match row < self.rows(table) {
             true => self.cell(table, row + 1, column),
-            false => self.rows(to) + 1,
+            false => order.map_or(self.rows(to), |order| order.rows.len() as u32) + 1,
         };
-        start..end.max(start)
+        let places = start..end.max(start);
+        let rows: Vec<u32> = match order {
+            Some(order) => places.filter_map(|place| order.rows.get(place as usize - 1).copied()).collect(),
+            None => places.collect(),
+        };
+        rows.into_iter()
     }
 
     // Types
@@ -449,14 +494,16 @@ impl Metadata {
 
     /// The type a method belongs to.
     pub fn owner_of_method(&self, method: u32) -> u32 {
-        self.owner(row_of(method), 5)
+        self.owner(row_of(method), 5, METHOD)
     }
 
     pub fn owner_of_field(&self, field: u32) -> u32 {
-        self.owner(row_of(field), 4)
+        self.owner(row_of(field), 4, FIELD)
     }
 
-    fn owner(&self, row: u32, column: usize) -> u32 {
+    fn owner(&self, row: u32, column: usize, table: u8) -> u32 {
+        let order = self.orders.get(&table);
+        let row = order.map_or(row, |order| order.places.get(row as usize).copied().unwrap_or(0));
         // The first type whose members start after it, less one.
         let (mut low, mut high) = (1, self.rows(TYPE_DEF) + 1);
         while low < high {
@@ -472,7 +519,8 @@ impl Metadata {
     pub fn properties(&self, of: u32) -> impl Iterator<Item = u32> + use<> {
         let maps = 1..=self.rows(PROPERTY_MAP);
         let map = maps.into_iter().find(|row| self.cell(PROPERTY_MAP, *row, 0) == row_of(of));
-        map.map_or(0..0, |row| self.span(PROPERTY_MAP, row, 1, PROPERTY)).map(|row| token(PROPERTY, row))
+        let rows = map.map(|row| self.span(PROPERTY_MAP, row, 1, PROPERTY));
+        rows.into_iter().flatten().map(|row| token(PROPERTY, row))
     }
 
     /// A property's `get` (2) or `set` (1) method.
@@ -578,7 +626,7 @@ impl Metadata {
         rows.map(|row| (self.cell(PARAM, row, 1), self.string(PARAM, row, 2))).collect()
     }
 
-    pub fn parameter_rows(&self, method: u32) -> Range<u32> {
+    pub fn parameter_rows(&self, method: u32) -> std::vec::IntoIter<u32> {
         self.span(METHOD, row_of(method), 5, PARAM)
     }
 
@@ -705,6 +753,34 @@ impl Sig {
     }
 }
 
+impl Sig {
+    /// The same with other tokens.
+    pub fn with(&self, change: &dyn Fn(u32) -> u32) -> Self {
+        let inside = |of: &Sig| Box::new(of.with(change));
+        match self {
+            Sig::Named { token, value, args } => Sig::Named {
+                token: change(*token),
+                value: *value,
+                args: args.iter().map(|arg| arg.with(change)).collect(),
+            },
+            Sig::Array(of, rank) => Sig::Array(inside(of), *rank),
+            Sig::Ref(of) => Sig::Ref(inside(of)),
+            Sig::Pointer(of) => Sig::Pointer(inside(of)),
+            _ => self.clone(),
+        }
+    }
+
+    pub fn tokens(&self) -> Vec<u32> {
+        match self {
+            Sig::Named { token, args, .. } => {
+                std::iter::once(*token).chain(args.iter().flat_map(|arg| arg.tokens())).collect()
+            }
+            Sig::Array(of, _) | Sig::Ref(of) | Sig::Pointer(of) => of.tokens(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signature {
     pub has_this: bool,
@@ -729,6 +805,7 @@ impl Signature {
 }
 
 /// An assembly file: its sections, and where its metadata is.
+#[derive(Clone)]
 pub struct Image<'a> {
     pub data: &'a [u8],
     sections: Vec<[u32; 4]>,
@@ -888,6 +965,7 @@ impl Metadata {
             guids: 0..0,
             user_strings: 0..0,
             pdb: 0..0,
+            orders: HashMap::new(),
             types: OnceLock::new(),
             outer: OnceLock::new(),
             attributes: OnceLock::new(),

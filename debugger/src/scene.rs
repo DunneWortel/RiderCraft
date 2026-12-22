@@ -87,7 +87,7 @@ impl Engine {
         let owner = self.units.named(spot.unit, class, args.into_iter().take(count).collect());
         // The code of an async method knows no `using`, but the method it was
         // made from does.
-        let imports = unit.pdb.as_ref().map(|pdb| {
+        let imports = unit.symbols(spot).map(|pdb| {
             let own = pdb.imports(spot.method);
             match (own.is_empty(), pdb.kickoff(spot.method)) {
                 (true, Some(method)) => pdb.imports(method),
@@ -127,7 +127,7 @@ impl Engine {
             let val = slot(true, at + first).map_err(|error| format!("{error:#}"));
             scene.vars.push(Var { name: name.to_string(), val });
         }
-        let Some(pdb) = &unit.pdb else {
+        let Some(pdb) = unit.symbols(&spot) else {
             return Ok(scene);
         };
         let mut locals = pdb.locals(spot.method, spot.offset);
@@ -179,7 +179,7 @@ impl Engine {
 
     /// Takes the variables out of an object the compiler keeps them in.
     fn captured(&self, holder: &Val, spot: Option<&Spot>, scene: &mut Scene) {
-        let pdb = spot.and_then(|spot| Some((spot, self.units.all[spot.unit].pdb.as_ref()?)));
+        let pdb = spot.and_then(|spot| Some((spot, self.units.all[spot.unit].symbols(spot)?)));
         let scopes = pdb.map(|(spot, pdb)| pdb.hoisted(spot.method)).unwrap_or_default();
         for field in self.units.fields(&holder.ty).into_iter().filter(|field| !field.is_static()) {
             let val = || self.field_of(holder, &field);

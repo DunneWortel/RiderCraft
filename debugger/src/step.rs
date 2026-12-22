@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 
 use crate::{
     com::{self, Interface as _},
-    engine::{Engine, Spot},
+    engine::{Engine, NEWEST, Spot},
     metadata::row_of,
     runs::Run,
     units::{Ty, made},
@@ -23,6 +23,10 @@ pub struct Step {
     thread: u32,
     stepper: Option<com::Stepper>,
     traps: Vec<Trap>,
+    /// The method and offset it began at.
+    start: Option<(u32, u32)>,
+    /// The method goes over to new code there.
+    moves: Option<u32>,
 }
 
 /// A breakpoint that is there for a step.
@@ -90,7 +94,9 @@ impl Engine {
     pub fn start_step(&mut self, thread: u32, how: How) -> Result<()> {
         self.cancel_step();
         self.focus = Some((thread, 0));
-        self.step = Some(Step { how, thread, stepper: None, traps: Vec::new() });
+        let start = self.frame(thread, 0).and_then(|frame| self.spot(&frame)).ok();
+        let start = start.map(|spot| (spot.method, spot.offset));
+        self.step = Some(Step { how, thread, stepper: None, traps: Vec::new(), start, moves: None });
         self.plan().inspect_err(|_| self.cancel_step())
     }
 
@@ -105,7 +111,7 @@ impl Engine {
         let own = self.runs_async(thread);
         if let Some(spot) = &spot {
             let unit = self.units.all[spot.unit].clone();
-            let pdb = unit.pdb.as_ref().context("no symbols")?;
+            let pdb = unit.symbols(spot).context("no symbols")?;
             let awaits = pdb.awaits(spot.method);
             let last = pdb.points(spot.method).iter().rfind(|point| !point.is_hidden());
             if pdb.kickoff(spot.method).is_some() && !awaits.is_empty() {
@@ -123,7 +129,7 @@ impl Engine {
             }
             range = pdb
                 .point_at(spot.method, spot.offset)
-                .map(|(point, next)| [point.offset, next.unwrap_or(unit.code(spot.method).len() as u32)]);
+                .map(|(point, next)| [point.offset, next.unwrap_or(unit.code(spot).len() as u32)]);
             if own {
                 if how == How::Out || spot.point.as_ref() == last {
                     if self.await_callers(thread)? {
@@ -205,7 +211,14 @@ impl Engine {
 
     fn trap(&mut self, spot: &Spot, offset: u32, what: What) -> Result<()> {
         log::debug!("a trap at {:x} +{offset:x}", spot.method);
-        let code = self.units.all[spot.unit].com.function(spot.method)?.il_code()?;
+        let unit = &self.units.all[spot.unit];
+        let step = self.step.as_ref().context("no step")?;
+        let function = match unit.is_old(spot) {
+            // Only the frame knows the code that it runs.
+            true => self.frame(step.thread, 0)?.function()?,
+            false => unit.com.function(spot.method)?,
+        };
+        let code = function.il_code()?;
         let at = code.breakpoint(offset)?;
         at.activate(1)?;
         self.step.as_mut().context("no step")?.traps.push(Trap { at, what });
@@ -243,12 +256,12 @@ impl Engine {
             )
         });
         let unit = &self.units.all[spot.unit];
-        let point = unit.pdb.as_ref().and_then(|pdb| pdb.point_at(spot.method, spot.offset));
+        let point = unit.symbols(&spot).and_then(|pdb| pdb.point_at(spot.method, spot.offset));
         let there = match point {
             // Where a method goes on after an `await`, the rest of that
             // statement is still to be done.
             Some((point, _)) if point.is_hidden() => {
-                let mut awaits = unit.pdb.iter().flat_map(|pdb| pdb.awaits(spot.method));
+                let mut awaits = unit.symbols(&spot).into_iter().flat_map(|pdb| pdb.awaits(spot.method));
                 how == How::Out && awaits.any(|wait| (point.offset..=spot.offset).contains(&wait.resumes))
             }
             Some(_) => true,
@@ -272,7 +285,7 @@ impl Engine {
     /// it that goes on after an `await`.
     fn expect_landing(&mut self, spot: &Spot) -> Result<()> {
         let unit = self.units.all[spot.unit].clone();
-        let Some(pdb) = unit.pdb.as_ref().filter(|_| self.mine.contains(&spot.unit)) else {
+        let Some(pdb) = unit.symbols(spot).filter(|_| self.mine.contains(&spot.unit)) else {
             return Ok(());
         };
         let first = |method| pdb.points(method).iter().find(|point| !point.is_hidden()).map(|point| point.offset);
@@ -281,7 +294,11 @@ impl Engine {
         let own = || meta.methods(meta.owner_of_method(spot.method)).find(|method| pdb.kickoff(*method).is_some());
         if let Some(code) = pdb.machine_code(spot.method).or_else(|| own().filter(|code| *code != spot.method)) {
             if let Some(offset) = first(code) {
-                self.trap(&Spot { unit: spot.unit, method: code, offset, point: None }, offset, What::Lands)?;
+                self.trap(
+                    &Spot { unit: spot.unit, method: code, version: NEWEST, offset, point: None },
+                    offset,
+                    What::Lands,
+                )?;
             }
         } else if first(spot.method).is_some_and(|offset| spot.offset < offset) {
             for wait in pdb.awaits(spot.method) {
@@ -289,6 +306,31 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The method of a step goes over to new code at an offset, and the
+    /// stepper stays behind.
+    pub fn step_moves(&mut self, thread: u32, spot: &Spot) {
+        if let Some(step) = self.step.as_mut().filter(|step| step.thread == thread) {
+            step.moves = Some(spot.offset).filter(|_| spot.point.is_some());
+        }
+    }
+
+    /// The method runs its new code. Whether that is where a step ends.
+    pub fn remapped(&mut self, thread: u32) -> bool {
+        let Some(step) = self.step.as_mut().filter(|step| step.thread == thread) else {
+            return false;
+        };
+        let (from, start, how) = (step.moves.take(), step.start, step.how);
+        let Some(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)).ok() else {
+            return false;
+        };
+        let began_here = from.is_some_and(|from| start == Some((spot.method, from)));
+        if from.is_some() && !began_here && how != How::Out {
+            return true;
+        }
+        report(self.plan());
+        false
     }
 
     /// Whether a breakpoint was one of the step's own. The program goes on
@@ -356,7 +398,7 @@ impl Engine {
         let Ok(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)) else {
             return false;
         };
-        let pdb = self.units.all[spot.unit].pdb.as_ref();
+        let pdb = self.units.all[spot.unit].symbols(&spot);
         let point = pdb.and_then(|pdb| pdb.point_at(spot.method, spot.offset));
         point.is_some_and(|(point, _)| !point.is_hidden() && point.offset == spot.offset)
     }
@@ -456,7 +498,7 @@ impl Engine {
         let task = self.units.find_ty("System.Threading.Tasks.Task", Vec::new())?;
         let methods = self.units.methods(&task, "NotifyDebuggerOfWaitCompletion");
         let method = methods.first().context("no notification")?;
-        let spot = Spot { unit: method.unit, method: method.token, offset: 0, point: None };
+        let spot = Spot { unit: method.unit, method: method.token, version: NEWEST, offset: 0, point: None };
         self.trap(&spot, 0, What::Completed)
     }
 

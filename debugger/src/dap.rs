@@ -263,7 +263,7 @@ impl Engine {
                 let path = ask["source"]["path"].as_str().context("no file")?;
                 let thread = self.focus.context("the program is running")?.0;
                 let spot = self.spot(&self.frame(thread, 0)?)?;
-                let pdb = self.units.all[spot.unit].pdb.as_ref().context("no symbols")?;
+                let pdb = self.units.all[spot.unit].symbols(&spot).context("no symbols")?;
                 let found = places(pdb, Path::new(path), line).into_iter().filter(|(method, _)| *method == spot.method);
                 let frame = self.frame(thread, 0)?.cast::<com::IlFrame>()?;
                 let found: Vec<Value> = found
@@ -280,6 +280,11 @@ impl Engine {
                 self.shown_frames.clear();
                 self.nodes.clear();
                 Ok(json!({}))
+            }
+            "hotReload" => {
+                let paths = ask["assemblies"].as_array().context("no assemblies")?;
+                let paths: Vec<PathBuf> = paths.iter().filter_map(|path| path.as_str()).map(PathBuf::from).collect();
+                self.while_still(|engine| engine.hot_reload(&paths))
             }
             "modules" => {
                 let units = self.units.all.iter().enumerate().filter(|(_, unit)| unit.loaded);
@@ -402,7 +407,7 @@ impl Engine {
             if let Some(spot) = spot {
                 shown["name"] = self.frame_name(&spot).into();
                 shown["moduleId"] = spot.unit.into();
-                let pdb = self.units.all[spot.unit].pdb.as_ref();
+                let pdb = self.units.all[spot.unit].symbols(&spot);
                 if let Some(point) = spot.point
                     && let Some(path) = pdb.and_then(|pdb| pdb.document(point.document))
                 {

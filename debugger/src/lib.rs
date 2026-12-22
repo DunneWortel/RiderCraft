@@ -1,15 +1,20 @@
 //! A debugger for .NET programs. It drives the runtime's own debugging
 //! interface and speaks the Debug Adapter Protocol on its pipes.
 
+mod body;
 mod callback;
 mod com;
 mod dap;
+mod edits;
 mod engine;
 mod eval;
 mod il;
 mod metadata;
+mod model;
+mod names;
 mod number;
 mod pdb;
+mod reload;
 mod runs;
 mod scene;
 mod shim;

@@ -532,3 +532,158 @@ fn the_program_jumps_to_another_line() {
         assert_eq!(s.eval("a"), "16");
     });
 }
+
+/// A copy of the program that a test may change while it runs.
+struct Copy {
+    net: Net,
+    sources: PathBuf,
+    count: usize,
+}
+
+impl Copy {
+    fn new(net: Net) -> (Self, PathBuf) {
+        let sources = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("Edit{net:?}/src"));
+        std::fs::create_dir_all(&sources).unwrap();
+        for file in ["App.csproj", "Program.cs", "Edited.cs"] {
+            std::fs::copy(Path::new(SOURCES).join(file), sources.join(file)).unwrap();
+        }
+        let program = build(&sources, net, &format!("Edit{net:?}"));
+        (Self { net, sources, count: 0 }, program)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.sources.join("Edited.cs")
+    }
+
+    /// Changes the text and compiles it. Every edit is one that a person
+    /// makes in an editor.
+    fn change(&mut self, edits: &[(&str, &str)]) -> PathBuf {
+        let mut text = std::fs::read_to_string(self.file()).unwrap();
+        for (before, after) in edits {
+            assert_eq!(text.matches(before).count(), 1, "{before}");
+            text = text.replace(before, after);
+        }
+        std::fs::write(self.file(), text).unwrap();
+        self.count += 1;
+        let out = self.sources.with_file_name("new").join(self.count.to_string());
+        let mut command = Command::new("dotnet");
+        command.arg("msbuild").arg(&self.sources).args(["-t:Compile", "-v:q", "--nologo", "-p:Configuration=Debug"]);
+        command.arg(format!("-p:Net={}", if self.net == Ten { "net10.0" } else { "net11.0" }));
+        command.arg(format!("-p:RuntimeAsync={}", if self.net == RuntimeAsync { "on" } else { "off" }));
+        command.arg(format!("-p:BaseIntermediateOutputPath={}/", self.sources.with_file_name("obj").display()));
+        command.arg(format!("-p:IntermediateOutputPath={}/", out.display()));
+        let output = command.output().expect("dotnet");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        out.join("App.dll")
+    }
+
+    fn line(&self, name: &str) -> u64 {
+        let text = std::fs::read_to_string(self.file()).unwrap();
+        text.lines().position(|line| line.ends_with(&format!("// @{name}"))).unwrap() as u64 + 1
+    }
+}
+
+impl Session {
+    fn reload(&mut self, copy: &mut Copy, edits: &[(&str, &str)]) -> Result<(u64, u64), String> {
+        let assembly = copy.change(edits);
+        let body = self.try_ask("hotReload", json!({ "assemblies": [assembly] }))?;
+        self.frame = self.stack()[0]["id"].as_u64().unwrap();
+        Ok((body["changed"].as_u64().unwrap(), body["added"].as_u64().unwrap()))
+    }
+
+    fn mark(&mut self, copy: &Copy, names: &[&str]) {
+        let marks: Vec<Value> = names.iter().map(|name| json!({ "line": copy.line(name) })).collect();
+        self.ask("setBreakpoints", json!({ "source": { "path": copy.file() }, "breakpoints": marks }));
+    }
+}
+
+#[test]
+#[ignore]
+fn code_changes_while_the_program_runs() {
+    each(&ALL, |net| {
+        let (mut copy, program) = Copy::new(net);
+        let mut s = Session::new();
+        s.ask("launch", json!({ "program": program, "args": ["edit"] }));
+        s.mark(&copy, &["got"]);
+        s.ask("setExceptionBreakpoints", json!({ "filters": ["user-unhandled"] }));
+        s.ask("configurationDone", json!({}));
+        assert_eq!(s.stop(), "breakpoint got");
+        assert_eq!(s.eval("got"), "10");
+
+        // A method that does not run now gets another variable.
+        let edit = [("        int sum = a + b;\n", "        int more = 100;\n        int sum = a + b + more;\n")];
+        assert_eq!(s.reload(&mut copy, &edit), Ok((1, 0)), "{net:?}");
+        s.mark(&copy, &["got"]);
+        assert_eq!(s.eval("got"), "10");
+        assert_eq!(s.eval("Add(1, 2)"), "103");
+        check!(net, s, "continue" => "breakpoint got");
+        assert_eq!(s.eval("got"), "111");
+
+        // The method that runs.
+        let edit = [(
+            "            int slow =",
+            "            string text = $\"text {got}\";\n            Console.WriteLine(text); // @text\n            int slow =",
+        )];
+        assert_eq!(s.reload(&mut copy, &edit), Ok((1, 0)), "{net:?}");
+        s.mark(&copy, &["text"]);
+        assert_eq!(place(&s.stack()[0]), "got");
+        check!(net, s, "continue" => "breakpoint text");
+        assert_eq!(s.eval("text"), "\"text 111\"");
+        assert_eq!(s.eval("i"), "1");
+        assert_eq!(s.eval("got"), "111");
+
+        // Everything that can be new.
+        let edit = [
+            (
+                "        return \"\";",
+                "        int by = 2;\n        var all = new List<int> { 1, 2, 3, 4, 5 };\n        return Format(new Pair(n, new Holder { Size = 4 }.Show(all)), all.Select(x => x * by).Sum()); // @more",
+            ),
+            (
+                "    static async Task<int> Slow",
+                "    static int calls;\n\n    static string Format(Pair pair, int sum)\n    {\n        calls++;\n        return $\"{pair} {sum} {calls}\"; // @format\n    }\n\n    static async Task<int> Slow",
+            ),
+            ("public class Holder", "public record Pair(int First, string Second);\n\npublic class Holder"),
+            ("n => n < Size)", "n => n < Size && n > Low)"),
+            ("    public int Size = 3;", "    public int Size = 3;\n\n    public int Low { get; set; } = 1;"),
+        ];
+        let (changed, added) = s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
+        assert!(changed >= 2 && added > 10, "{net:?}: {changed} {added}");
+        s.mark(&copy, &["format"]);
+        check!(net, s, "continue" => "breakpoint format");
+        assert_eq!(s.eval("pair"), "{Pair}");
+        assert_eq!(s.eval("sum"), "30");
+        assert_eq!(s.eval("calls"), "1");
+        check!(net, s, "stepOut" => "step more", "next" => "step 15");
+        assert_eq!(s.eval("by"), "2");
+
+        // What came with an edit is changed by the next.
+        let edit = [
+            ("x => x * by", "x => x * by + n"),
+            ("{sum} {calls}\"", "{sum} {calls} {pair.Second.Length}\""),
+            ("        await Task.Delay(1);", "        await Task.Delay(1);\n        twice++;"),
+        ];
+        assert_eq!(s.reload(&mut copy, &edit).map(|(changed, _)| changed >= 2), Ok(true), "{net:?}");
+        s.mark(&copy, &["slow", "end"]);
+        s.go("continue");
+        s.go("continue");
+        assert_eq!(s.go("continue"), "breakpoint slow", "{net:?}");
+        assert_eq!(s.eval("twice"), "7", "{net:?}");
+        check!(net, s, "continue" => "breakpoint end");
+        assert_eq!(s.eval("slow"), "7", "{net:?}");
+        assert!(s.output.contains("Second = 2,3 } 45 2 3"), "{net:?}: {}", s.output);
+
+        // Nothing but other line numbers.
+        let edit = [("public static class Edited", "// A comment.\n\npublic static class Edited")];
+        assert_eq!(s.reload(&mut copy, &edit), Ok((0, 0)), "{net:?}");
+        let top = s.stack().remove(0);
+        assert_eq!(top["line"], copy.line("end"), "{net:?}");
+
+        // What the runtime cannot do is said, and does no harm.
+        let edit = [("public class Holder", "public class Holder : List<int>")];
+        let error = s.reload(&mut copy, &edit).unwrap_err();
+        assert!(error.contains("restart"), "{error}");
+        s.mark(&copy, &[]);
+        assert_eq!(s.go("continue"), "exited 7", "{net:?}");
+        assert!(s.output.contains("slow 39"), "{net:?}: {}", s.output);
+    });
+}

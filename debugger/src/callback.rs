@@ -42,9 +42,10 @@ pub enum Callback {
     /// Old code is about to run a line that has new code.
     Remap {
         thread: Thread,
-        new: Function,
         offset: u32,
     },
+    /// A method has gone over to its new code.
+    Remapped(Thread),
     Exited,
     Failed(i32),
     /// Nothing the engine cares about, but the program waits all the same.
@@ -183,11 +184,12 @@ unsafe extern "system" fn failed(this: Raw, _: Raw, code: i32, _: u32) -> i32 {
     unsafe { send::<0>(this, Ok(Callback::Failed(code))) }
 }
 
-unsafe extern "system" fn remap(this: Raw, _: Raw, thread: Raw, _: Raw, new: Raw, offset: u32) -> i32 {
-    unsafe {
-        let what = || Ok(Callback::Remap { thread: lent(thread)?, new: lent(new)?, offset });
-        send::<1>(this, what())
-    }
+unsafe extern "system" fn remap(this: Raw, _: Raw, thread: Raw, _: Raw, _: Raw, offset: u32) -> i32 {
+    unsafe { send::<1>(this, lent(thread).map(|thread| Callback::Remap { thread, offset })) }
+}
+
+unsafe extern "system" fn remapped(this: Raw, _: Raw, thread: Raw, _: Raw) -> i32 {
+    unsafe { send::<1>(this, lent(thread).map(Callback::Remapped)) }
 }
 
 unsafe extern "system" fn exception(this: Raw, _: Raw, thread: Raw, frame: Raw, offset: u32, kind: i32, _: u32) -> i32 {
@@ -215,6 +217,7 @@ fn tables() -> Tables {
     second.resize(11, other::<1> as Method);
     second[3] = remap as Method;
     second[7] = exception as Method;
+    second[9] = remapped as Method;
     let mut third = vec![query::<2> as Method, add::<2> as Method, release::<2> as Method];
     third.resize(4, other::<2> as Method);
     let mut fourth = vec![query::<3> as Method, add::<3> as Method, release::<3> as Method];

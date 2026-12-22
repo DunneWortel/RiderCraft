@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, ensure};
 
 use crate::{
     com::{self, Interface as _},
-    engine::{Engine, Spot},
+    engine::{Engine, NEWEST, Spot},
     scene::FrameRef,
     units::Ty,
     values::{Place, Val},
@@ -76,7 +76,7 @@ impl Engine {
     fn task_of(&self, frame: &com::Frame) -> Result<Val> {
         let spot = self.spot(frame)?;
         let unit = &self.units.all[spot.unit];
-        unit.pdb.as_ref().and_then(|pdb| pdb.kickoff(spot.method)).context("not an async method")?;
+        unit.symbols(&spot).and_then(|pdb| pdb.kickoff(spot.method)).context("not an async method")?;
         let machine = self.read(&frame.cast::<com::IlFrame>()?.argument(0)?)?;
         self.named_field(&self.builder_of(&machine)?, "m_task")
     }
@@ -125,6 +125,6 @@ impl Engine {
         let state = self.named_field(machine, "<>1__state").ok()?.as_bits()? as i32;
         let offset = usize::try_from(state).ok().and_then(|state| Some(pdb.awaits(method).get(state)?.leaves));
         let offset = offset.unwrap_or(0);
-        Some(Spot { unit: *unit, method, offset, point: pdb.line_at(method, offset) })
+        Some(Spot { unit: *unit, method, version: NEWEST, offset, point: pdb.line_at(method, offset) })
     }
 }

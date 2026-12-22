@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 
 use crate::{
     com::{self, Interface as _},
-    engine::{Engine, Spot},
+    engine::{Engine, NEWEST, Spot},
     il,
     metadata::{row_of, table, table_of},
     values::Val,
@@ -123,7 +123,7 @@ impl Engine {
     /// or has failed.
     fn resumes(&self, frame: &com::Frame, spot: &Spot, from: u32) -> Vec<u32> {
         let unit = &self.units.all[spot.unit];
-        let clauses = il::clauses(unit.image().whole_body(unit.meta(), spot.method).0);
+        let clauses = il::clauses(unit.whole_body(spot));
         let handlers =
             clauses.iter().filter(|clause| clause.covers.contains(&(from - 1))).map(|clause| clause.handler.start);
         let normal = frame_code(frame).ok().and_then(|code| {
@@ -137,7 +137,7 @@ impl Engine {
     fn waits(&self, spot: &Spot) -> Vec<(u32, u32)> {
         let unit = &self.units.all[spot.unit];
         let meta = unit.meta();
-        let code = unit.code(spot.method);
+        let code = unit.code(spot);
         let waits = |call: &il::Instruction| {
             let mut to = call.token(code).filter(|_| call.code == 0x28)?;
             if table_of(to) == table::METHOD_SPEC {
@@ -179,7 +179,7 @@ impl Engine {
         let of = meta.find_type("System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1");
         let mut methods = meta.methods(of.context("no such tasks")?);
         let method = methods.find(|method| meta.method_name(*method) == "NotifyDebuggerOfRuntimeAsyncState");
-        Ok(Spot { unit: core, method: method.context("no notification")?, offset: 0, point: None })
+        Ok(Spot { unit: core, method: method.context("no notification")?, version: NEWEST, offset: 0, point: None })
     }
 }
 

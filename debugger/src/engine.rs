@@ -86,9 +86,14 @@ pub struct Mark {
 pub struct Spot {
     pub unit: usize,
     pub method: u32,
+    /// Which of the method's versions: it may still run old code.
+    pub version: u32,
     pub offset: u32,
     pub point: Option<Point>,
 }
+
+/// The version of a method that runs when it is next called.
+pub const NEWEST: u32 = u32::MAX;
 
 pub struct Engine {
     pub wire: Wire,
@@ -441,7 +446,17 @@ impl Engine {
                 self.output("console", &format!("The debugger lost the program: {}\n", com::Failed(code)));
                 self.exited();
             }
-            Callback::Remap { .. } | Callback::Evaluated { .. } | Callback::Other => self.go(),
+            Callback::Remap { thread, offset } => {
+                if let Err(error) = self.remap(&thread, offset) {
+                    log::debug!("goes on in old code: {error:#}");
+                }
+                self.go();
+            }
+            Callback::Remapped(thread) => match thread.id() {
+                Ok(id) if self.remapped(id) => self.stop(id, "step", "", None),
+                _ => self.go(),
+            },
+            Callback::Evaluated { .. } | Callback::Other => self.go(),
         }
     }
 
@@ -570,7 +585,7 @@ impl Engine {
     }
 
     /// Methods that ask to be stepped through are not the user's code.
-    fn exempt(&self, at: usize) {
+    pub fn exempt(&self, at: usize) {
         let unit = &self.units.all[at];
         let meta = unit.meta();
         let asks = |of: u32| {
@@ -760,8 +775,10 @@ impl Engine {
         let unit = self.units.of_module(&function.module()?).context("in code made at run time")?;
         let method = function.token()?;
         let (offset, _) = frame.cast::<com::IlFrame>()?.ip()?;
-        let point = self.units.all[unit].pdb.as_ref().and_then(|pdb| pdb.line_at(method, offset));
-        Ok(Spot { unit, method, offset, point })
+        let version = function.cast::<com::Function2>().and_then(|function| function.version());
+        let mut spot = Spot { unit, method, version: version.unwrap_or(NEWEST), offset, point: None };
+        spot.point = self.units.all[unit].symbols(&spot).and_then(|pdb| pdb.line_at(method, offset));
+        Ok(spot)
     }
 
     pub fn is_mine(&self, spot: &Spot) -> bool {

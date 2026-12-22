@@ -144,7 +144,7 @@ impl Engine {
             let index = index.checked_sub(first).context("`this`")? as usize;
             meta.method_signature(spot.method).params.get(index).context("no such parameter")?.clone()
         } else {
-            let mut reader = Reader(unit.image().locals(meta, spot.method));
+            let mut reader = Reader(unit.locals(&spot));
             reader.u8();
             ensure!(index < reader.compressed(), "no such variable");
             let mut read = || {

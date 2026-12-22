@@ -2,7 +2,7 @@
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -10,9 +10,12 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
+    body::{self, Header},
     com::{self, Interface as _},
+    engine::Spot,
     metadata::{Image, Metadata, Reader, Sig, Signature, row_of, table::*, table_of, token},
     pdb::Pdb,
+    reload::{Bodies, Slots, Update},
 };
 
 pub mod prim {
@@ -141,10 +144,31 @@ pub struct Unit {
     pub path: PathBuf,
     /// The assembly's name.
     pub name: String,
-    pub pdb: Option<Pdb>,
+    /// What is known about the newest code.
+    pub pdb: Option<Rc<Pdb>>,
     pub loaded: bool,
-    data: Vec<u8>,
-    metadata: OnceCell<Metadata>,
+    data: Rc<[u8]>,
+    metadata: OnceCell<Rc<Metadata>>,
+    /// The code that has come instead of that in the file.
+    pub bodies: Rc<Bodies>,
+    pub slots: Slots,
+    /// How often the runtime was given other code.
+    pub edits: u32,
+    /// The id of the last such edit.
+    pub last: [u8; 16],
+    /// What was before each edit, for methods that still run old code.
+    past: Rc<Vec<Past>>,
+}
+
+#[derive(Clone)]
+struct Past {
+    /// Versions of a method below this one were before the edit.
+    version: u32,
+    replaced: HashSet<u32>,
+    pdb: Option<Rc<Pdb>>,
+    bodies: Rc<Bodies>,
+    /// Where the statements went.
+    moves: HashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl Unit {
@@ -164,12 +188,26 @@ impl Unit {
             }
         };
         let image = Image::parse(&data, false)?;
-        let pdb = Pdb::find(&path, image.symbols());
+        let pdb = Pdb::find(&path, image.symbols()).map(Rc::new);
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let mut unit = Self { com: module, base, path, name, pdb, loaded: true, data, metadata: OnceCell::new() };
+        let mut unit = Self {
+            com: module,
+            base,
+            path,
+            name,
+            pdb,
+            loaded: true,
+            data: data.into(),
+            metadata: OnceCell::new(),
+            bodies: Rc::default(),
+            slots: Slots::new(),
+            edits: 0,
+            last: [0; 16],
+            past: Rc::default(),
+        };
         if unit.pdb.is_some() || unit.name.contains(['<', ' ']) || unit.name.is_empty() {
             // The file may be called something else than the assembly.
-            unit.metadata.set(image_metadata(&unit.data)?).ok();
+            unit.metadata.set(Rc::new(image_metadata(&unit.data)?)).ok();
             unit.name = unit.meta().string(ASSEMBLY, 1, 7).to_string();
         }
         Ok(unit)
@@ -177,10 +215,11 @@ impl Unit {
 
     pub fn meta(&self) -> &Metadata {
         self.metadata.get_or_init(|| {
-            image_metadata(&self.data).unwrap_or_else(|error| {
+            let read = image_metadata(&self.data).unwrap_or_else(|error| {
                 log::warn!("{}: {error:#}", self.path.display());
                 Metadata::empty()
-            })
+            });
+            Rc::new(read)
         })
     }
 
@@ -188,9 +227,85 @@ impl Unit {
         Image::parse(&self.data, false).expect("it was read before")
     }
 
+    /// What was before the code that a spot is in was changed, if it was.
+    fn past(&self, spot: &Spot) -> Option<&Past> {
+        self.past.iter().find(|past| spot.version < past.version && past.replaced.contains(&spot.method))
+    }
+
+    pub fn is_old(&self, spot: &Spot) -> bool {
+        self.past(spot).is_some()
+    }
+
+    /// What is known about the code that a spot is in.
+    pub fn symbols(&self, spot: &Spot) -> Option<&Pdb> {
+        match self.past(spot) {
+            Some(past) => past.pdb.as_deref(),
+            None => self.pdb.as_deref(),
+        }
+    }
+
+    /// A method's code with its header.
+    pub fn whole_body(&self, spot: &Spot) -> &[u8] {
+        let bodies = self.past(spot).map_or(&self.bodies, |past| &past.bodies);
+        match bodies.get(&spot.method) {
+            Some(body) => body,
+            None => self.image().whole_body(self.meta(), spot.method).0,
+        }
+    }
+
     /// A method's instructions.
-    pub fn code(&self, method: u32) -> &[u8] {
-        self.image().body(self.meta(), method)
+    pub fn code(&self, spot: &Spot) -> &[u8] {
+        body::code_or_none(self.whole_body(spot))
+    }
+
+    /// The signature of a method's local variables.
+    pub fn locals(&self, spot: &Spot) -> &[u8] {
+        match row_of(Header::of(self.whole_body(spot)).locals) {
+            0 => &[],
+            row => self.meta().blob(STANDALONE_SIG, row, 0),
+        }
+    }
+
+    /// Where a statement of old code is in the newest.
+    pub fn moved(&self, spot: &Spot) -> Option<u32> {
+        let mut offset = spot.offset;
+        let edits = self.past.iter().filter(|past| spot.version < past.version);
+        for past in edits.filter(|past| past.replaced.contains(&spot.method)) {
+            offset = past.moves.get(&spot.method)?.iter().find(|(from, _)| *from == offset)?.1;
+        }
+        Some(offset)
+    }
+
+    /// The module after an edit.
+    pub fn changed(&self, update: Update) -> Self {
+        let mut past = self.past.to_vec();
+        past.push(Past {
+            version: self.edits + 2,
+            replaced: update.replaced,
+            pdb: self.pdb.clone(),
+            bodies: self.bodies.clone(),
+            moves: update.moves,
+        });
+        let is_real = update.whole.is_some();
+        let metadata = OnceCell::new();
+        if let Some(meta) = update.whole.map(Rc::new).or_else(|| self.metadata.get().cloned()) {
+            let _ = metadata.set(meta);
+        }
+        Self {
+            com: self.com.clone(),
+            base: self.base,
+            path: self.path.clone(),
+            name: self.name.clone(),
+            pdb: Some(Rc::new(update.pdb)),
+            loaded: self.loaded,
+            data: self.data.clone(),
+            metadata,
+            bodies: Rc::new(update.bodies),
+            slots: update.slots,
+            edits: self.edits + is_real as u32,
+            last: if is_real { update.id } else { self.last },
+            past: Rc::new(past),
+        }
     }
 }
 
@@ -273,8 +388,19 @@ impl Units {
             loaded: false,
             data: old.data.clone(),
             metadata: OnceCell::new(),
+            bodies: Rc::default(),
+            slots: Slots::new(),
+            edits: 0,
+            last: [0; 16],
+            past: Rc::default(),
         };
         self.all[at] = Rc::new(gone);
+        self.forget_types();
+    }
+
+    /// Its tokens stay, but types may have come.
+    pub fn change(&mut self, at: usize, unit: Unit) {
+        self.all[at] = Rc::new(unit);
         self.forget_types();
     }
 
