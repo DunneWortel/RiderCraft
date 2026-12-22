@@ -12,28 +12,29 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
 | Edit C# with semantic colours | Yes | window |
-| Completion | Yes; no icons for kinds | window |
-| Completion of `override` | Yes | no |
+| Look | Rider's dark colours; system fonts instead of Inter and JetBrains Mono, own icons | window |
+| Completion | Yes; no icons for kinds | window, test |
+| Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |
-| Framework code | Decompiled by the language server, read-only | no |
+| Framework code | Decompiled by the language server, read-only | window |
 | Errors while typing, problems list | Yes | window |
-| Search everywhere | Types, members and files; no actions or settings | test, server |
-| Find usages | Yes; not grouped by kind of use | test, server |
-| Rename | Whole solution; no conflict warning, does not rename the file | test, server |
+| Search everywhere | Types, members and files; no actions or settings | window, test, server |
+| Find usages | Yes; not grouped by kind of use | window, test, server |
+| Rename | Whole solution; no conflict warning, does not rename the file | window, test, server |
 | Format file | Yes | test, server |
-| Find in files | Case, whole words, regular expressions; no file mask | test |
-| Replace in files | All matches at once, with .NET groups; not one by one | test |
-| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | test, server |
-| Parameter info | Yes | test, server |
-| Go to implementation, file structure | Yes | test, server |
+| Find in files | Case, whole words, regular expressions; no file mask | window, test |
+| Replace in files | All matches at once, with .NET groups; not one by one | window, test |
+| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | window, test, server |
+| Parameter info | Yes | window, test, server |
+| Go to implementation, file structure | Yes | window, test, server |
 | Build, run, test | Through `dotnet`, as text output | window |
-| Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | test, `dotnet test` |
-| Files changed by other programs | Reload, or ask which version to keep | test |
+| Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
+| Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Missing | |
 | Terminal | Missing | |
 | Git | Missing | |
 | NuGet | Missing | |
-| Settings, themes, key maps | Missing | |
+| Settings, themes, key maps | Missing; one dark theme | |
 | Plugins | Not planned | |
 
 | Platform | State |
