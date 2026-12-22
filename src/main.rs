@@ -14,7 +14,7 @@ use workspace::Workspace;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    // `halyard App.sln`, a project, or a folder that holds one.
+    // `ridercraft App.sln`, a project, or a folder that holds one.
     let target: Option<PathBuf> =
         std::env::args_os().nth(1).and_then(|a| std::path::absolute(a).ok());
 
@@ -28,7 +28,7 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, |window, cx| {
-            window.set_window_title("Halyard");
+            window.set_window_title("RiderCraft");
             cx.new(|cx| Workspace::new(target, window, cx))
         });
         cx.spawn(async move |_| {

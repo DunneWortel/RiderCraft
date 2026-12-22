@@ -1,9 +1,9 @@
 [package]
-name = "halyard"
+name = "ridercraft"
 version = "0.1.0"
 edition = "2024"
 
-default-run = "halyard"
+default-run = "ridercraft"
 
 [dependencies]
 env_logger = "0.11"

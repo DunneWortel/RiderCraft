@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pillow"]
 # ///
-"""Drives a running Halyard window without touching the real mouse.
+"""Drives a running RiderCraft window without touching the real mouse.
 
 uv run scripts/drive.py shot out.png | click X Y | type TEXT | wait SECONDS   (chainable)
 Coordinates are pixels in the screenshot.
@@ -29,10 +29,10 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 def find():
     # The first start of a new build is slow.
     for _ in range(80):
-        if hwnd := u.FindWindowW(None, "Halyard"):
+        if hwnd := u.FindWindowW(None, "RiderCraft"):
             return hwnd
         time.sleep(0.25)
-    sys.exit("no Halyard window")
+    sys.exit("no RiderCraft window")
 
 
 def shot(hwnd, path):

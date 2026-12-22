@@ -499,7 +499,7 @@ impl Workspace {
                 .items_center()
                 .gap_1()
                 .pr_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Halyard"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("RiderCraft"))
                 .child(
                     button("open", IconName::FolderOpen, "Open solution")
                         .on_click(cx.listener(|this, _, w, cx| this.open_solution(&OpenSolution, w, cx))),

@@ -1,4 +1,4 @@
-# Halyard
+# RiderCraft
 
 A native .NET IDE written in Rust with [gpui](https://www.gpui.rs), rendered with Vulkan.
 
