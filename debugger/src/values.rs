@@ -49,10 +49,23 @@ pub struct Val {
 }
 
 pub enum Place {
-    Slot { thread: u32, frame: usize, argument: bool, index: u32 },
-    Field { of: Val, field: Field },
-    Element { of: Val, index: u32 },
+    Slot {
+        thread: u32,
+        frame: usize,
+        argument: bool,
+        index: u32,
+    },
+    Field {
+        of: Val,
+        field: Field,
+    },
+    Element {
+        of: Val,
+        index: u32,
+    },
     Static(Field),
+    /// What a pointer points to.
+    Target(Val),
 }
 
 impl Val {
@@ -196,6 +209,11 @@ impl Engine {
         if let Some(kind) = number {
             let size = value.size()? as usize;
             ensure!(size <= 8, "a value of {size} bytes");
+            if let Ty::Pointer(_) = ty
+                && let Ok(pointer) = value.cast::<com::ReferenceValue>()
+            {
+                return Ok(Val::new(ty, Kind::Bits(pointer.get()?)));
+            }
             let mut bytes = [0; 8];
             value.cast::<com::GenericValue>()?.get(bytes.as_mut_ptr())?;
             return Ok(Val::new(ty, Kind::Bits(crate::units::read_bits(kind, &bytes))));
@@ -256,8 +274,13 @@ impl Engine {
                 let array = inside(of.handle().context("not in the program")?)?;
                 array.cast::<com::ArrayValue>()?.at(*index)?
             }
+            Place::Target(pointer) => {
+                ensure!(pointer.as_bits() != Some(0), "System.NullReferenceException: the pointer is null");
+                let place = pointer.place.as_ref().context("the pointer is not in the program")?;
+                self.fetch(place)?.cast::<com::ReferenceValue>()?.dereference()?
+            }
             Place::Static(field) => {
-                let frame = self.focus.and_then(|(thread, frame)| self.frame(thread, frame).ok());
+                let frame = self.focus.and_then(|(thread, _)| self.frame(thread, 0).ok());
                 let domain = self.domain()?;
                 let owner = self.units.to_com(&field.owner, &domain)?;
                 owner.static_field(field.token, frame.as_ref())?
@@ -667,7 +690,7 @@ impl Engine {
                 message => self.later.push_back(message),
             }
         };
-        self.frames.borrow_mut().clear();
+        self.forget_frames();
         let _ = process.set_all_threads_debug_state(0, None);
         if aborted {
             bail!("it took too long");

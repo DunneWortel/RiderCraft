@@ -6,6 +6,7 @@ use crate::{
     com::{self, Interface as _},
     engine::{Engine, Spot},
     metadata::row_of,
+    runs::Run,
     units::{Ty, made},
     values::{Kind, Val},
 };
@@ -35,6 +36,14 @@ enum What {
     Leaves(u32),
     /// The same run of the method goes on.
     Resumes(Val),
+    /// The same, for a method without a state machine. At other offsets it
+    /// was still at another `await`.
+    Again(Run),
+    /// A method that waited goes on, and the step ends there.
+    Back(Run),
+    /// A chain of methods without state machines got a task, because one of
+    /// them waits. It is that of the step if this run has left the stack.
+    Suspends(Run),
     /// The task of the method that was left is waited for no more.
     Completed,
     /// The step ends here if its thread comes by.
@@ -93,6 +102,7 @@ impl Engine {
         let frame = self.frame(thread, 0)?;
         let spot = self.spot(&frame).ok().filter(|spot| self.is_mine(spot));
         let mut range = None;
+        let own = self.runs_async(thread);
         if let Some(spot) = &spot {
             let unit = self.units.all[spot.unit].clone();
             let pdb = unit.pdb.as_ref().context("no symbols")?;
@@ -114,8 +124,18 @@ impl Engine {
             range = pdb
                 .point_at(spot.method, spot.offset)
                 .map(|(point, next)| [point.offset, next.unwrap_or(unit.code(spot.method).len() as u32)]);
+            if own {
+                if how == How::Out || spot.point.as_ref() == last {
+                    if self.await_callers(thread)? {
+                        return Ok(());
+                    }
+                    how = How::Out;
+                } else if let Some(range) = range {
+                    self.await_rest(thread, spot, range)?;
+                }
+            }
         }
-        let stepper = frame.stepper()?;
+        let stepper = self.frame(thread, 0)?.stepper()?;
         stepper.set_intercept_mask(0)?;
         // This has to come first: a new stepper stops at unmapped code, which
         // does not go together with "just my code".
@@ -129,7 +149,62 @@ impl Engine {
         Ok(())
     }
 
+    /// Follows a method without a state machine through each `await` of a
+    /// statement.
+    fn await_rest(&mut self, thread: u32, spot: &Spot, range: [u32; 2]) -> Result<()> {
+        let resumes = self.awaits_in(thread, range)?;
+        if resumes.is_empty() {
+            return Ok(());
+        }
+        let (run, callers) = self.run_and_callers(thread)?;
+        for offset in resumes {
+            self.trap(spot, offset, What::Again(run.clone()))?;
+        }
+        // An exception can get past the method.
+        for caller in callers.iter().filter(|caller| self.is_mine(&caller.spot)).collect::<Vec<_>>() {
+            for offset in &caller.resumes[1.min(caller.resumes.len())..] {
+                self.trap(&caller.spot, *offset, What::Back(caller.run.clone()))?;
+            }
+        }
+        self.expect_task(thread, run)
+    }
+
+    fn expect_task(&mut self, thread: u32, run: Run) -> Result<()> {
+        if run.chain().is_some() {
+            return Ok(());
+        }
+        self.focus = Some((thread, 0));
+        match self.tell_of_tasks() {
+            Ok(spot) => self.trap(&spot, 0, What::Suspends(run)),
+            Err(error) => {
+                log::warn!("a step may get lost: {error:#}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Follows a method without a state machine to what waits for it. Without
+    /// that, it is stepped out of like any other method.
+    fn await_callers(&mut self, thread: u32) -> Result<bool> {
+        let (run, callers) = self.run_and_callers(thread)?;
+        let mut found = false;
+        for caller in callers.iter().filter(|caller| self.is_mine(&caller.spot)).collect::<Vec<_>>() {
+            let skipped = if found { 1.min(caller.resumes.len()) } else { 0 };
+            for offset in &caller.resumes[skipped..] {
+                self.trap(&caller.spot, *offset, What::Back(caller.run.clone()))?;
+            }
+            found = true;
+        }
+        self.step.as_mut().context("no step")?.how = How::Out;
+        if let (false, Some(task)) = (found, run.chain()) {
+            return Ok(self.await_task(thread, &task.clone()));
+        }
+        self.expect_task(thread, run)?;
+        Ok(found)
+    }
+
     fn trap(&mut self, spot: &Spot, offset: u32, what: What) -> Result<()> {
+        log::debug!("a trap at {:x} +{offset:x}", spot.method);
         let code = self.units.all[spot.unit].com.function(spot.method)?.il_code()?;
         let at = code.breakpoint(offset)?;
         at.activate(1)?;
@@ -138,10 +213,20 @@ impl Engine {
     }
 
     /// The step came somewhere. Whether that is where it ends.
-    pub fn stepped(&mut self, thread: u32) -> bool {
+    pub fn stepped(&mut self, thread: u32, caught: bool) -> bool {
         let Some(step) = &mut self.step else {
             return false;
         };
+        // The method waits. A breakpoint is where it goes on.
+        let run = step.traps.iter().find_map(|trap| match &trap.what {
+            What::Again(run) => Some(run.clone()),
+            _ => None,
+        });
+        if !caught && run.is_some_and(|run| !self.is_on_stack(thread, &run)) {
+            self.step.as_mut().expect("a step").cancel_stepper();
+            return false;
+        }
+        let step = self.step.as_mut().expect("a step");
         step.thread = thread;
         let how = step.how;
         let Ok(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)) else {
@@ -235,6 +320,28 @@ impl Engine {
                 self.focus = Some((thread, 0));
                 report(self.plan());
             }
+            What::Again(run) => {
+                let run = run.clone();
+                if !self.is_run(thread, &run) {
+                    return Trapped::On;
+                }
+                self.step.as_mut().expect("a step").thread = thread;
+                if self.starts_line(thread) {
+                    return Trapped::Arrived;
+                }
+                report(self.plan());
+            }
+            What::Back(run) => {
+                let run = run.clone();
+                if self.is_run(thread, &run) {
+                    return Trapped::Arrived;
+                }
+            }
+            What::Suspends(run) => {
+                if thread == own && !self.is_on_stack(thread, run) {
+                    report(self.suspended(thread));
+                }
+            }
             What::Completed => {
                 let step = self.step.as_mut().expect("a step");
                 step.thread = thread;
@@ -243,6 +350,42 @@ impl Engine {
             }
         }
         Trapped::On
+    }
+
+    fn starts_line(&self, thread: u32) -> bool {
+        let Ok(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)) else {
+            return false;
+        };
+        let pdb = self.units.all[spot.unit].pdb.as_ref();
+        let point = pdb.and_then(|pdb| pdb.point_at(spot.method, spot.offset));
+        point.is_some_and(|(point, _)| !point.is_hidden() && point.offset == spot.offset)
+    }
+
+    /// The method of the step has left the stack, and this is the first that
+    /// is known of the task that stands for it.
+    fn suspended(&mut self, thread: u32) -> Result<()> {
+        let task = self.read(&self.frame(thread, 0)?.cast::<com::IlFrame>()?.argument(0)?)?;
+        let step = self.step.as_mut().context("no step")?;
+        step.cancel_stepper();
+        let mut left = false;
+        step.traps.retain_mut(|trap| {
+            match &mut trap.what {
+                What::Again(run) | What::Back(run) => {
+                    run.joins(&task);
+                    left = true;
+                }
+                What::Suspends(_) => {
+                    let _ = trap.at.activate(0);
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        if !left {
+            self.await_task(thread, &task);
+        }
+        Ok(())
     }
 
     /// The method leaves the thread. The step goes on where it comes back.
@@ -285,12 +428,7 @@ impl Engine {
         let ask = |engine: &mut Self| -> Result<()> {
             let machine = engine.at(crate::values::Place::Slot { thread, frame: 0, argument: true, index: 0 })?;
             let builder = engine.builder_of(&machine)?;
-            engine.call_named(&builder, "SetNotificationForWaitCompletion", &[Val::bool(true)])?;
-            let task = engine.units.find_ty("System.Threading.Tasks.Task", Vec::new())?;
-            let methods = engine.units.methods(&task, "NotifyDebuggerOfWaitCompletion");
-            let method = methods.first().context("no notification")?;
-            let spot = Spot { unit: method.unit, method: method.token, offset: 0, point: None };
-            engine.trap(&spot, 0, What::Completed)
+            engine.expect_completion(&builder)
         };
         match ask(self) {
             Ok(()) => Ok(true),
@@ -300,6 +438,26 @@ impl Engine {
                 Ok(false)
             }
         }
+    }
+
+    /// The same, for the task of methods without state machines.
+    fn await_task(&mut self, thread: u32, task: &Val) -> bool {
+        self.focus = Some((thread, 0));
+        let asked = self.expect_completion(task);
+        if let Err(error) = &asked {
+            log::debug!("no notice of the end: {error:#}");
+        }
+        asked.is_ok()
+    }
+
+    /// `of` is a task, or what makes one.
+    fn expect_completion(&mut self, of: &Val) -> Result<()> {
+        self.call_named(of, "SetNotificationForWaitCompletion", &[Val::bool(true)])?;
+        let task = self.units.find_ty("System.Threading.Tasks.Task", Vec::new())?;
+        let methods = self.units.methods(&task, "NotifyDebuggerOfWaitCompletion");
+        let method = methods.first().context("no notification")?;
+        let spot = Spot { unit: method.unit, method: method.token, offset: 0, point: None };
+        self.trap(&spot, 0, What::Completed)
     }
 
     /// Whether a type was made for a method that waits or yields.

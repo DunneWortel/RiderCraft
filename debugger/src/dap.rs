@@ -276,7 +276,7 @@ impl Engine {
             "goto" => {
                 let offset = ask["targetId"].as_u64().context("no target")? as u32;
                 self.frame(thread_of(ask), 0)?.cast::<com::IlFrame>()?.set_ip(offset)?;
-                self.frames.borrow_mut().clear();
+                self.forget_frames();
                 self.shown_frames.clear();
                 self.nodes.clear();
                 Ok(json!({}))

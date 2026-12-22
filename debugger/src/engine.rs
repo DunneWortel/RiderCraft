@@ -135,6 +135,8 @@ pub struct Engine {
     pub failure: Option<Val>,
     /// The frames of threads, for as long as the program stands still.
     pub frames: RefCell<HashMap<u32, Vec<com::Frame>>>,
+    /// Frames of methods that wait, which are on no thread.
+    pub suspended: RefCell<HashMap<u32, Vec<com::Frame>>>,
     pub shown_frames: Vec<(u32, FrameRef)>,
     pub nodes: Vec<Node>,
     /// How many values deep a text for a value is being made.
@@ -171,6 +173,7 @@ impl Engine {
             thrown: None,
             failure: None,
             frames: RefCell::default(),
+            suspended: RefCell::default(),
             shown_frames: Vec::new(),
             nodes: Vec::new(),
             depth: 0,
@@ -247,7 +250,7 @@ impl Engine {
 
     /// Lets the program go on, once for each time it was stopped.
     pub fn go_on(&self) -> com::Result<()> {
-        self.frames.borrow_mut().clear();
+        self.forget_frames();
         match &self.process {
             Some(process) => process.go_on(0),
             None => Ok(()),
@@ -302,7 +305,7 @@ impl Engine {
         }
         let process = self.process.clone().context("the program is not running")?;
         process.stop(0)?;
-        self.frames.borrow_mut().clear();
+        self.forget_frames();
         let ids: Vec<u32> = process.threads()?.all::<com::Thread>().iter().filter_map(|t| t.id().ok()).collect();
         let mine = |id: &&u32| self.frames_of(**id).iter().any(|f| self.spot(f).is_ok_and(|s| self.is_mine(&s)));
         let thread = ids.iter().find(|id| **id == wanted).filter(mine).or(ids.iter().find(mine)).or(ids.first());
@@ -371,7 +374,7 @@ impl Engine {
     }
 
     fn callback(&mut self, callback: Callback) {
-        self.frames.borrow_mut().clear();
+        self.forget_frames();
         match callback {
             Callback::ModuleLoaded(module) => {
                 self.module_loaded(module);
@@ -394,11 +397,11 @@ impl Engine {
                     _ => self.go(),
                 }
             }
-            Callback::Step { thread, stepper } => {
+            Callback::Step { thread, stepper, caught } => {
                 let ours = self.step.as_ref().is_some_and(|step| step.is(&stepper));
                 match thread.id() {
                     Ok(id) if ours => {
-                        if self.stepped(id) {
+                        if self.stepped(id, caught) {
                             self.stop(id, "step", "", None);
                         } else {
                             self.go();
@@ -726,6 +729,11 @@ impl Engine {
         frames
     }
 
+    pub fn forget_frames(&self) {
+        self.frames.borrow_mut().clear();
+        self.suspended.borrow_mut().clear();
+    }
+
     fn throws(&self, frame: &com::Frame) -> bool {
         let Ok(spot) = self.spot(frame) else {
             return false;
@@ -735,7 +743,16 @@ impl Engine {
     }
 
     pub fn frame(&self, thread: u32, index: usize) -> Result<com::Frame> {
-        self.frames_of(thread).into_iter().nth(index).context("the thread runs no .NET code")
+        let frames = self.frames_of(thread);
+        if let Some(frame) = frames.get(index) {
+            return Ok(frame.clone());
+        }
+        if !self.suspended.borrow().contains_key(&thread) {
+            self.waiting(thread);
+        }
+        let suspended = self.suspended.borrow();
+        let frame = suspended.get(&thread).and_then(|waiting| waiting.get(index - frames.len()));
+        frame.cloned().context("the thread runs no .NET code")
     }
 
     pub fn spot(&self, frame: &com::Frame) -> Result<Spot> {

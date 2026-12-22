@@ -19,6 +19,8 @@ pub enum Callback {
     Step {
         thread: Thread,
         stepper: Stepper,
+        /// It came to where an exception is handled.
+        caught: bool,
     },
     /// `Debugger.Break()`
     Break {
@@ -141,9 +143,10 @@ unsafe extern "system" fn breakpoint(this: Raw, _: Raw, thread: Raw, breakpoint:
     }
 }
 
-unsafe extern "system" fn step(this: Raw, _: Raw, thread: Raw, stepper: Raw, _: i32) -> i32 {
+unsafe extern "system" fn step(this: Raw, _: Raw, thread: Raw, stepper: Raw, reason: i32) -> i32 {
     unsafe {
-        let what = || Ok(Callback::Step { thread: lent(thread)?, stepper: lent(stepper)? });
+        let caught = matches!(reason, 3 | 4);
+        let what = || Ok(Callback::Step { thread: lent(thread)?, stepper: lent(stepper)?, caught });
         send::<0>(this, what())
     }
 }

@@ -97,7 +97,7 @@ impl Engine {
         eval.val(node)
     }
 
-    fn evaluate_here(&mut self, code: &str) -> Result<Val> {
+    pub fn evaluate_here(&mut self, code: &str) -> Result<Val> {
         let (thread, frame) = self.focus.context("the program is running")?;
         let scene = Rc::new(self.scene(thread, &FrameRef::Running(frame))?);
         self.evaluate_in(&scene, code)
@@ -120,6 +120,10 @@ impl Engine {
     pub fn type_at(&self, place: &Place, now: &Val) -> Ty {
         let declared = match place {
             Place::Field { field, .. } | Place::Static(field) => Some(field.ty.clone()),
+            Place::Target(pointer) => match &pointer.ty {
+                Ty::Pointer(to) => Some((**to).clone()),
+                _ => None,
+            },
             Place::Element { of, .. } => match &of.ty {
                 Ty::Array(of, _) => Some((**of).clone()),
                 _ => None,
@@ -1253,8 +1257,9 @@ impl<'e> Eval<'e> {
         self.engine.array_of(&ty, items[from as usize..to as usize].to_vec())
     }
 
-    fn pointed(&mut self, _: &Val) -> Result<Val> {
-        bail!("the debugger does not follow pointers")
+    fn pointed(&mut self, pointer: &Val) -> Result<Val> {
+        ensure!(matches!(pointer.ty, Ty::Pointer(_)), "not a pointer");
+        self.engine.at(Place::Target(pointer.clone()))
     }
 
     // Calls

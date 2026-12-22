@@ -386,6 +386,10 @@ interface!(Function (0xcc7bcaf3 0x8a68 0x11d2 0x983c0000f808342d) {
     10 current_version() -> u32;
 });
 
+interface!(NativeFrame (0x03e26314 0x4f76 0x11d3 0x88c6006097945418) {
+    4 code() -> Code;
+});
+
 interface!(Function2 (0xef0c490b 0x94c3 0x4e4d 0xb629ddc134c532d8) {
     3 set_jmc(on: i32);
     6 version() -> u32;
@@ -396,6 +400,19 @@ interface!(Code (0xcc7bcaf4 0x8a68 0x11d2 0x983c0000f808342d) {
     7 breakpoint(offset: u32) -> FunctionBreakpoint;
     10 il_to_native(count: u32, got: *mut u32, into: *mut [u32; 3]);
 });
+
+impl Code {
+    /// Which instructions became which machine code: an offset in the method,
+    /// and where its code starts and ends.
+    pub fn mapping(&self) -> Result<Vec<[u32; 3]>> {
+        let mut count = 0;
+        self.il_to_native(0, &mut count, std::ptr::null_mut())?;
+        let mut all = vec![[0; 3]; count as usize];
+        self.il_to_native(count, &mut count, all.as_mut_ptr())?;
+        all.truncate(count as usize);
+        Ok(all)
+    }
+}
 
 interface!(Module (0xdba2d8c1 0xe5c5 0x4069 0x8c1310a7c6abf43d) {
     4 base() -> u64;
