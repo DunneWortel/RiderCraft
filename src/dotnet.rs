@@ -1,6 +1,7 @@
 //! Runs the `dotnet` CLI and reads MSBuild's diagnostics out of its output.
 
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -42,7 +43,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn start(args: &[&str], target: &Path, dir: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
+    pub fn start(args: &[impl AsRef<OsStr>], target: &Path, dir: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
         let mut command = Command::new("dotnet");
         command
             .args(args)

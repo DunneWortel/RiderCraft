@@ -6099,6 +6099,7 @@ dependencies = [
  "lsp-types",
  "regex",
  "ropey",
+ "roxmltree",
  "serde_json",
  "url",
 ]

@@ -8,6 +8,7 @@ mod look;
 mod lsp;
 mod search;
 mod solution;
+mod testing;
 mod workspace;
 
 use std::path::PathBuf;

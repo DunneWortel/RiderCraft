@@ -43,6 +43,7 @@ use crate::{
 mod code;
 mod find;
 mod hint;
+mod testing;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,7 @@ use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
 };
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use testing::{TestRun, Tests};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
@@ -150,6 +152,7 @@ enum Panel {
     Problems,
     Usages,
     Find,
+    Tests,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -189,6 +192,7 @@ pub struct Workspace {
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
     find: Find,
+    tests: Tests,
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
     stopped: bool,
@@ -228,6 +232,7 @@ impl Workspace {
             seen: HashSet::new(),
             usages: None,
             find: Find::new(window, cx),
+            tests: Tests::default(),
             hint: None,
             job: None,
             stopped: false,
@@ -262,6 +267,7 @@ impl Workspace {
                     this.startup = 0;
                     this.usages = None;
                     this.find.clear();
+                    this.tests = Tests::default();
                     this.start_server(scan.solution.path.clone(), cx);
                     this.show(scan, cx);
                     this.set_status(format!("Loaded {count}"), cx);
@@ -799,18 +805,39 @@ impl Workspace {
     // Build, run, test
 
     fn start(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_with(task, None, window, cx);
+    }
+
+    /// `filter` is for tests: which ones to run.
+    fn start_with(
+        &mut self,
+        task: Task,
+        filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.job.is_some() {
             return self.set_status("A task is already running", cx);
         }
         let Some(Scan { solution, runnable, .. }) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
-        let (args, target, dir): (&[&str], _, _) = match task {
-            Task::Build => (&["build"], solution.path.clone(), solution.dir().to_path_buf()),
-            Task::Test => (&["test"], solution.path.clone(), solution.dir().to_path_buf()),
+        let mut run = None;
+        let (args, target, dir) = match task {
+            Task::Build => {
+                (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
+            }
+            Task::Test => {
+                let some = filter.is_some();
+                let command = crate::testing::command(&solution.path, filter);
+                let owner = solution.path.clone();
+                run = command.results.map(|folder| TestRun { folder, some, solution: owner });
+                (command.args, solution.path.clone(), solution.dir().to_path_buf())
+            }
             Task::Run => match runnable.get(self.startup) {
                 Some(project) => {
-                    (&["run", "--project"], project.path.clone(), project.dir().to_path_buf())
+                    let args = vec!["run".to_string(), "--project".to_string()];
+                    (args, project.path.clone(), project.dir().to_path_buf())
                 }
                 None => return self.set_status("No project here can be run", cx),
             },
@@ -818,7 +845,7 @@ impl Workspace {
         if !self.save_dirty(window, cx) {
             return;
         }
-        let (job, mut events) = match Job::start(args, &target, &dir) {
+        let (job, mut events) = match Job::start(&args, &target, &dir) {
             Ok(started) => started,
             Err(error) => return self.set_status(format!("{error:#}"), cx),
         };
@@ -828,7 +855,9 @@ impl Workspace {
         let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
         self.checked.retain(|path, _| open.contains(path));
         self.list_problems();
-        self.panel = Some(Panel::Output);
+        if !(task == Task::Test && self.panel == Some(Panel::Tests)) {
+            self.panel = Some(Panel::Output);
+        }
         self.job = Some((task, job));
         self.stopped = false;
         self.set_status(format!("{}…", task.label()), cx);
@@ -841,7 +870,7 @@ impl Workspace {
                 {
                     batch.push(event);
                 }
-                if this.update(cx, |this, cx| this.receive(task, batch, cx)).is_err() {
+                if this.update(cx, |this, cx| this.receive(task, &mut run, batch, cx)).is_err() {
                     break;
                 }
             }
@@ -849,7 +878,13 @@ impl Workspace {
         .detach();
     }
 
-    fn receive(&mut self, task: Task, batch: Vec<Event>, cx: &mut Context<Self>) {
+    fn receive(
+        &mut self,
+        task: Task,
+        run: &mut Option<TestRun>,
+        batch: Vec<Event>,
+        cx: &mut Context<Self>,
+    ) {
         let output = Rc::make_mut(&mut self.output);
         let mut exited = None;
         for event in batch {
@@ -889,7 +924,10 @@ impl Workspace {
             if self.problems.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
-            self.set_status(status, cx);
+            match run.take() {
+                Some(run) => self.show_results(run, code != Some(0), status, cx),
+                None => self.set_status(status, cx),
+            }
         }
         cx.notify();
     }
@@ -1111,6 +1149,7 @@ impl Workspace {
             )
         };
         let list = match shown {
+            Panel::Tests => self.render_test_rows(cx),
             Panel::Output => {
                 let lines = self.output.clone();
                 uniform_list("output", lines.len(), move |range, _, _| {
@@ -1174,7 +1213,7 @@ impl Workspace {
                 })
             }
         };
-        let list = list.flex_1().min_h_0().text_sm();
+        let list = list.flex_1().min_w_0().h_full().text_sm();
         card(cx)
             .child(
                 div()
@@ -1188,13 +1227,22 @@ impl Workspace {
                         Panel::Problems,
                     ))
                     .child(tab("show-find", "Find".into(), Panel::Find))
+                    .child(tab("show-tests", "Tests".into(), Panel::Tests))
                     .children(self.usages.as_ref().map(|found| {
                         let label = format!("{} {}", found.title, found.list.len());
                         tab("show-usages", label, Panel::Usages)
                     })),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
-            .child(list)
+            .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(list)
+                    .when(shown == Panel::Tests, |row| row.child(self.render_details(cx))),
+            )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1266,6 +1314,7 @@ impl Workspace {
             .child(toggle("toggle-output", IconName::SquareTerminal, "Output", Panel::Output))
             .child(toggle("toggle-problems", IconName::CircleAlert, "Problems", Panel::Problems))
             .child(toggle("toggle-find", IconName::Search, "Find in files", Panel::Find))
+            .child(toggle("toggle-tests", IconName::FlaskConical, "Tests", Panel::Tests))
     }
 }
 

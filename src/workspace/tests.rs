@@ -714,3 +714,115 @@ fn a_selection_is_what_to_find(cx: &mut TestAppContext) {
     cx.simulate_input("1");
     assert_eq!(text(&this, cx), "1\ntwo\nthree\n");
 }
+
+/// Finishes a run of tests that left these results: class, name, outcome, trace.
+fn finish_run(
+    this: &Entity<Workspace>,
+    sample: &Sample,
+    some: bool,
+    results: &[(&str, &str, &str, &str)],
+    cx: &mut VisualTestContext,
+) {
+    let (mut found, mut tests) = (String::new(), String::new());
+    for (i, (class, name, outcome, trace)) in results.iter().enumerate() {
+        found += &format!(
+            r#"<UnitTestResult testId="{i}" testName="{class}.{name}" outcome="{outcome}"><Output><ErrorInfo><Message>why</Message><StackTrace>{trace}</StackTrace></ErrorInfo></Output></UnitTestResult>"#
+        );
+        let method = name.split('(').next().unwrap();
+        tests += &format!(
+            r#"<UnitTest id="{i}" storage="a.dll"><TestMethod className="{class}" name="{method}" /></UnitTest>"#
+        );
+    }
+    let folder = sample.path("results");
+    if !results.is_empty() {
+        std::fs::create_dir_all(&folder).unwrap();
+        sample.write("results/a.trx", &format!("<TestRun>{found}{tests}</TestRun>"));
+    }
+    let run = super::TestRun { folder: folder.clone(), some, solution: sample.path("Sample.slnx") };
+    let failed = results.is_empty() || results.iter().any(|(_, _, outcome, _)| *outcome == "Failed");
+    this.update_in(cx, |this, _, cx| this.show_results(run, failed, "Test failed".into(), cx));
+    cx.run_until_parked();
+    assert!(!folder.exists());
+}
+
+fn test_rows(this: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+    this.read_with(cx, |this, _| this.tests.rows.iter().map(|row| row.text()).collect())
+}
+
+#[gpui_kit::test]
+fn test_results_are_listed_and_lead_to_the_failure(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let trace = format!("at X.Y()\n   at N.B.Bad() in {}:line 3", sample.path("App/Program.cs").display());
+    finish_run(
+        &this,
+        &sample,
+        false,
+        &[
+            ("N.A", "Good", "Passed", ""),
+            ("N.B", "Many(a: 1)", "Passed", ""),
+            ("N.B", "Many(a: 2)", "Failed", ""),
+            ("N.B", "Bad", "Failed", &trace),
+            ("N.C", "Later", "NotExecuted", ""),
+        ],
+        cx,
+    );
+    assert_eq!(status(&this, cx), "2 failed, 2 passed, 1 skipped");
+    assert!(this.read_with(cx, |this, _| this.panel == Some(Panel::Tests)));
+    assert_eq!(
+        test_rows(&this, cx),
+        [
+            "N.B: 2 failed, 1 passed",
+            "Bad: why",
+            "Many(a: 1): 0 ms",
+            "Many(a: 2): why",
+            "N.A: 1 passed",
+            "Good: 0 ms",
+            "N.C: 1 skipped",
+            "Later: why",
+        ]
+    );
+
+    // A double click on the failed test opens the line that failed.
+    let click = |row: &'static str, count, cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds(row).unwrap().center();
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: at,
+            click_count: count,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            position: at,
+            click_count: count,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    click("test-row-1", 2, cx);
+    this.read_with(cx, |this, cx| {
+        let document = &this.documents[this.active];
+        assert_eq!(document.path, sample.path("App/Program.cs"));
+        assert_eq!(document.editor.read(cx).cursor_position().line, 2);
+    });
+
+    // Some tests again: theirs are replaced, the others stay.
+    finish_run(
+        &this,
+        &sample,
+        true,
+        &[("N.B", "Many(a: 1)", "Passed", ""), ("N.B", "Many(a: 3)", "Passed", ""), ("N.B", "Bad", "Passed", "")],
+        cx,
+    );
+    assert_eq!(status(&this, cx), "3 passed");
+    assert_eq!(
+        test_rows(&this, cx)[..5],
+        ["N.A: 1 passed", "Good: 0 ms", "N.B: 3 passed", "Bad: 0 ms", "Many(a: 1): 0 ms"]
+    );
+    click("test-row-0", 1, cx);
+    assert_eq!(test_rows(&this, cx)[..2], ["N.A: 1 passed", "N.B: 3 passed"]);
+
+    // A run that got nowhere leaves the results as they are.
+    finish_run(&this, &sample, false, &[], cx);
+    assert_eq!(status(&this, cx), "Test failed");
+    assert_eq!(test_rows(&this, cx).len(), 7);
+}

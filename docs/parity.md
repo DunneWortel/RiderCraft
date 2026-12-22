@@ -27,7 +27,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Parameter info | Yes | test, server |
 | Go to implementation, file structure | Yes | test, server |
 | Build, run, test | Through `dotnet`, as text output | window |
-| Test explorer | Missing | |
+| Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | test, `dotnet test` |
 | Files changed by other programs | Reload, or ask which version to keep | test |
 | Debugger | Missing | |
 | Terminal | Missing | |
