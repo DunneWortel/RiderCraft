@@ -170,7 +170,12 @@ impl Engine {
                     Ok(Val::new(ty.unwrap_or(Ty::Prim(OBJECT)), Kind::Null))
                 }
                 Ok(reference) => self.read_object(&reference.dereference()?),
-                Err(_) => self.read_object(value),
+                Err(_) => {
+                    // An object by its address. The runtime leaves out how
+                    // long a string is, unless it is reached from a reference.
+                    let handle = Handle(value.cast::<com::HeapValue2>()?.handle(1)?);
+                    self.read_object(&handle.0.dereference()?)
+                }
             },
             _ => {
                 let ty = match element {

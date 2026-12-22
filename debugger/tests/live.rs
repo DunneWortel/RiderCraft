@@ -508,6 +508,13 @@ fn objects_are_counted_by_class() {
         let ask = json!({ "class": class["id"], "start": 1, "count": 1 });
         let second = s.ask("heapObjects", ask)["variables"].as_array().unwrap().clone();
         assert_eq!((second.len(), &second[0]["value"]), (1, &all[1]["value"]));
+        // Any of them can be shown.
+        let classes = s.ask("heapClasses", json!({}))["classes"].as_array().unwrap().clone();
+        for class in classes {
+            let ask = json!({ "class": class["id"], "start": 0, "count": 100 });
+            let shown = s.ask("heapObjects", ask)["variables"].as_array().unwrap().clone();
+            assert!(!shown.is_empty(), "{net:?}: {class}");
+        }
         // They can be looked into.
         let mut names = Vec::new();
         for person in &all {
