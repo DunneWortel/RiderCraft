@@ -3,6 +3,7 @@
 mod csharp;
 mod document;
 mod dotnet;
+mod find;
 mod look;
 mod lsp;
 mod search;

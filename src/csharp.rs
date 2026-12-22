@@ -563,7 +563,7 @@ pub fn moved(changes: &[Change], offset: usize) -> usize {
     now
 }
 
-fn floor(text: &str, at: usize) -> usize {
+pub fn floor(text: &str, at: usize) -> usize {
     (0..=at.min(text.len())).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0)
 }
 
@@ -583,18 +583,14 @@ pub fn name_at(text: &Rope, offset: usize) -> String {
     before.into_iter().rev().chain(text.slice(offset..).chars().take_while(|c| is_word(*c))).collect()
 }
 
-/// The line where `range` starts, without the space around it, and the bytes
-/// of it that are in the range.
+/// The line where `range` starts, as it is listed, and the bytes of it that
+/// are in the range.
 pub fn line_of(text: &Rope, range: lsp_types::Range) -> (String, Range<usize>) {
     let line = text.slice_line(range.start.line as usize);
     let byte = |column: u32| line.utf16_to_byte_idx((column as usize).min(line.len_utf16()));
     let start = byte(range.start.character);
     let end = if range.end.line == range.start.line { byte(range.end.character) } else { line.len() };
-    let line = line.to_string();
-    let shown = line.trim();
-    let cut = line.len() - line.trim_start().len();
-    let inside = |at: usize| at.saturating_sub(cut).min(shown.len());
-    (shown.to_string(), inside(start)..inside(end))
+    crate::find::shown(&line.to_string(), start..end)
 }
 
 fn range_from_utf16(text: &Rope, range: lsp_types::Range) -> lsp_types::Range {

@@ -40,10 +40,12 @@ use crate::{
 };
 
 mod code;
+mod find;
 #[cfg(test)]
 mod tests;
 
 use code::{FindUsages, FormatFile, Rename, Usages};
+use find::{Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, match_list};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
@@ -52,9 +54,10 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 9] = [
+    let keys: [(&str, Box<dyn Action>); 10] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
+        ("secondary-shift-f", Box::new(FindInFiles)),
         ("secondary-s", Box::new(Save)),
         ("secondary-shift-s", Box::new(SaveAll)),
         ("secondary-w", Box::new(CloseTab)),
@@ -72,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
         .collect();
     cx.bind_keys(bindings);
     let editor = Some("Input && mode == editor");
+    let find = Some("Find > Input");
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
         KeyBinding::new("shift-f12", FindUsages, editor),
@@ -80,6 +84,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k ctrl-d", FormatFile, editor),
         KeyBinding::new("ctrl-space", ShowCompletions, editor),
         KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
+        KeyBinding::new("down", NextMatch, find),
+        KeyBinding::new("up", PreviousMatch, find),
+        KeyBinding::new("escape", LeaveFind, find),
     ]);
 }
 
@@ -126,6 +133,7 @@ enum Panel {
     Output,
     Problems,
     Usages,
+    Find,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -164,6 +172,7 @@ pub struct Workspace {
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
+    find: Find,
     job: Option<(Task, Job)>,
     stopped: bool,
     status: SharedString,
@@ -201,6 +210,7 @@ impl Workspace {
             checked: BTreeMap::new(),
             seen: HashSet::new(),
             usages: None,
+            find: Find::new(window, cx),
             job: None,
             stopped: false,
             status: "Ready".into(),
@@ -232,6 +242,8 @@ impl Workspace {
                 Ok(scan) => {
                     let count = count_projects(scan.solution.projects.len());
                     this.startup = 0;
+                    this.usages = None;
+                    this.find.clear();
                     this.start_server(scan.solution.path.clone(), cx);
                     this.show(scan, cx);
                     this.set_status(format!("Loaded {count}"), cx);
@@ -1079,46 +1091,19 @@ impl Workspace {
                 .font_family(cx.theme().mono_font_family.clone())
             }
             Panel::Usages => {
-                let found = self.usages.clone();
-                let this = cx.entity();
-                let count = found.as_ref().map_or(0, |found| found.list.len());
-                uniform_list("usages", count, move |range, _, cx| {
-                    let list = found.as_ref().map(|found| &found.list[range.clone()]).unwrap_or_default();
-                    let style = HighlightStyle {
-                        color: Some(cx.theme().primary),
-                        font_weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    };
-                    let row = |(i, usage): (usize, &code::Usage)| {
-                        let (path, at, this) = (usage.path.clone(), usage.at, this.clone());
-                        let file = path.file_name().unwrap_or_default().to_string_lossy();
-                        let place = format!("{file}:{}", at.line + 1);
-                        let line = StyledText::new(usage.line.clone())
-                            .with_highlights([(usage.hit.clone(), style)]);
-                        div()
-                            .id(i)
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(|row| row.bg(cx.theme().list_hover))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(180.))
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(place),
-                            )
-                            .child(div().font_family(cx.theme().mono_font_family.clone()).child(line))
-                            .on_click(move |_, window, cx| {
-                                this.update(cx, |this, cx| this.open_file(&path, Some(at), window, cx))
-                            })
-                    };
-                    range.clone().zip(list).map(row).collect()
-                })
+                let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
+                let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
+                    let found = this.usages.as_ref().and_then(|found| found.list.get(i).cloned());
+                    if let Some(found) = found {
+                        this.open_file(&found.path, Some(found.at), window, cx);
+                    }
+                };
+                match_list("usages", list, None, open, cx)
+            }
+            Panel::Find => {
+                let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
+                match_list("matches", list, selected, Self::open_match, cx)
+                    .track_scroll(&self.find.scroll)
             }
             Panel::Problems => {
                 let problems = self.problems.clone();
@@ -1173,11 +1158,13 @@ impl Workspace {
                         format!("Problems {}", self.problems.len()),
                         Panel::Problems,
                     ))
+                    .child(tab("show-find", "Find".into(), Panel::Find))
                     .children(self.usages.as_ref().map(|found| {
                         let label = format!("Usages of {} {}", found.name, found.list.len());
                         tab("show-usages", label, Panel::Usages)
                     })),
             )
+            .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .child(list)
     }
 
@@ -1249,6 +1236,7 @@ impl Workspace {
             .child(div().flex_1())
             .child(toggle("toggle-output", IconName::SquareTerminal, "Output", Panel::Output))
             .child(toggle("toggle-problems", IconName::CircleAlert, "Problems", Panel::Problems))
+            .child(toggle("toggle-find", IconName::Search, "Find in files", Panel::Find))
     }
 }
 
@@ -1258,6 +1246,10 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::next_match))
+            .on_action(cx.listener(Self::previous_match))
+            .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::format_file))

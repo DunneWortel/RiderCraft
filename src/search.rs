@@ -193,7 +193,8 @@ fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
     })
 }
 
-fn files(scan: &Scan) -> Vec<Hit> {
+/// Every file of a solution, once.
+pub fn paths(scan: &Scan) -> Vec<PathBuf> {
     fn collect(nodes: &[Node], into: &mut Vec<PathBuf>) {
         for node in nodes {
             match node {
@@ -208,8 +209,12 @@ fn files(scan: &Scan) -> Vec<Hit> {
     // A lone project is its own solution, and projects can share a folder.
     paths.sort();
     paths.dedup();
-    let base = scan.solution.dir();
     paths
+}
+
+fn files(scan: &Scan) -> Vec<Hit> {
+    let base = scan.solution.dir();
+    paths(scan)
         .into_iter()
         .map(|path| Hit {
             name: file_name(&path).into(),

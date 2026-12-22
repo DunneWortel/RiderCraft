@@ -1,12 +1,12 @@
 //! What the language server knows across files: usages, rename and formatting.
 
-use std::{cell::Cell, collections::HashMap, ops::Range, path::PathBuf, rc::Rc};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::{EditorState, Input, InputState, Position, default_context_menu},
+    input::{EditorState, Input, InputState, default_context_menu},
     native_menu::NativeMenu,
 };
 use gpui_kit::prelude::*;
@@ -17,7 +17,9 @@ use ropey::Rope;
 use super::{Panel, Workspace};
 use crate::{
     csharp::{self, Buffer, Change},
-    document, lsp,
+    document,
+    find::Match,
+    lsp,
 };
 
 actions!([FindUsages, Rename, FormatFile]);
@@ -25,16 +27,7 @@ actions!([FindUsages, Rename, FormatFile]);
 /// The usages of one symbol.
 pub struct Usages {
     pub name: SharedString,
-    pub list: Vec<Usage>,
-}
-
-pub struct Usage {
-    pub path: PathBuf,
-    /// In UTF-16 columns, as the server counts.
-    pub at: Position,
-    /// The line it is on, and the bytes of the usage in it.
-    pub line: SharedString,
-    pub hit: Range<usize>,
+    pub list: Rc<Vec<Match>>,
 }
 
 /// Where a command was given.
@@ -100,7 +93,7 @@ impl Workspace {
                     let count = list.len();
                     let s = if count == 1 { "" } else { "s" };
                     this.set_status(format!("{count} usage{s} of {name}"), cx);
-                    this.usages = Some(Rc::new(Usages { name: name.into(), list }));
+                    this.usages = Some(Rc::new(Usages { name: name.into(), list: Rc::new(list) }));
                     this.panel = Some(Panel::Usages);
                 }
                 Err(error) => this.set_status(format!("Could not find usages: {error:#}"), cx),
@@ -231,7 +224,7 @@ impl Workspace {
         });
     }
 
-    fn texts(&self, cx: &App) -> Vec<(PathBuf, Rope)> {
+    pub(super) fn texts(&self, cx: &App) -> Vec<(PathBuf, Rope)> {
         self.documents.iter().map(|d| (d.path.clone(), d.editor.read(cx).text().clone())).collect()
     }
 
@@ -335,8 +328,8 @@ fn rewrite((path, edits): (PathBuf, Vec<TextEdit>)) -> Result<Rewrite> {
 }
 
 /// Adds the line of each usage, from the editor if the file is open.
-fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope>) -> Vec<Usage> {
-    let mut list: Vec<Usage> = found
+fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope>) -> Vec<Match> {
+    let mut list: Vec<Match> = found
         .into_iter()
         .filter_map(|place| {
             let path = lsp::path(place.uri.as_str())?;
@@ -344,7 +337,7 @@ fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope
                 document::load(&path).map(|(text, ..)| Rope::from_str(&text)).unwrap_or_default()
             });
             let (line, hit) = csharp::line_of(text, place.range);
-            Some(Usage { path, at: place.range.start, line: line.into(), hit })
+            Some(Match { path, at: place.range.start, line: line.into(), hit })
         })
         .collect();
     list.sort_by(|a, b| (&a.path, a.at).cmp(&(&b.path, b.at)));

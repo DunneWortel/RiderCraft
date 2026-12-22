@@ -6097,6 +6097,7 @@ dependencies = [
  "gpui-kit",
  "log",
  "lsp-types",
+ "regex",
  "ropey",
  "serde_json",
  "url",

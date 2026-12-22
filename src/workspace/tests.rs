@@ -355,3 +355,65 @@ fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
 }
+
+/// Lets the pause after typing pass, and the search after it.
+fn wait_for_matches(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
+fn matches(this: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+    let place = |found: &crate::find::Match| {
+        let file = found.path.file_name().unwrap().to_string_lossy();
+        format!("{file}:{} {}", found.at.line + 1, found.line)
+    };
+    this.read_with(cx, |this, _| this.find.list.iter().map(place).collect())
+}
+
+#[gpui_kit::test]
+fn text_is_found_in_all_files(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Models/User.cs", "class User;\n// two of them\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    // Not saved, but found.
+    cx.simulate_input("Two ");
+    cx.simulate_keystrokes("secondary-shift-f");
+    cx.simulate_input("two");
+    wait_for_matches(cx);
+    let all = ["User.cs:2 // two of them", "Program.cs:1 Two one", "Program.cs:2 two"];
+    assert_eq!(matches(&this, cx), all);
+    this.read_with(cx, |this, _| assert_eq!(&*this.find.summary, "3 matches in 2 files"));
+
+    cx.simulate_keystrokes("down down down up enter");
+    cx.run_until_parked();
+    // Typing goes to the file now, in front of the second match.
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "xTwo one\ntwo\nthree\n");
+}
+
+#[gpui_kit::test]
+fn enter_waits_for_the_search(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_keystrokes("secondary-shift-f");
+    cx.simulate_input("class");
+    cx.simulate_keystrokes("enter");
+    wait_for_matches(cx);
+    assert_eq!(text(&this, cx), "class User;\n");
+}
+
+#[gpui_kit::test]
+fn a_selection_is_what_to_find(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_keystrokes("shift-right shift-right shift-right secondary-shift-f");
+    wait_for_matches(cx);
+    assert_eq!(matches(&this, cx), ["Program.cs:1 one"]);
+    // Escape goes back to the file, where the word is still selected.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("1");
+    assert_eq!(text(&this, cx), "1\ntwo\nthree\n");
+}
