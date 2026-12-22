@@ -113,17 +113,24 @@ pub struct Pdb {
 
 impl Pdb {
     /// The symbols of an assembly: inside it, beside it, or where it was built.
-    pub fn find(assembly: &Path, symbols: Symbols) -> Option<Self> {
-        if let Some(embedded) = symbols.embedded {
-            return Self::parse(embedded).ok();
+    ///
+    /// Also says which file that is.
+    pub fn find(assembly: &Path, symbols: &Symbols) -> Option<(Self, PathBuf)> {
+        if let Some(embedded) = &symbols.embedded {
+            return Some((Self::parse(embedded.clone()).ok()?, assembly.into()));
         }
         let named = symbols.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty());
         let beside = named.map(|name| assembly.with_file_name(name));
         let places = [beside, Some(assembly.with_extension("pdb")), Some(PathBuf::from(&symbols.path))];
-        places.into_iter().flatten().find_map(|path| {
-            let pdb = Self::parse(std::fs::read(&path).ok()?).ok()?;
-            (pdb.metadata.pdb_id() == symbols.id).then_some(pdb)
-        })
+        places.into_iter().flatten().find_map(|path| Some((Self::read(&path, symbols).ok()?, path)))
+    }
+
+    /// The symbols in a file, if they belong to the assembly that says `symbols`.
+    pub fn read(path: &Path, symbols: &Symbols) -> Result<Self> {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let pdb = Self::parse(data)?;
+        ensure!(pdb.metadata.pdb_id() == symbols.id, "{} belongs to another build", path.display());
+        Ok(pdb)
     }
 
     pub fn parse(data: Vec<u8>) -> Result<Self> {

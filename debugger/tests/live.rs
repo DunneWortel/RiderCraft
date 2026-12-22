@@ -458,6 +458,22 @@ fn tasks_and_memory_are_shown() {
         assert_eq!(place(find("Awaiting")), "waits", "{net:?}");
         assert_eq!(find("Awaiting")["name"], "Program.Waits()", "{net:?}");
         assert_eq!(place(find("Created")), "created", "{net:?}");
+        // What is awaited leads to who awaits it.
+        let of = |task: &Value| task["address"].clone();
+        let source = tasks.iter().find(|task| task["next"].as_array().unwrap().contains(&of(find("Awaiting"))));
+        let source = source.unwrap_or_else(|| panic!("{net:?}: {tasks:#?}"));
+        assert_eq!((&source["status"], &source["name"]), (&json!("Promised"), &json!("TaskCompletionSource.Task")));
+        let names = |task: &Value| {
+            let frames = task["frames"].as_array().unwrap().iter();
+            frames.map(|frame| frame["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(find("Awaiting")), ["Program.Waits()"], "{net:?}");
+        assert_eq!(names(find("Blocked")).last().unwrap(), "Program.Tasks.AnonymousMethod()", "{net:?}");
+        let child = tasks.iter().find(|task| task["parent"].is_string()).unwrap();
+        assert!(names(child).contains(&"Program.Rests()".to_string()), "{net:?}: {child:#?}");
+        let parent = tasks.iter().find(|task| task["address"] == child["parent"]).unwrap();
+        assert_eq!(parent["status"], "Waiting for children", "{net:?}");
+        assert_eq!(child["next"], json!([parent["address"]]), "{net:?}");
         // The numbers are those the program would give them.
         for (name, status) in [("blocked", "Blocked"), ("created", "Created")] {
             let id = s.eval(&format!("{name}.Id"));
@@ -484,13 +500,68 @@ fn tasks_and_memory_are_shown() {
 
 #[test]
 #[ignore]
+fn modules_are_described_and_get_their_symbols() {
+    each(&ALL, |net| {
+        // The symbols are where the assembly does not say.
+        let from = program(net).parent().unwrap().to_path_buf();
+        let home = from.with_file_name("moved");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        for file in ["App.runtimeconfig.json", "App.deps.json"] {
+            std::fs::copy(from.join(file), home.join(file)).unwrap();
+        }
+        let mut assembly = std::fs::read(from.join("App.dll")).unwrap();
+        let at = assembly.windows(8).position(|bytes| bytes == b"App.pdb\0").unwrap();
+        assembly[at] = b'Z';
+        std::fs::write(home.join("App.dll"), assembly).unwrap();
+        let mut s = Session::new();
+        s.ask("launch", json!({ "program": home.join("App.dll"), "args": ["wait"] }));
+        s.set("Program.cs", vec![json!({ "line": line("wait") })]);
+        s.ask("configurationDone", json!({}));
+        s.event(&["output"]);
+        s.ask("pause", json!({ "threadId": 0 }));
+        s.thread = s.event(&["stopped"])["body"]["threadId"].as_u64().unwrap();
+        let modules = s.ask("modules", json!({}))["modules"].as_array().unwrap().clone();
+        let find = |name: &str| modules.iter().find(|module| module["assembly"] == name).unwrap().clone();
+        let core = find("System.Private.CoreLib");
+        let major = if net == Ten { "10.0.0.0" } else { "11.0.0.0" };
+        assert_eq!((&core["version"], &core["loadOrder"]), (&json!(major), &json!(1)), "{net:?}");
+        assert_eq!(core["appDomain"], "clrhost", "{net:?}");
+        let server = &core["symbolServer"];
+        assert_eq!(server["name"], "System.Private.CoreLib.pdb");
+        assert!(server["key"].as_str().unwrap().ends_with("ffffffff") && server["key"].as_str().unwrap().len() == 40);
+        assert!(server["checksum"].as_str().unwrap().starts_with("SHA256:"));
+        assert!(core["symbolFilePath"].is_null());
+        let app = find("App");
+        assert_eq!((&app["version"], &app["isUserCode"]), (&json!("1.0.0.0"), &json!(false)));
+        assert!(app["symbolFilePath"].is_null());
+        assert_eq!(app["symbolServer"]["name"], "Zpp.pdb");
+        let pdb = from.join("App.pdb");
+        let mut load = |module: &Value, path: Option<&Path>| {
+            s.try_ask("loadSymbols", json!({ "moduleId": module["id"], "path": path }))
+        };
+        // Those of another module do not fit.
+        let error = load(&core, Some(&pdb)).unwrap_err();
+        assert!(error.contains("another build"), "{error}");
+        let error = load(&app, None).unwrap_err();
+        assert!(error.contains("No symbols of App"), "{error}");
+        let again = load(&app, Some(&pdb)).unwrap();
+        assert_eq!((&again["symbolFilePath"], &again["isUserCode"]), (&json!(pdb), &json!(true)));
+        // The breakpoint has a place now.
+        assert_eq!(s.go("continue"), "breakpoint wait", "{net:?}");
+    });
+}
+
+#[test]
+#[ignore]
 fn objects_are_counted_by_class() {
     each(&ALL, |net| {
         let mut s = Session::start(net, &["values"], &["values"]);
         s.stop();
         let people = |s: &mut Session| {
             let classes = s.ask("heapClasses", json!({}))["classes"].as_array().unwrap().clone();
-            assert!(classes.iter().any(|class| class["name"] == "string"), "{net:?}: {classes:#?}");
+            assert!(classes.iter().any(|class| class["name"] == "System.String"), "{net:?}: {classes:#?}");
+            assert!(classes.iter().any(|class| class["name"] == "System.String[]"), "{net:?}: {classes:#?}");
             classes.into_iter().find(|class| class["name"] == "Person").unwrap()
         };
         let before = people(&mut s);

@@ -30,7 +30,7 @@ impl Engine {
             for at in (0..self.units.all.len()).filter(is_it) {
                 let unit = &self.units.all[at];
                 let before = unit.pdb.as_ref().with_context(|| format!("{name} has no symbols"))?;
-                let pdb = Pdb::find(path, image.symbols()).context("the new code has no symbols")?;
+                let (pdb, _) = Pdb::find(path, &image.symbols()).context("the new code has no symbols")?;
                 let program = Program {
                     meta: unit.meta(),
                     image: unit.image(),
@@ -67,12 +67,7 @@ impl Engine {
             }
             self.bind_again(at);
         }
-        self.forget_frames();
-        self.shown_frames.clear();
-        self.nodes.clear();
-        if self.stopped {
-            self.wire.event("invalidated", json!({ "areas": ["all"] }));
-        }
+        self.look_again();
         Ok(json!({ "changed": changed, "added": added }))
     }
 

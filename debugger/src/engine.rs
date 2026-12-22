@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     Message,
@@ -605,33 +605,83 @@ impl Engine {
             Ok(unit) => unit,
             Err(error) => return log::debug!("a module: {error:#}"),
         };
-        let own = unit.pdb.as_ref().is_some_and(|pdb| pdb.documents.iter().any(|path| path.is_file()));
-        if own && let Ok(module) = module.cast::<com::Module2>() {
-            // Code that can be changed, or at least looked at.
-            if module.set_jit_flags(7).is_err() {
-                let _ = module.set_jit_flags(3);
-            }
-            let _ = module.set_jmc(1, 0, std::ptr::null());
+        if unit.is_here()
+            && let Ok(module) = module.cast::<com::Module2>()
+            && module.set_jit_flags(7).is_err()
+        {
+            // Code that cannot be changed can at least be looked at.
+            let _ = module.set_jit_flags(3);
         }
         let at = self.units.add(unit);
-        if own {
-            self.mine.insert(at);
-            self.exempt(at);
-        }
+        self.adopt(at);
         for mark in 0..self.marks.len() {
             if self.bind(mark, at) {
                 self.tell_mark(mark);
             }
         }
+        self.wire.event("module", json!({ "reason": "new", "module": self.module(at) }));
+    }
+
+    /// Takes a module for the user's if its sources are here.
+    fn adopt(&mut self, at: usize) {
+        if !self.units.all[at].is_here() {
+            return;
+        }
+        if let Ok(module) = self.units.all[at].com.cast::<com::Module2>() {
+            let _ = module.set_jmc(1, 0, std::ptr::null());
+        }
+        self.mine.insert(at);
+        self.exempt(at);
+    }
+
+    fn module(&self, at: usize) -> Value {
         let unit = &self.units.all[at];
-        let body = json!({ "reason": "new", "module": {
+        json!({
             "id": at,
             "name": unit.path.file_name().unwrap_or_default().to_string_lossy(),
             "path": unit.path,
-            "isUserCode": own,
+            "isUserCode": self.mine.contains(&at),
             "symbolStatus": if unit.pdb.is_some() { "Symbols loaded" } else { "No symbols" },
-        }});
-        self.wire.event("module", body);
+            "symbolFilePath": unit.pdb_path,
+        })
+    }
+
+    /// A module, with what takes some time to find out.
+    pub fn module_details(&self, at: usize) -> Value {
+        let mut shown = self.module(at);
+        let unit = &self.units.all[at];
+        let symbols = unit.image().symbols();
+        shown["assembly"] = unit.name.clone().into();
+        shown["version"] = unit.version().into();
+        shown["loadOrder"] = (at + 1).into();
+        shown["appDomain"] = unit.app_domain().unwrap_or_default().into();
+        // How to ask a server for the symbols.
+        if let Some(key) = symbols.key() {
+            let name = symbols.path.rsplit(['/', '\\']).next();
+            shown["symbolServer"] = json!({ "name": name, "key": key, "checksum": symbols.checksum() });
+        }
+        shown
+    }
+
+    /// Reads a module's symbols, from a file or from where they should be.
+    pub fn load_symbols(&mut self, at: usize, file: Option<&Path>) -> Result<()> {
+        let unit = self.units.all.get(at).filter(|unit| unit.loaded).context("the module is gone")?;
+        let unit = unit.with_symbols(file)?;
+        self.units.change(at, unit);
+        self.adopt(at);
+        self.bind_again(at);
+        self.look_again();
+        Ok(())
+    }
+
+    /// Frames and values may look different now.
+    pub fn look_again(&mut self) {
+        self.forget_frames();
+        self.shown_frames.clear();
+        self.nodes.clear();
+        if self.stopped {
+            self.wire.event("invalidated", json!({ "areas": ["all"] }));
+        }
     }
 
     /// Methods that ask to be stepped through are not the user's code.

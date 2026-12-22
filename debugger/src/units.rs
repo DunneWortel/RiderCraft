@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::{
     body::{self, Header},
@@ -138,6 +138,7 @@ impl Ty {
 }
 
 /// A loaded module.
+#[derive(Clone)]
 pub struct Unit {
     pub com: com::Module,
     pub base: u64,
@@ -146,6 +147,8 @@ pub struct Unit {
     pub name: String,
     /// What is known about the newest code.
     pub pdb: Option<Rc<Pdb>>,
+    /// The file that is from.
+    pub pdb_path: Option<PathBuf>,
     pub loaded: bool,
     data: Rc<[u8]>,
     metadata: OnceCell<Rc<Metadata>>,
@@ -188,7 +191,7 @@ impl Unit {
             }
         };
         let image = Image::parse(&data, false)?;
-        let pdb = Pdb::find(&path, image.symbols()).map(Rc::new);
+        let (pdb, pdb_path) = Pdb::find(&path, &image.symbols()).map(|(pdb, path)| (Rc::new(pdb), path)).unzip();
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut unit = Self {
             com: module,
@@ -196,6 +199,7 @@ impl Unit {
             path,
             name,
             pdb,
+            pdb_path,
             loaded: true,
             data: data.into(),
             metadata: OnceCell::new(),
@@ -221,6 +225,33 @@ impl Unit {
             });
             Rc::new(read)
         })
+    }
+
+    /// Whether its sources are on this computer.
+    pub fn is_here(&self) -> bool {
+        self.pdb.as_ref().is_some_and(|pdb| pdb.documents.iter().any(|path| path.is_file()))
+    }
+
+    /// The assembly's version.
+    pub fn version(&self) -> String {
+        [1, 2, 3, 4].map(|part| self.meta().cell(ASSEMBLY, 1, part).to_string()).join(".")
+    }
+
+    pub fn app_domain(&self) -> com::Result<String> {
+        self.com.assembly()?.app_domain()?.name()
+    }
+
+    /// The module with symbols from a file, or from wherever they are.
+    pub fn with_symbols(&self, file: Option<&Path>) -> Result<Self> {
+        ensure!(self.past.is_empty(), "{} was changed while it ran", self.name);
+        let symbols = self.image().symbols();
+        let (pdb, path) = match file {
+            Some(file) => (Pdb::read(file, &symbols)?, file.into()),
+            None => {
+                Pdb::find(&self.path, &symbols).with_context(|| format!("No symbols of {} were found", self.name))?
+            }
+        };
+        Ok(Self { pdb: Some(Rc::new(pdb)), pdb_path: Some(path), ..self.clone() })
     }
 
     pub fn image(&self) -> Image<'_> {
@@ -309,6 +340,7 @@ impl Unit {
             path: self.path.clone(),
             name: self.name.clone(),
             pdb: Some(Rc::new(update.pdb)),
+            pdb_path: self.pdb_path.clone(),
             loaded: self.loaded,
             data: self.data.clone(),
             metadata,
@@ -397,6 +429,7 @@ impl Units {
             path: old.path.clone(),
             name: old.name.clone(),
             pdb: None,
+            pdb_path: None,
             loaded: false,
             data: old.data.clone(),
             metadata: OnceCell::new(),
@@ -786,9 +819,23 @@ impl Units {
     // Names
 
     /// The name as in C#.
+    /// How C# writes a type.
     pub fn name(&self, ty: &Ty) -> String {
+        self.write(ty, true)
+    }
+
+    /// The same without C#'s own words: `System.String` for `string`.
+    pub fn long_name(&self, ty: &Ty) -> String {
+        self.write(ty, false)
+    }
+
+    fn write(&self, ty: &Ty, short: bool) -> String {
+        let write = |ty: &Ty| self.write(ty, short);
         match ty {
-            Ty::Prim(kind) => PRIMS.iter().find(|(k, ..)| k == kind).map_or("?", |(_, name, _)| name).to_string(),
+            Ty::Prim(kind) => {
+                let name = PRIMS.iter().find(|(k, ..)| k == kind);
+                name.map_or("?", |(_, word, name)| if short { word } else { name }).to_string()
+            }
             Ty::Array(..) => {
                 // `int[][,]` is an array of `int[,]`.
                 let (mut of, mut ranks) = (ty, String::new());
@@ -796,21 +843,21 @@ impl Units {
                     ranks.push_str(&format!("[{}]", ",".repeat((*rank as usize).saturating_sub(1))));
                     of = inner;
                 }
-                self.name(of) + &ranks
+                write(of) + &ranks
             }
-            Ty::Ref(of) => format!("ref {}", self.name(of)),
-            Ty::Pointer(of) => format!("{}*", self.name(of)),
+            Ty::Ref(of) => format!("ref {}", write(of)),
+            Ty::Pointer(of) => format!("{}*", write(of)),
             Ty::Var(at) => format!("T{at}"),
             Ty::MVar(at) => format!("TM{at}"),
             Ty::Function => "delegate*".into(),
             Ty::Missing(name) => name.replace('+', "."),
             Ty::Class { unit, token, args, .. } => {
                 let full = self.meta(*unit).type_name(*token);
-                let names = |args: &[Ty]| args.iter().map(|arg| self.name(arg)).collect::<Vec<_>>().join(", ");
-                if full == "System.Nullable`1" && args.len() == 1 {
-                    return self.name(&args[0]) + "?";
+                let names = |args: &[Ty]| args.iter().map(write).collect::<Vec<_>>().join(", ");
+                if short && full == "System.Nullable`1" && args.len() == 1 {
+                    return write(&args[0]) + "?";
                 }
-                if full.starts_with("System.ValueTuple`") && args.len() > 1 {
+                if short && full.starts_with("System.ValueTuple`") && args.len() > 1 {
                     return format!("({})", names(args));
                 }
                 generic_name(&full, args, names)

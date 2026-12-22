@@ -309,13 +309,21 @@ interface!(StackWalk (0xa0647de9 0x55de 0x4816 0x929c385271c64cf7) {
 
 interface!(AppDomain (0x3d6f5f63 0x7538 0x11d3 0x8d5b00104b35e7ef) {
     14 assemblies() -> List;
+    19 name_into(size: u32, length: *mut u32, into: *mut u16);
 });
+
+impl AppDomain {
+    pub fn name(&self) -> Result<String> {
+        text(|size, length, into| self.name_into(size, length, into))
+    }
+}
 
 interface!(AppDomain2 (0x096e81d5 0xecda 0x4202 0x83f5c65980a9ef75) {
     3 array_or_pointer_type(element: u32, rank: u32, of: &Type) -> Type;
 });
 
 interface!(Assembly (0xdf59507c 0xd47a 0x459e 0xbce26427eac8fd06) {
+    4 app_domain() -> AppDomain;
     5 modules() -> List;
 });
 

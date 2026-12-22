@@ -159,6 +159,10 @@ public static class Program
         var blocked = Task.Factory.StartNew(() => gate.Wait(), TaskCreationOptions.LongRunning); // @blocks
         var awaiting = Waits(source.Task);
         var created = new Task(() => Double(1)); // @created
+        var parent = Task.Factory.StartNew(() =>
+        {
+            Task.Factory.StartNew(() => Rests(gate), TaskCreationOptions.LongRunning | TaskCreationOptions.AttachedToParent);
+        });
         var over = Task.Run(() => Double(2));
         over.Wait();
         while (blocked.Status != TaskStatus.Running) Thread.Sleep(5);
@@ -168,8 +172,10 @@ public static class Program
         Console.WriteLine(nums[2]); // @changed
         gate.Set();
         source.SetResult();
-        Task.WaitAll(blocked, awaiting);
+        Task.WaitAll(blocked, awaiting, parent);
     }
+
+    static void Rests(ManualResetEventSlim until) => until.Wait();
 
     static async Task Waits(Task until)
     {

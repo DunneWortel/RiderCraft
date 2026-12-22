@@ -44,7 +44,7 @@ impl Engine {
             // Free space has no type.
             let ty = process.type_of(id).ok().and_then(|ty| self.units.from_com(&ty).ok())?;
             let name = match ty {
-                Ty::Prim(_) | Ty::Class { .. } | Ty::Array(..) | Ty::Missing(_) => self.units.name(&ty),
+                Ty::Prim(_) | Ty::Class { .. } | Ty::Array(..) | Ty::Missing(_) => self.units.long_name(&ty),
                 _ => return None,
             };
             Some(json!({ "id": id.to_string(), "name": name, "count": count, "bytes": bytes }))

@@ -821,6 +821,27 @@ pub struct Symbols {
     pub id: Vec<u8>,
     pub path: String,
     pub embedded: Option<Vec<u8>>,
+    /// Whether it is a portable PDB: the kind that can be read here.
+    pub portable: bool,
+    /// How the PDB was hashed, and what came out.
+    pub hash: Option<(String, Vec<u8>)>,
+}
+
+impl Symbols {
+    /// What symbol servers call the PDB.
+    pub fn key(&self) -> Option<String> {
+        let id = self.id.get(..16).filter(|_| self.portable)?;
+        // The first parts of a GUID are numbers.
+        let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+        let id: String = order.iter().map(|at| format!("{:02x}", id[*at])).collect();
+        Some(id + "ffffffff")
+    }
+
+    /// The hash as servers want to have it.
+    pub fn checksum(&self) -> Option<String> {
+        let (how, hash) = self.hash.as_ref()?;
+        Some(format!("{how}:{}", hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
+    }
 }
 
 impl<'a> Image<'a> {
@@ -877,7 +898,7 @@ impl<'a> Image<'a> {
         for _ in 0..size / 28 {
             entries.bytes(4);
             let stamp = entries.u32();
-            entries.bytes(4);
+            let (_, minor) = (entries.u16(), entries.u16());
             let (kind, size, address, raw) = (entries.u32(), entries.u32() as usize, entries.u32(), entries.u32());
             let data = match self.mapped {
                 true => self.at(address),
@@ -890,6 +911,7 @@ impl<'a> Image<'a> {
             match (kind, reader.u32()) {
                 (2, 0x5344_5352) => {
                     symbols.id = [reader.bytes(16), &stamp.to_le_bytes()].concat();
+                    symbols.portable = minor == 0x504D;
                     reader.bytes(4);
                     let end = reader.0.iter().position(|b| *b == 0).unwrap_or(reader.0.len());
                     symbols.path = String::from_utf8_lossy(&reader.0[..end]).into_owned();
@@ -897,6 +919,12 @@ impl<'a> Image<'a> {
                 (17, 0x4244_504D) => {
                     reader.bytes(4);
                     symbols.embedded = miniz_oxide::inflate::decompress_to_vec(reader.0).ok();
+                }
+                (19, _) => {
+                    if let Some(end) = data.iter().position(|byte| *byte == 0) {
+                        let how = String::from_utf8_lossy(&data[..end]).into_owned();
+                        symbols.hash = Some((how, data[end + 1..].to_vec()));
+                    }
                 }
                 _ => {}
             }

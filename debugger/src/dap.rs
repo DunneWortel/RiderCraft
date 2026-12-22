@@ -343,17 +343,14 @@ impl Engine {
             "readMemory" => self.read_memory(ask),
             "writeMemory" => self.write_memory(ask),
             "modules" => {
-                let units = self.units.all.iter().enumerate().filter(|(_, unit)| unit.loaded);
-                let module = |(id, unit): (usize, &Rc<crate::units::Unit>)| {
-                    json!({
-                        "id": id,
-                        "name": unit.path.file_name().unwrap_or_default().to_string_lossy(),
-                        "path": unit.path,
-                        "isUserCode": self.mine.contains(&id),
-                        "symbolStatus": if unit.pdb.is_some() { "Symbols loaded" } else { "No symbols" },
-                    })
-                };
-                Ok(json!({ "modules": units.map(module).collect::<Vec<_>>() }))
+                let loaded = (0..self.units.all.len()).filter(|at| self.units.all[*at].loaded);
+                Ok(json!({ "modules": loaded.map(|at| self.module_details(at)).collect::<Vec<_>>() }))
+            }
+            "loadSymbols" => {
+                let at = ask["moduleId"].as_u64().context("no module")? as usize;
+                let file = text(&ask["path"]).map(PathBuf::from);
+                self.while_still(|engine| engine.load_symbols(at, file.as_deref()))?;
+                Ok(self.module_details(at))
             }
             _ => bail!("the debugger does not know `{command}`"),
         }

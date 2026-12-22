@@ -86,7 +86,7 @@ impl Engine {
         for _ in 0..MOST {
             let next = if let Ok(next) = self.named_field(&now, "m_continuationObject") {
                 next
-            } else if let Some(next) = ["m_action", "_target", "_continuation", "m_task"]
+            } else if let Some(next) = ["RuntimeAsyncTask", "m_action", "_target", "_continuation", "m_task"]
                 .iter()
                 .find_map(|name| self.named_field(&now, name).ok().filter(|val| !val.is_null()))
             {
