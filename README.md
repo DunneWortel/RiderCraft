@@ -24,7 +24,8 @@ ICorDebug, and runs in a process of its own. It needs Microsoft's library
 which is downloaded from NuGet, and checked against a known hash, the first time you debug; set
 `RIDERCRAFT_DBGSHIM` to use your own copy.
 
-Click beside a line number for a breakpoint, or right-click there to give it a condition. While the
+Click beside a line number for a breakpoint, or right-click there to give it a condition or a
+hit count, or to have it print something instead of stopping. While the
 program is stopped, hover over code for its value; double-click a value in the Debug panel to
 change it.
 
@@ -35,6 +36,9 @@ change it.
 | Shift+F5 | Stop |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |
+| Ctrl+F10 | Run to the cursor |
+| Ctrl+Shift+F10 | Go on from the cursor, without running what is between |
+| Alt+F10 | Apply code changes to the running program |
 | Ctrl+T | Search everywhere: types, members and files |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |

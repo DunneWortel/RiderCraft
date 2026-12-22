@@ -30,8 +30,9 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Build, run, test | Through `dotnet`, as text output | window |
 | Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
-| Debugger | Breakpoints with conditions, stepping, threads, calls, values and changing them, watches, stops at unhandled exceptions | window, test |
-| More debugging | Missing: attaching to a process, debugging tests, input to the program, run to cursor, stopping at handled exceptions, values shown in the code, lambdas in watches | |
+| Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
+| Changing code while debugging | Changed and added methods, also in libraries; other changes need a restart | window, test |
+| More debugging | Missing: attaching to a process (the engine can), debugging tests, input to the program, breakpoints that depend on others or go after one stop, lists of modules and tasks, memory | |
 | Terminal | Missing | |
 | Git | Missing | |
 | NuGet | Missing | |
