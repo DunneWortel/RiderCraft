@@ -241,7 +241,7 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
 }
 
 /// `None` at the end of the stream.
-fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
     let mut length = None;
     loop {
         let mut line = String::new();
@@ -258,7 +258,8 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
     }
     let mut body = vec![0; length.context("a message without a length")?];
     reader.read_exact(&mut body)?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    // The debugger passes on whatever bytes a program prints.
+    Ok(Some(serde_json::from_str(&String::from_utf8_lossy(&body))?))
 }
 
 pub fn uri(path: &Path) -> Result<String> {

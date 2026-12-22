@@ -85,20 +85,24 @@ impl Job {
         Ok((Self { child }, rx))
     }
 
-    /// Ends the process and what it started: `dotnet run` runs the app as a child.
+    /// `dotnet run` runs the app as a child, which this ends too.
     pub fn stop(&self) {
-        let mut child = self.child.lock().unwrap();
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        let id = child.id();
-        #[cfg(windows)]
-        let ended = hidden(Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()])).output();
-        #[cfg(unix)]
-        let ended = Command::new("kill").args(["-TERM", "--", &format!("-{id}")]).output();
-        if !ended.is_ok_and(|o| o.status.success()) {
-            let _ = child.kill();
-        }
+        end(&mut self.child.lock().unwrap());
+    }
+}
+
+/// Ends a process and what it started. On Unix it has to lead its group.
+pub fn end(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let id = child.id();
+    #[cfg(windows)]
+    let ended = hidden(Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()])).output();
+    #[cfg(unix)]
+    let ended = Command::new("kill").args(["-TERM", "--", &format!("-{id}")]).output();
+    if !ended.is_ok_and(|o| o.status.success()) {
+        let _ = child.kill();
     }
 }
 

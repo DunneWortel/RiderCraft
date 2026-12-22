@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod csharp;
+mod debug;
 mod document;
 mod dotnet;
 mod find;
