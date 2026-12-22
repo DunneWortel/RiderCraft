@@ -486,17 +486,16 @@ pub(super) fn menu_items(fixes: Vec<Value>) -> Vec<CodeAction> {
         CodeAction { title, data: Some(fix), ..Default::default() }
     };
     let mut items: Vec<_> = fixes.into_iter().map(item).collect();
-    // The menu is as wide as its first item, and has room for this much.
+    // The menu is as wide as the first item it ever showed, also when it goes
+    // on to a list of choices. So all are this wide, the most it has room for.
     const WIDEST: usize = 44;
-    let mut widest = 0;
     for CodeAction { title, .. } in &mut items {
         if title.chars().count() > WIDEST {
             *title = title.chars().take(WIDEST - 1).chain(['…']).collect();
         }
-        widest = widest.max(title.chars().count());
     }
     if let Some(CodeAction { title, .. }) = items.first_mut() {
-        title.extend(std::iter::repeat_n('\u{a0}', widest - title.chars().count()));
+        title.extend(std::iter::repeat_n('\u{a0}', WIDEST - title.chars().count()));
     }
     items
 }

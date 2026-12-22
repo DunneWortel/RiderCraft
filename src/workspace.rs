@@ -1333,6 +1333,7 @@ impl Workspace {
                         inside.iter().map(|part| part.to_string_lossy().into_owned()),
                     );
                 }
+                None if document.generated() => parts = vec![format!("{} (read-only)", document.name())],
                 None => parts = vec![document.path.display().to_string()],
             }
         }

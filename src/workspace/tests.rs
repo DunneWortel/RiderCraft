@@ -503,13 +503,14 @@ fn edits(path: &std::path::Path, range: Value, new: &str) -> Value {
 }
 
 #[test]
-fn a_menu_of_fixes_is_as_wide_as_its_longest() {
+fn menus_of_fixes_are_equally_wide() {
     let long = "x".repeat(50);
     let items = super::code::menu_items(vec![fix("Short"), fix("Not so short"), fix(&long)]);
     let titles: Vec<_> = items.iter().map(|fix| &*fix.title).collect();
     assert_eq!(titles[0].chars().count(), 44);
     assert_eq!((titles[0].trim_end(), titles[1]), ("Short", "Not so short"));
     assert_eq!(titles[2], format!("{}…", "x".repeat(43)));
+    assert_eq!(super::code::menu_items(vec![fix("Short")])[0].title.chars().count(), 44);
 }
 
 #[gpui_kit::test]
