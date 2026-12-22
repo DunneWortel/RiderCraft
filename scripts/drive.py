@@ -6,7 +6,8 @@
 
 uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
     | dclick X Y | rclick X Y | key NAME | key ctrl+shift+f | wait SECONDS
-    | size W H | window TITLE | menu ITEM | dialog BUTTON   (chainable)
+    | size W H | window TITLE | menu ITEM | dialog BUTTON
+    | activate | close   (chainable)
 `window` picks another program, such as Rider's window for a comparison.
 `menu` and `dialog` read the native one that is open, or answer it: `menu Rename…`,
 `dialog Cancel`. With `-` they only list what is there.
@@ -165,6 +166,11 @@ for verb in args:
         title = next(args)
     elif verb == "size":
         u.SetWindowPos(find(), None, 0, 0, int(next(args)), int(next(args)), 0x16)  # keep place, order and focus
+    elif verb == "activate":  # as if coming back from another program
+        u.SendMessageW(find(), 0x6, 0, 0)
+        u.SendMessageW(find(), 0x6, 1, 0)
+    elif verb == "close":  # as the window's own button does
+        u.PostMessageW(find(), 0x10, 0, 0)
     elif verb == "shot":
         shot(find(), next(args))
     elif verb == "click":
