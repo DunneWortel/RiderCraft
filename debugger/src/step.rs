@@ -104,9 +104,11 @@ impl Engine {
             });
         }
         let stepper = frame.stepper()?;
-        stepper.cast::<com::Stepper2>()?.set_jmc(1)?;
         stepper.set_intercept_mask(0)?;
+        // This has to come first: a new stepper stops at unmapped code, which
+        // does not go together with "just my code".
         stepper.set_unmapped_stop_mask(0)?;
+        stepper.cast::<com::Stepper2>()?.set_jmc(1)?;
         match range {
             Some(range) if how != How::Out => stepper.step_range((how == How::Into) as i32, &range, 1)?,
             _ => stepper.step_out()?,

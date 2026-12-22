@@ -109,7 +109,10 @@ impl Engine {
             let class = meta.owner_of_method(spot.method);
             match made::split(meta.string(TYPE_DEF, row_of(class), 1)) {
                 Some(_) => self.captured(&this, Some(&spot), &mut scene),
-                None => scene.this = Some(this),
+                None => {
+                    self.primary(&this, &mut scene);
+                    scene.this = Some(this);
+                }
             }
         }
         let names = meta.parameter_names(spot.method);
@@ -156,6 +159,17 @@ impl Engine {
         Ok(scene)
     }
 
+    /// The parameters of a primary constructor that the object keeps.
+    fn primary(&self, this: &Val, scene: &mut Scene) {
+        for field in self.units.fields(&this.ty).into_iter().filter(|field| !field.is_static()) {
+            if let Some(name) = made::parameter(&field.name)
+                && scene.var(name).is_none()
+            {
+                scene.add(name, self.field_of(this, &field));
+            }
+        }
+    }
+
     /// Takes the variables out of an object the compiler keeps them in.
     fn captured(&self, holder: &Val, spot: Option<&Spot>, scene: &mut Scene) {
         let pdb = spot.and_then(|spot| Some((spot, self.units.all[spot.unit].pdb.as_ref()?)));
@@ -165,7 +179,10 @@ impl Engine {
             if field.name == "<>4__this" {
                 match val() {
                     Ok(this) if made_for(self, &this) => self.captured(&this, None, scene),
-                    Ok(this) => scene.this = Some(this),
+                    Ok(this) => {
+                        self.primary(&this, scene);
+                        scene.this = Some(this);
+                    }
                     Err(_) => {}
                 }
             } else if made::is_closure(&field.name) {

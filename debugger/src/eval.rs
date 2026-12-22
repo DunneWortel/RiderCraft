@@ -54,6 +54,8 @@ struct Eval<'e> {
     vars: Vec<(String, Val)>,
     /// What `?.` is about.
     receivers: Vec<Val>,
+    /// Whether the name that is looked up next is called.
+    calling: bool,
 }
 
 fn parse(code: &str) -> Result<(String, tree_sitter::Tree)> {
@@ -85,7 +87,7 @@ impl Engine {
         let (text, tree) = parse(code)?;
         let node = expression(&tree).context("not an expression")?;
         let mut eval =
-            Eval { engine: self, scene: scene.clone(), code: &text, vars: Vec::new(), receivers: Vec::new() };
+            Eval { engine: self, scene: scene.clone(), code: &text, vars: Vec::new(), receivers: Vec::new(), calling: false };
         eval.val(node)
     }
 
@@ -598,6 +600,7 @@ impl<'e> Eval<'e> {
     }
 
     fn op(&mut self, node: Node) -> Result<Op> {
+        let calling = std::mem::take(&mut self.calling);
         Ok(Op::Val(match node.kind() {
             "parenthesized_expression" | "checked_expression" => return self.op(self.first(node)?),
             "identifier" | "generic_name" => return self.name(node),
@@ -610,7 +613,7 @@ impl<'e> Eval<'e> {
             }
             "qualified_name" => {
                 let left = self.op(self.field(node, "qualifier")?)?;
-                return self.member(left, self.field(node, "name")?);
+                return self.member(left, self.field(node, "name")?, calling);
             }
             "this" | "base" => self.scene.this.clone().context("there is no `this` here")?,
             "integer_literal" | "real_literal" => self.number(self.text(node))?,
@@ -632,7 +635,7 @@ impl<'e> Eval<'e> {
                     Op::Val(val) if self.text(node).contains("->") => Op::Val(self.pointed(&val)?),
                     left => left,
                 };
-                return self.member(left, self.field(node, "name")?);
+                return self.member(left, self.field(node, "name")?, calling);
             }
             "conditional_access_expression" => {
                 let of = self.val(self.field(node, "condition")?)?;
@@ -651,7 +654,7 @@ impl<'e> Eval<'e> {
             }
             "member_binding_expression" => {
                 let of = self.receivers.last().cloned().context("nothing before `?`")?;
-                return self.member(Op::Val(of), self.field(node, "name")?);
+                return self.member(Op::Val(of), self.field(node, "name")?, calling);
             }
             "element_access_expression" => {
                 let of = self.val(self.field(node, "expression")?)?;
@@ -1055,7 +1058,7 @@ impl<'e> Eval<'e> {
 
     // Members
 
-    fn member(&mut self, left: Op, node: Node) -> Result<Op> {
+    fn member(&mut self, left: Op, node: Node, calling: bool) -> Result<Op> {
         let (name, types) = self.split_name(node)?;
         let (ty, this) = match left {
             Op::Space(space) => return self.in_space(&space, name, &types),
@@ -1066,7 +1069,14 @@ impl<'e> Eval<'e> {
             }
             Op::Methods(group) => bail!("{} is a method", group.name),
         };
-        if let Some(op) = self.member_of(&ty, this.as_ref(), name, &types)? {
+        // In `list.Count()` the property is not what is meant.
+        let callable = |engine: &Engine, op: &Op| match op {
+            Op::Val(val) => val.is_null() || !engine.all_methods(&val.ty, "Invoke").is_empty(),
+            _ => true,
+        };
+        if let Some(op) = self.member_of(&ty, this.as_ref(), name, &types)?
+            && (!calling || callable(self.engine, &op))
+        {
             return Ok(op);
         }
         if this.is_some() {
@@ -1258,6 +1268,7 @@ impl<'e> Eval<'e> {
             let text = self.text(args).trim_matches(['(', ')', ' ']);
             return Ok(Val::text(text.rsplit('.').next().unwrap_or(text)));
         }
+        self.calling = true;
         let mut group = match self.op(function)? {
             Op::Methods(group) => group,
             Op::Val(val) if val.is_null() => bail!("System.NullReferenceException: {} is null", self.text(function)),

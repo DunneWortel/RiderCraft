@@ -6116,7 +6116,6 @@ dependencies = [
  "log",
  "miniz_oxide 0.9.1",
  "serde_json",
- "sha2",
  "tree-sitter",
  "tree-sitter-c-sharp",
  "windows-sys 0.61.2",
