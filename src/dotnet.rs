@@ -1,0 +1,175 @@
+//! Runs the `dotnet` CLI and reads MSBuild's diagnostics out of its output.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub severity: Severity,
+    pub path: PathBuf,
+    /// 1-based, as MSBuild prints them.
+    pub line: u32,
+    pub column: u32,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Line(String),
+    Exited(Option<i32>),
+}
+
+/// A running command. Dropping it leaves the process alone; `stop` ends it.
+#[derive(Clone)]
+pub struct Job {
+    child: Arc<Mutex<Child>>,
+}
+
+impl Job {
+    pub fn start(args: &[&str], target: &Path, dir: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let mut command = Command::new("dotnet");
+        command
+            .args(args)
+            .arg(target)
+            .current_dir(dir)
+            .env("DOTNET_CLI_UI_LANGUAGE", "en")
+            .env("DOTNET_NOLOGO", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().context("starting dotnet; is the .NET SDK installed?")?;
+        let (tx, rx) = unbounded();
+        let out = pump(child.stdout.take().context("no stdout")?, tx.clone());
+        let err = pump(child.stderr.take().context("no stderr")?, tx.clone());
+        let child = Arc::new(Mutex::new(child));
+        let waiter = child.clone();
+        thread::spawn(move || {
+            // Poll the process, not its pipes: MSBuild's reused nodes inherit
+            // them and keep them open long after the build has ended.
+            let code = loop {
+                match waiter.lock().unwrap().try_wait() {
+                    Ok(Some(status)) => break status.code(),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+                thread::sleep(Duration::from_millis(50));
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !(out.is_finished() && err.is_finished()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = tx.unbounded_send(Event::Exited(code));
+        });
+        Ok((Self { child }, rx))
+    }
+
+    /// Ends the process and what it started: `dotnet run` runs the app as a child.
+    pub fn stop(&self) {
+        let mut child = self.child.lock().unwrap();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let id = child.id();
+        #[cfg(windows)]
+        let ended = {
+            use std::os::windows::process::CommandExt as _;
+            Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &id.to_string()])
+                .creation_flags(0x0800_0000)
+                .output()
+        };
+        #[cfg(unix)]
+        let ended = Command::new("kill").args(["-TERM", "--", &format!("-{id}")]).output();
+        if !ended.is_ok_and(|o| o.status.success()) {
+            let _ = child.kill();
+        }
+    }
+}
+
+fn pump(stream: impl Read + Send + 'static, tx: UnboundedSender<Event>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut buffer), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
+            buffer.clear();
+            if tx.unbounded_send(Event::Line(line)).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Parses `path(line,col): error CS0103: message [project]`.
+pub fn parse_problem(line: &str) -> Option<Problem> {
+    let line = line.trim();
+    let (at, severity, rest) = [("): error ", Severity::Error), ("): warning ", Severity::Warning)]
+        .into_iter()
+        .find_map(|(mark, severity)| {
+            let at = line.find(mark)?;
+            Some((at, severity, &line[at + mark.len()..]))
+        })?;
+    let (path, position) = line[..at].rsplit_once('(')?;
+    let mut numbers = position.split(',').map(|n| n.trim().parse().ok());
+    let (code, message) = rest.split_once(": ")?;
+    let message = match message.rfind(" [") {
+        Some(end) if message.ends_with(']') => &message[..end],
+        _ => message,
+    };
+    Some(Problem {
+        severity,
+        path: path.into(),
+        line: numbers.next()??,
+        column: numbers.next().flatten().unwrap_or(1),
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_compiler_error() {
+        let line = r"C:\a (b)\Program.cs(3,9): error CS0103: The name 'x' does not exist [C:\a (b)\A.csproj]";
+        assert_eq!(
+            parse_problem(line),
+            Some(Problem {
+                severity: Severity::Error,
+                path: r"C:\a (b)\Program.cs".into(),
+                line: 3,
+                column: 9,
+                code: "CS0103".into(),
+                message: "The name 'x' does not exist".into(),
+            })
+        );
+        assert_eq!(parse_problem("Build succeeded."), None);
+    }
+}

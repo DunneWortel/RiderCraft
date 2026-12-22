@@ -1,0 +1,40 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod document;
+mod dotnet;
+mod solution;
+mod workspace;
+
+use std::path::PathBuf;
+
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::*;
+
+use workspace::Workspace;
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // `halyard App.sln`, a project, or a folder that holds one.
+    let target: Option<PathBuf> =
+        std::env::args_os().nth(1).and_then(|a| std::path::absolute(a).ok());
+
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        workspace::bind_keys(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
+            window_min_size: Some(size(px(640.), px(400.))),
+            ..TitleBar::window_options()
+        };
+        let opened = gpui_kit::open_window(options, cx, |window, cx| {
+            window.set_window_title("Halyard");
+            cx.new(|cx| Workspace::new(target, window, cx))
+        });
+        cx.spawn(async move |_| {
+            opened.await.expect("open window");
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

@@ -1,0 +1,23 @@
+[package]
+name = "halyard"
+version = "0.1.0"
+edition = "2024"
+
+default-run = "halyard"
+
+[dependencies]
+env_logger = "0.11"
+log = "0.4"
+futures = "0.3"
+anyhow = "1"
+gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# gpui on Vulkan everywhere. Both are upstream 0.3.0 plus the changes listed in
+# vendor/README.md.
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
