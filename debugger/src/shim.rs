@@ -11,7 +11,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 
 use crate::{Message, callback, com::*};
 
@@ -223,7 +223,7 @@ pub fn quiet_console() -> Result<()> {
     }
     let _ = helper.kill();
     let _ = helper.wait();
-    done.then_some(()).ok_or_else(|| anyhow!("no console for the program"))
+    done.then_some(()).ok_or_else(|| anyhow::anyhow!("no console for the program"))
 }
 
 #[cfg(test)]
