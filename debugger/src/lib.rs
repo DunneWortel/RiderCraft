@@ -1,0 +1,42 @@
+//! A debugger for .NET programs. It drives the runtime's own debugging
+//! interface and speaks the Debug Adapter Protocol on its pipes.
+
+mod callback;
+mod com;
+mod dap;
+mod engine;
+mod eval;
+mod metadata;
+mod number;
+mod pdb;
+mod scene;
+mod shim;
+mod show;
+mod step;
+mod units;
+mod values;
+
+use serde_json::Value;
+
+/// Everything the engine waits for comes through one queue.
+enum Message {
+    Request(Value),
+    /// The other side is gone.
+    Closed,
+    /// The runtime of the program is there.
+    Attached(com::Result<(com::CorDebug, com::Process)>),
+    Callback(callback::Callback),
+    Output(&'static str, String),
+}
+
+/// Where the library is that finds a program's runtime.
+pub const SHIM: &str = "RIDERCRAFT_DBGSHIM";
+
+/// Serves one debugging session on this process's input and output.
+pub fn serve() {
+    #[cfg(windows)]
+    if let Err(error) = shim::quiet_console() {
+        log::warn!("{error:#}");
+    }
+    dap::serve();
+}
