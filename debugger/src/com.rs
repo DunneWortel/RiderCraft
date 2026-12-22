@@ -422,6 +422,7 @@ interface!(Module (0xdba2d8c1 0xe5c5 0x4069 0x8c1310a7c6abf43d) {
     6 name_into(size: u32, length: *mut u32, into: *mut u16);
     9 function(token: u32) -> Function;
     11 class(token: u32) -> Class;
+    14 metadata(kind: *const Guid) -> MetaDataImport;
     16 is_dynamic() -> i32;
     18 size() -> u32;
     19 is_in_memory() -> i32;
@@ -432,6 +433,8 @@ impl Module {
         text(|size, length, into| self.name_into(size, length, into))
     }
 }
+
+interface!(MetaDataImport (0x7dac8207 0xd3ae 0x4c75 0x9b6792801a497d44) {});
 
 interface!(Module2 (0x7fcc5fb5 0x49c0 0x41de 0x99383b88b5b9add7) {
     3 set_jmc(on: i32, count: u32, tokens: *const u32);

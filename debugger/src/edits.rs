@@ -49,6 +49,9 @@ impl Engine {
             let unit = self.units.all[at].clone();
             (changed, added) = (changed + update.changed, added + update.added);
             if update.whole.is_some() {
+                // The runtime changes its copy of the metadata, and crashes if
+                // nothing has made it read that yet.
+                unit.com.metadata(&com::MetaDataImport::ID)?;
                 let module = unit.com.cast::<com::Module2>()?;
                 let (metadata, code) = (&update.metadata, &update.code);
                 if let Err(error) =
