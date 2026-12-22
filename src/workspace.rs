@@ -42,11 +42,13 @@ use crate::{
 
 mod code;
 mod find;
+mod hint;
 #[cfg(test)]
 mod tests;
 
 use code::{FindUsages, Fixes, FormatFile, Rename, Usages};
 use find::{Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, match_list};
+use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
@@ -55,10 +57,11 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 10] = [
+    let keys: [(&str, Box<dyn Action>); 11] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
+        ("secondary-p", Box::new(ParameterInfo)),
         ("secondary-s", Box::new(Save)),
         ("secondary-shift-s", Box::new(SaveAll)),
         ("secondary-w", Box::new(CloseTab)),
@@ -77,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
     let editor = Some("Input && mode == editor");
     let find = Some("Find > Input");
+    let hint = Some("Hint > Input");
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
         KeyBinding::new("shift-f12", FindUsages, editor),
@@ -86,6 +90,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k ctrl-d", FormatFile, editor),
         KeyBinding::new("ctrl-space", ShowCompletions, editor),
         KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
+        KeyBinding::new("ctrl-shift-space", ParameterInfo, editor),
+        KeyBinding::new("down", NextSignature, hint),
+        KeyBinding::new("up", PreviousSignature, hint),
+        KeyBinding::new("escape", HideHint, hint),
         KeyBinding::new("down", NextMatch, find),
         KeyBinding::new("up", PreviousMatch, find),
         KeyBinding::new("escape", LeaveFind, find),
@@ -102,7 +110,7 @@ struct Document {
     /// The language server's side of a C# file.
     buffer: Option<Rc<Buffer>>,
     _check: gpui_kit::Task<()>,
-    _changes: Subscription,
+    _events: [Subscription; 3],
 }
 
 impl Document {
@@ -175,6 +183,7 @@ pub struct Workspace {
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
     find: Find,
+    hint: Option<Hint>,
     job: Option<(Task, Job)>,
     stopped: bool,
     status: SharedString,
@@ -213,6 +222,7 @@ impl Workspace {
             seen: HashSet::new(),
             usages: None,
             find: Find::new(window, cx),
+            hint: None,
             job: None,
             stopped: false,
             status: "Ready".into(),
@@ -538,7 +548,13 @@ impl Workspace {
                         .searchable(true)
                         .default_value(text)
                 });
+                let typed = cx.subscribe(&editor, Self::typed);
+                let moved = cx.observe(&editor, Self::follow);
                 let changes = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Blur) {
+                        this.hint = None;
+                        cx.notify();
+                    }
                     if matches!(event, InputEvent::Change)
                         && let Some(document) =
                             this.documents.iter_mut().find(|d| d.editor == editor)
@@ -557,7 +573,7 @@ impl Workspace {
                     dirty: false,
                     buffer: None,
                     _check: gpui_kit::Task::ready(()),
-                    _changes: changes,
+                    _events: [changes, typed, moved],
                 });
                 self.connect(self.documents.len() - 1, cx);
                 self.documents.len() - 1
@@ -1049,7 +1065,7 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        div()
+                        self.with_hint(div(), &document.editor, cx)
                             .flex_1()
                             .min_h_0()
                             .font_family(cx.theme().mono_font_family.clone())
@@ -1255,6 +1271,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::format_file))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))

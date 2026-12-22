@@ -356,6 +356,76 @@ fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
     assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
 }
 
+fn signatures(labels: &[&str], parameter: u32) -> Value {
+    let list = labels.iter().map(|label| {
+        let names = label.split(['(', ',', ')']).skip(1).filter_map(|part| part.split(' ').next_back());
+        let names: Vec<_> = names.filter(|n| !n.is_empty()).map(|n| json!({ "label": n })).collect();
+        json!({ "label": label, "parameters": names })
+    });
+    json!({ "signatures": list.collect::<Vec<_>>(), "activeSignature": 0, "activeParameter": parameter })
+}
+
+/// The chosen signature and the name of the marked parameter.
+fn hint(this: &Entity<Workspace>, cx: &VisualTestContext) -> Option<(String, String)> {
+    this.read_with(cx, |this, _| {
+        let shown = this.hint.as_ref()?.shown.clone()?;
+        let signature = &shown.list[shown.selected];
+        let name = signature.parameter(shown.parameter).map(|p| signature.label[p.range.clone()].into());
+        Some((signature.label.clone(), name.unwrap_or_default()))
+    })
+}
+
+#[gpui_kit::test]
+fn parameter_info_follows_the_call(cx: &mut TestAppContext) {
+    const HELP: &str = "textDocument/signatureHelp";
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    let some = |label: &str, name: &str| Some((label.to_string(), name.to_string()));
+    let both = ["void C.F(int a)", "void C.F(int a, T b)"];
+
+    cx.simulate_keystrokes("down down end");
+    cx.simulate_input("(");
+    let asked = server.answer(HELP, signatures(&both, 0), cx);
+    assert_eq!(asked["position"], json!({ "line": 2, "character": 6 }));
+    assert_eq!(hint(&this, cx), some(both[0], "a"));
+    let popup = cx.debug_bounds("hint").expect("it is drawn");
+    let line = this.read_with(cx, |this, cx| {
+        this.documents[0].editor.read(cx).range_to_bounds(&(14..14)).unwrap()
+    });
+    let apart = popup.bottom() <= line.top() || popup.top() >= line.bottom();
+    assert!(apart, "{popup:?} covers the line at {line:?}");
+
+    // The user's choice stays while typing on.
+    cx.simulate_keystrokes("down");
+    assert_eq!(hint(&this, cx), some(both[1], "a"));
+    cx.simulate_input("1,");
+    server.answer(HELP, signatures(&both, 1), cx);
+    assert_eq!(hint(&this, cx), some(both[1], "b"));
+    cx.simulate_keystrokes("up");
+    assert_eq!(hint(&this, cx), some(both[0], ""));
+
+    // Another call inside, whose only signature leaves the arrow keys alone.
+    cx.simulate_input("(");
+    server.answer(HELP, signatures(&["int C.G(int b)"], 0), cx);
+    assert_eq!(hint(&this, cx), some("int C.G(int b)", "b"));
+    cx.simulate_keystrokes("up");
+    let asked = server.answer(HELP, Value::Null, cx);
+    assert_eq!(asked["position"]["line"], 1);
+    assert_eq!(hint(&this, cx), None);
+
+    cx.simulate_keystrokes("secondary-p");
+    server.answer(HELP, Value::Null, cx);
+    assert_eq!(status(&this, cx), "There is no call around the cursor");
+    cx.simulate_keystrokes("secondary-p");
+    server.answer(HELP, signatures(&both, 0), cx);
+    assert!(hint(&this, cx).is_some());
+    cx.simulate_keystrokes("escape");
+    assert_eq!(hint(&this, cx), None);
+    assert_eq!(cx.debug_bounds("hint"), None);
+}
+
 fn fix(title: &str) -> Value {
     json!({ "title": title, "data": { "CodeActionPath": [title] } })
 }

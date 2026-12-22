@@ -21,8 +21,9 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, Task, Window, px};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
-    CompletionTriggerKind, Diagnostic, Hover, Location, LocationLink, Position, SemanticTokenType,
-    SemanticTokens, SemanticTokensLegend, TextEdit,
+    CompletionTriggerKind, Diagnostic, Documentation, Hover, Location, LocationLink, ParameterLabel,
+    Position, SemanticTokenType, SemanticTokens, SemanticTokensLegend, SignatureHelp,
+    SignatureInformation, TextEdit,
 };
 use ropey::Rope;
 use serde_json::{Value, json};
@@ -162,6 +163,16 @@ impl Buffer {
         async move { Edits::read(&answer.await?["edit"]) }
     }
 
+    /// The signatures of the call around `offset`.
+    pub fn signatures(
+        &self,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Option<Signatures>>> + use<> {
+        let answer = self.ask_at("textDocument/signatureHelp", text, offset);
+        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.and_then(Signatures::read)) }
+    }
+
     pub fn format(&self, text: &Rope) -> impl Future<Output = Result<Vec<TextEdit>>> + use<> {
         // An .editorconfig wins over these.
         let options = json!({ "options": { "tabSize": 4, "insertSpaces": true } });
@@ -209,6 +220,91 @@ impl Buffer {
     ) -> impl Future<Output = Result<Value>> + use<> {
         self.ask(method, text, json!({ "position": to_utf16(text, offset) }))
     }
+}
+
+/// What can be called at a place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signatures {
+    /// Never empty.
+    pub list: Vec<Signature>,
+    pub selected: usize,
+    /// The one being typed, which may be more than a signature has.
+    pub parameter: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signature {
+    pub label: String,
+    pub about: String,
+    pub parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    /// Its name in the label, in bytes.
+    pub range: Range<usize>,
+    pub about: String,
+    /// Takes all further arguments too.
+    rest: bool,
+}
+
+impl Signatures {
+    fn read(help: SignatureHelp) -> Option<Self> {
+        let list: Vec<_> = help.signatures.into_iter().map(Signature::read).collect();
+        let selected = help.active_signature.unwrap_or(0) as usize;
+        (!list.is_empty()).then(|| Self {
+            selected: selected.min(list.len() - 1),
+            list,
+            parameter: help.active_parameter.unwrap_or(0) as usize,
+        })
+    }
+}
+
+impl Signature {
+    fn read(signature: SignatureInformation) -> Self {
+        let words = |text: Option<Documentation>| match text {
+            Some(Documentation::String(text)) => text,
+            Some(Documentation::MarkupContent(text)) => text.value,
+            None => String::new(),
+        };
+        let label = signature.label;
+        // The server only names them. From the end, because a parameter can
+        // be called like something before the list.
+        let mut parameters = Vec::new();
+        let mut end = label.len();
+        for parameter in signature.parameters.unwrap_or_default().into_iter().rev() {
+            let ParameterLabel::Simple(name) = &parameter.label else { continue };
+            let range = find_name(&label[..end], name, &label[end..]).unwrap_or(0..0);
+            if !range.is_empty() {
+                end = range.start;
+            }
+            parameters.push(Parameter { range, about: words(parameter.documentation), rest: false });
+        }
+        parameters.reverse();
+        let before = parameters.iter().rev().nth(1).map_or(0, |parameter| parameter.range.end);
+        if let Some(last) = parameters.last_mut() {
+            last.rest = label.get(before..last.range.start).is_some_and(|kind| kind.contains("params "));
+        }
+        Self { label, about: words(signature.documentation), parameters }
+    }
+
+    pub fn parameter(&self, index: usize) -> Option<&Parameter> {
+        self.parameters.get(index).or_else(|| self.parameters.last().filter(|last| last.rest))
+    }
+}
+
+/// The last place where `text` declares a parameter called `name`; `after`
+/// is what follows `text`.
+fn find_name(text: &str, name: &str, after: &str) -> Option<Range<usize>> {
+    let found = text.rmatch_indices(name).find(|(at, _)| {
+        let mut next = text[at + name.len()..].chars().chain(after.chars());
+        let ends = match next.next() {
+            Some(' ') => next.next() == Some('='),
+            next => next.is_some_and(|c| ",)]>".contains(c)),
+        };
+        ends && !text[..*at].chars().next_back().is_some_and(|c| is_word(c) || c == '.')
+    });
+    found.map(|(at, _)| at..at + name.len())
 }
 
 /// Changes to several files.
@@ -702,6 +798,22 @@ mod tests {
         assert_eq!(rank("rite", "WriteLine"), Some(4));
         assert_eq!(rank("wx", "WriteLine"), None);
         assert_eq!(matched("wl", "WriteLine").unwrap().1, [0..1, 5..6]);
+    }
+
+    #[test]
+    fn finds_parameters_in_a_label() {
+        let marked = |label: &str, names: &[&str]| {
+            let parameters: Vec<_> = names.iter().map(|name| json!({ "label": name })).collect();
+            let signature = json!({ "label": label, "parameters": parameters });
+            let signature = Signature::read(serde_json::from_value(signature).unwrap());
+            // One more than there are: only `params` takes it.
+            let found = (0..=names.len()).filter_map(|index| signature.parameter(index));
+            found.map(|p| p.range.start).collect::<Vec<_>>()
+        };
+        assert_eq!(marked("a a.a(a a, int b = 1)", &["a", "b"]), [8, 15]);
+        assert_eq!(marked("void F(int a, params int[] b)", &["a", "b"]), [11, 27, 27]);
+        assert_eq!(marked("C<K, V> where K : V", &["K", "V"]), [2, 5]);
+        assert_eq!(marked("int this[int index]", &["index"]), [13]);
     }
 
     #[test]

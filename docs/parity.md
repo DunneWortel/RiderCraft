@@ -24,7 +24,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Find in files | Case, whole words, regular expressions; no file mask | test |
 | Replace in files | Missing | |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | test, server |
-| Parameter info | Missing | |
+| Parameter info | Yes | test, server |
 | Go to implementation, file structure | Missing | |
 | Build, run, test | Through `dotnet`, as text output | window |
 | Test explorer | Missing | |

@@ -117,6 +117,11 @@ impl Client {
                                 "completionList": { "itemDefaults": ["editRange", "data"] },
                             },
                             "hover": { "contentFormat": ["markdown"] },
+                            "signatureHelp": { "signatureInformation": {
+                                "documentationFormat": ["markdown", "plaintext"],
+                                "parameterInformation": { "labelOffsetSupport": true },
+                                "activeParameterSupport": true,
+                            }},
                             "diagnostic": {},
                             "semanticTokens": {
                                 "requests": { "range": true },
@@ -350,6 +355,8 @@ mod tests {
         std::fs::write(dir.join("Use.cs"), using).unwrap();
         let bad = "namespace N;\nclass Bad { void M() { var l = new StringBuilder(); int unused = 1; } }\nclass Impl : System.IDisposable { }\n";
         std::fs::write(dir.join("Bad.cs"), bad).unwrap();
+        let call = "class Call {\n/// <summary>Adds.</summary>\n/// <param name=\"a\">The first.</param>\nint Add(int a, params int[] b) => Add(1, 2, 3); int L = \"x\".Substring(1, 2).Length; }\n";
+        std::fs::write(dir.join("Call.cs"), call).unwrap();
         futures::executor::block_on(async {
             use crate::csharp::{self, Buffer};
             use futures::StreamExt as _;
@@ -388,6 +395,22 @@ mod tests {
             let neat = csharp::apply(using, &csharp::changes(&text, &edits).unwrap());
             // The server also wants an empty line below the namespace.
             assert_eq!(neat, "namespace N;\n\nclass Use { Greeter g = new Greeter(); }\n");
+
+            let path = dir.join("Call.cs");
+            let text = ropey::Rope::from_str(call);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
+            let signatures = async |after: &str| {
+                buffer.signatures(&text, call.find(after).unwrap() + after.len()).await.unwrap()
+            };
+            let found = signatures("Add(1, 2, 3").await.unwrap();
+            let add = &found.list[0];
+            assert_eq!((add.label.as_str(), add.about.as_str()), ("int Call.Add(int a, params int[] b)", "Adds."));
+            assert_eq!(&add.label[add.parameter(found.parameter).unwrap().range.clone()], "b");
+            assert_eq!(add.parameters[0].about, "The first.");
+            let found = signatures("Substring(1, ").await.unwrap();
+            assert_eq!((found.list.len(), found.selected, found.parameter), (2, 1, 1));
+            assert_eq!(found.list[0].parameter(1), None);
+            assert_eq!(signatures("class ").await, None);
 
             let path = dir.join("Bad.cs");
             let text = ropey::Rope::from_str(bad);

@@ -23,6 +23,7 @@ your own copy.
 | Ctrl+T | Search everywhere: types, members and files |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Alt+Enter | Fixes and refactorings for the cursor or selection |
+| Ctrl+P, Ctrl+Shift+Space | Parameter info; Up and Down choose an overload |
 | F12 | Go to definition |
 | Shift+F12 | Find usages |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
