@@ -11,7 +11,8 @@ on Windows and Linux. Both are Apache-2.0; the originals are by the gpui authors
 - `src/graphics.rs` exports those types, and refuses to compile without `vulkan`.
 - `src/window.rs`: the font parameter conversion for Direct3D is gone, and a frame that
   presented nothing is rendered again.
-- `src/direct_write.rs`: the font rendering parameters are visible to the new renderer.
+- `src/direct_write.rs`: the font rendering parameters are visible to the new renderer. Subpixel glyphs are
+  written as BGRA, the order the wgpu atlas takes.
 
 ## gpui_renderer_wgpu 0.3.0
 
