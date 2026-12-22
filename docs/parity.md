@@ -32,7 +32,11 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
 | Changing code while debugging | Changed and added methods, also in libraries; other changes need a restart | window, test |
-| More debugging | Missing: attaching to a process (the engine can), debugging tests, input to the program, breakpoints that depend on others or go after one stop, lists of modules and tasks, memory | |
+| Attach to process | .NET programs of this user, the solution's own first; stopping lets the program run on | window, test |
+| Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; not from the editor | window |
+| Dependent breakpoints, remove once hit | Yes; a breakpoint can wait for another once or each time | window, test |
+| Parallel stacks, memory, modules, tasks | Yes; memory by address or C#, and bytes can be changed; no loading of symbols from the modules list | window, test |
+| More debugging | Missing: input to the program | |
 | Terminal | Missing | |
 | Git | Missing | |
 | NuGet | Missing | |

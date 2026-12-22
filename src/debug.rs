@@ -357,11 +357,16 @@ impl Client {
         let ask = json!({ "threadId": thread, "startFrame": 0, "levels": 200, "waiting": waiting });
         let answer = self.request("stackTrace", ask).await?;
         let frames = answer["stackFrames"].as_array().context("no frames")?;
-        let frame = |frame: &Value| Frame {
-            id: number(&frame["id"]),
-            name: string(&frame["name"]),
-            path: frame["source"]["path"].as_str().filter(|path| !path.is_empty()).map(Into::into),
-            row: (number(&frame["line"]) - 1).max(0) as usize,
+        let frame = |frame: &Value| {
+            // Libraries can name the files they were built from, which are not here.
+            let own = frame["presentationHint"] != "subtle";
+            let path = frame["source"]["path"].as_str().filter(|path| !path.is_empty()).map(PathBuf::from);
+            Frame {
+                id: number(&frame["id"]),
+                name: string(&frame["name"]),
+                path: path.filter(|path| own || path.is_file()),
+                row: (number(&frame["line"]) - 1).max(0) as usize,
+            }
         };
         Ok(frames.iter().map(frame).collect())
     }
@@ -1125,7 +1130,7 @@ throw new InvalidOperationException("done for");
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
                     Event::Output(text) => output.push_str(&text),
-                    Event::Breakpoint { .. } | Event::Changed => {}
+                    Event::Breakpoint { .. } | Event::Changed | Event::Modules => {}
                     event => return event,
                 }
             };

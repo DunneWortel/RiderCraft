@@ -25,14 +25,19 @@ which is downloaded from NuGet, and checked against a known hash, the first time
 `RIDERCRAFT_DBGSHIM` to use your own copy.
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition or a
-hit count, or to have it print something instead of stopping. While the
-program is stopped, hover over code for its value; double-click a value in the Debug panel to
-change it.
+hit count, to have it print something instead of stopping, to let it wait until another breakpoint
+was hit, or to remove it after its first stop. While the program is stopped, hover over code for its
+value; double-click a value in the Debug panel to change it. The panel also shows the stacks of all
+threads together, memory (by address or C#; double-click a byte to change it), modules and tasks.
+
+Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
+that RiderCraft attached to lets it run on.
 
 | Shortcut | |
 | --- | --- |
 | F5 | Debug the startup project, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
+| Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |

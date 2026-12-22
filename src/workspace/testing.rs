@@ -269,6 +269,11 @@ impl Workspace {
     pub(super) fn render_test_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let idle = self.scan.is_some() && !self.busy();
         let counts = self.tests.counts();
+        let summary = match self.job {
+            Some((Task::Test, _)) => "Running tests…".into(),
+            Some((Task::DebugTests, _)) => "Debugging tests…".into(),
+            _ => counts.text(),
+        };
         let run = |id, label, tooltip, enabled: bool| {
             Button::new(id).ghost().small().label(label).tooltip(tooltip).disabled(!(idle && enabled))
         };
@@ -299,7 +304,7 @@ impl Workspace {
                 run("debug-selected", "Debug Selected", "Debug the selected test or class", self.tests.selected.is_some())
                     .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::DebugTests, w, cx))),
             )
-            .child(div().pl_2().text_sm().text_color(cx.theme().muted_foreground).child(counts.text()))
+            .child(div().pl_2().text_sm().text_color(cx.theme().muted_foreground).child(summary))
     }
 
     pub(super) fn render_test_rows(&self, cx: &Context<Self>) -> UniformList {
