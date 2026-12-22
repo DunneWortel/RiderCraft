@@ -15,7 +15,7 @@ pub struct Project {
     pub folders: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
     pub name: String,
     /// What `dotnet` is pointed at: the solution or the lone project.
@@ -80,6 +80,24 @@ impl Solution {
 
     pub fn dir(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new("."))
+    }
+}
+
+/// A solution and what is on disk around it.
+#[derive(Debug, PartialEq)]
+pub struct Scan {
+    pub solution: Solution,
+    /// The files of each project, in the same order.
+    pub files: Vec<Vec<Node>>,
+    pub runnable: Vec<Project>,
+}
+
+impl Scan {
+    pub fn read(path: &Path) -> Result<Self> {
+        let solution = Solution::open(path)?;
+        let files = solution.projects.iter().map(|p| files(p.dir())).collect();
+        let runnable = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
+        Ok(Self { solution, files, runnable })
     }
 }
 

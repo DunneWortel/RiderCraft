@@ -17,6 +17,9 @@ serde_json = "1"
 url = "2"
 gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
 
+[dev-dependencies]
+gpui-kit = { version = "1.1", features = ["test-support"] }
+
 [profile.dev.package."*"]
 opt-level = 1
 debug = false

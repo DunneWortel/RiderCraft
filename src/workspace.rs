@@ -29,12 +29,15 @@ use gpui_kit::*;
 
 use crate::{
     csharp::{self, Buffer},
-    document::{self, Format},
+    document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
     look,
     lsp::{self, Client},
-    solution::{self, Node, Project, Solution},
+    solution::{self, Node, Project, Scan},
 };
+
+#[cfg(test)]
+mod tests;
 
 actions!([OpenSolution, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
@@ -72,6 +75,8 @@ pub fn bind_keys(cx: &mut App) {
 struct Document {
     path: PathBuf,
     format: Format,
+    /// The file on disk as last read or written here.
+    stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
     /// The language server's side of a C# file.
@@ -90,14 +95,18 @@ impl Document {
         self.path.iter().any(|part| part == "MetadataAsSource")
     }
 
-    fn save(&mut self, cx: &App) -> std::io::Result<()> {
+    /// False if another program changed the file, which is then left alone.
+    fn save(&mut self, cx: &App) -> std::io::Result<bool> {
         let text = self.editor.read(cx).value();
-        std::fs::write(&self.path, document::encode(&text, self.format))?;
+        let Some(stamp) = document::save(&self.path, &text, self.format, self.stamp)? else {
+            return Ok(false);
+        };
+        self.stamp = stamp;
         self.dirty = false;
         if let Some(buffer) = &self.buffer {
             buffer.saved(self.editor.read(cx).text());
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -126,8 +135,7 @@ impl Task {
 
 pub struct Workspace {
     focus: FocusHandle,
-    solution: Option<Solution>,
-    runnable: Vec<Project>,
+    scan: Option<Scan>,
     startup: usize,
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
@@ -149,6 +157,8 @@ pub struct Workspace {
     server: Option<Client>,
     server_status: SharedString,
     _server: gpui_kit::Task<()>,
+    _refresh: gpui_kit::Task<()>,
+    _activation: Subscription,
 }
 
 impl Workspace {
@@ -161,8 +171,7 @@ impl Workspace {
         });
         let mut this = Self {
             focus,
-            solution: None,
-            runnable: Vec::new(),
+            scan: None,
             startup: 0,
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
@@ -182,6 +191,12 @@ impl Workspace {
             server: None,
             server_status: SharedString::default(),
             _server: gpui_kit::Task::ready(()),
+            _refresh: gpui_kit::Task::ready(()),
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.refresh(window, cx);
+                }
+            }),
         };
         if let Some(target) = target {
             this.load(target, cx);
@@ -193,32 +208,15 @@ impl Workspace {
 
     fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.set_status(format!("Loading {}…", path.display()), cx);
-        let scan = cx.background_spawn(async move {
-            let solution = Solution::open(&path)?;
-            let trees: Vec<Vec<Node>> =
-                solution.projects.iter().map(|p| solution::files(p.dir())).collect();
-            let runnable: Vec<Project> =
-                solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
-            anyhow::Ok((solution, trees, runnable))
-        });
+        let scan = cx.background_spawn(async move { Scan::read(&path) });
         cx.spawn(async move |this, cx| {
             let result = scan.await;
             this.update(cx, |this, cx| match result {
-                Ok((solution, trees, runnable)) => {
-                    let mut notes = HashMap::new();
-                    let projects = solution.projects.iter().zip(trees).collect();
-                    let root = TreeItem::new("solution", solution.name.clone())
-                        .folder(true)
-                        .expanded(true)
-                        .children(project_items(projects, "folder:", &mut notes));
-                    notes.insert("solution".into(), count_projects(solution.projects.len()));
-                    this.notes = Rc::new(notes);
-                    this.tree.update(cx, |tree, cx| tree.set_items(vec![root], cx));
-                    let count = count_projects(solution.projects.len());
-                    this.runnable = runnable;
+                Ok(scan) => {
+                    let count = count_projects(scan.solution.projects.len());
                     this.startup = 0;
-                    this.start_server(solution.path.clone(), cx);
-                    this.solution = Some(solution);
+                    this.start_server(scan.solution.path.clone(), cx);
+                    this.show(scan, cx);
                     this.set_status(format!("Loaded {count}"), cx);
                 }
                 Err(error) => this.set_status(format!("{error:#}"), cx),
@@ -226,6 +224,74 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Fills the explorer, leaving open what was open.
+    fn show(&mut self, scan: Scan, cx: &mut Context<Self>) {
+        let mut notes = HashMap::new();
+        let solution = &scan.solution;
+        let projects = solution.projects.iter().zip(scan.files.iter().cloned()).collect();
+        let root = TreeItem::new("solution", solution.name.clone())
+            .folder(true)
+            .expanded(true)
+            .children(project_items(projects, "folder:", &mut notes));
+        notes.insert("solution".into(), count_projects(solution.projects.len()));
+        self.notes = Rc::new(notes);
+        self.tree.update(cx, |tree, cx| {
+            if let Some(old) = tree.entry(0) {
+                keep_expanded(old.item(), &root);
+            }
+            let selected = tree.selected_item().map(|item| item.id.clone());
+            tree.set_items(vec![root], cx);
+            let selected = selected.and_then(|id| tree.index_of(&id));
+            tree.set_selected_index(selected, cx);
+        });
+        self.scan = Some(scan);
+        cx.notify();
+    }
+
+    /// Takes over what other programs did to the files in the meantime.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
+        let open: Vec<(PathBuf, Stamp)> =
+            self.documents.iter().map(|d| (d.path.clone(), d.stamp)).collect();
+        let read = cx.background_spawn(async move {
+            // A file that cannot be read right now is left for the next time.
+            let changed: Vec<(PathBuf, Stamp, Vec<u8>)> = open
+                .into_iter()
+                .filter_map(|(path, known)| {
+                    let bytes = document::changed(&path, known).ok()??;
+                    Some((path, known, bytes))
+                })
+                .collect();
+            (changed, target.and_then(|target| Scan::read(&target).ok()))
+        });
+        self._refresh = cx.spawn_in(window, async move |this, cx| {
+            let (changed, scan) = read.await;
+            this.update_in(cx, |this, window, cx| {
+                for (path, known, bytes) in changed {
+                    let index = this.documents.iter().position(|d| d.path == path && d.stamp == known);
+                    if let Some(index) = index
+                        && !this.documents[index].dirty
+                    {
+                        this.reload(index, bytes, window, cx);
+                    }
+                }
+                let (Some(scan), Some(old)) = (scan, &this.scan) else { return };
+                // Another solution may have been opened since.
+                if scan == *old || scan.solution.path != old.solution.path {
+                    return;
+                }
+                let startup = old.runnable.get(this.startup).map(|p| p.path.clone());
+                this.startup =
+                    scan.runnable.iter().position(|p| Some(&p.path) == startup.as_ref()).unwrap_or(0);
+                if scan.solution != old.solution {
+                    this.start_server(scan.solution.path.clone(), cx);
+                }
+                this.show(scan, cx);
+            })
+            .ok();
+        });
     }
 
     fn open_solution(&mut self, _: &OpenSolution, _: &mut Window, cx: &mut Context<Self>) {
@@ -251,8 +317,13 @@ impl Workspace {
     fn start_server(&mut self, target: PathBuf, cx: &mut Context<Self>) {
         self.server = None;
         self.checked.clear();
+        self.list_problems();
         for document in &mut self.documents {
             document.buffer = None;
+        }
+        // Tests run without the server's process and its timing.
+        if cfg!(test) {
+            return;
         }
         self._server = cx.spawn(async move |this, cx| {
             let say = |text: String, cx: &mut AsyncApp| {
@@ -398,7 +469,7 @@ impl Workspace {
         let index = match self.documents.iter().position(|d| d.path == path) {
             Some(index) => index,
             None => {
-                let (text, format) = match document::load(path) {
+                let (text, format, stamp) = match document::load(path) {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         return self.set_status(format!("{}: {error:#}", path.display()), cx);
@@ -426,6 +497,7 @@ impl Workspace {
                 self.documents.push(Document {
                     path: path.to_path_buf(),
                     format,
+                    stamp,
                     editor,
                     dirty: false,
                     buffer: None,
@@ -456,33 +528,104 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+    /// Replaces an open file's text with what is on disk.
+    fn reload(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &mut self.documents[index];
+        let name = document.name();
+        let stamp = Stamp::of(&bytes);
+        let (text, format) = match document::decode(bytes) {
+            Ok(decoded) => decoded,
+            Err(error) => return self.set_status(format!("Could not reload {name}: {error:#}"), cx),
+        };
+        (document.format, document.stamp, document.dirty) = (format, stamp, false);
+        let focused = window.focused(cx);
+        document.editor.update(cx, |editor, cx| {
+            let at = editor.cursor_position();
+            editor.set_value(text, window, cx);
+            editor.set_cursor_position(at, window, cx);
+            editor.refresh(cx);
+        });
+        // Moving the cursor also takes the focus.
+        if let Some(focused) = focused {
+            focused.focus(window, cx);
+        }
+        if let Some(buffer) = &document.buffer {
+            buffer.saved(document.editor.read(cx).text());
+        }
+        if !document.generated() {
+            self.check(index, Duration::ZERO, cx);
+        }
+        self.set_status(format!("Reloaded {name}, which another program changed"), cx);
+    }
+
+    /// Asks which version to keep if another program changed the file.
+    fn save_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(document) = self.documents.get_mut(index) else {
             return true;
         };
+        if document.generated() {
+            return true;
+        }
         let name = document.name();
         let result = document.save(cx);
-        let saved = result.is_ok();
-        self.set_status(
-            match result {
-                Ok(()) => format!("Saved {name}"),
-                Err(error) => format!("Could not save {name}: {error}"),
-            },
-            cx,
-        );
+        let saved = matches!(result, Ok(true));
+        let status = match result {
+            Ok(true) => format!("Saved {name}"),
+            Ok(false) => {
+                self.ask_which(index, window, cx);
+                format!("{name} was not saved: another program changed it")
+            }
+            Err(error) => format!("Could not save {name}: {error}"),
+        };
+        self.set_status(status, cx);
         saved
     }
 
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_at(self.active, cx);
+    fn ask_which(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &self.documents[index];
+        let path = document.path.clone();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Another program changed {}. Which version do you want?", document.name()),
+            Some("The other one will be lost."),
+            &["Keep Mine", "Load Theirs", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(index) = this.documents.iter().position(|d| d.path == path) else {
+                    return;
+                };
+                let bytes = match (&answer, std::fs::read(&path)) {
+                    (Ok(0 | 1), Ok(bytes)) => bytes,
+                    (Ok(0 | 1), Err(error)) => {
+                        return this.set_status(format!("{}: {error}", path.display()), cx);
+                    }
+                    _ => return,
+                };
+                if matches!(answer, Ok(0)) {
+                    this.documents[index].stamp = Stamp::of(&bytes);
+                    this.save_at(index, window, cx);
+                } else {
+                    this.reload(index, bytes, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    fn save_dirty(&mut self, cx: &mut Context<Self>) -> bool {
-        (0..self.documents.len()).all(|i| !self.documents[i].dirty || self.save_at(i, cx))
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_at(self.active, window, cx);
     }
 
-    fn save_all(&mut self, _: &SaveAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_dirty(cx);
+    fn save_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        (0..self.documents.len()).all(|i| !self.documents[i].dirty || self.save_at(i, window, cx))
+    }
+
+    fn save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_dirty(window, cx);
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -512,7 +655,7 @@ impl Workspace {
                     return;
                 };
                 let close = match answer {
-                    Ok(0) => this.save_at(index, cx),
+                    Ok(0) => this.save_at(index, window, cx),
                     Ok(1) => true,
                     _ => false,
                 };
@@ -557,7 +700,7 @@ impl Workspace {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
                 let close = match answer {
-                    Ok(0) => this.save_dirty(cx),
+                    Ok(0) => this.save_dirty(window, cx),
                     Ok(1) => true,
                     _ => false,
                 };
@@ -574,24 +717,24 @@ impl Workspace {
 
     // Build, run, test
 
-    fn start(&mut self, task: Task, cx: &mut Context<Self>) {
+    fn start(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         if self.job.is_some() {
             return self.set_status("A task is already running", cx);
         }
-        let Some(solution) = &self.solution else {
+        let Some(Scan { solution, runnable, .. }) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
         let (args, target, dir): (&[&str], _, _) = match task {
             Task::Build => (&["build"], solution.path.clone(), solution.dir().to_path_buf()),
             Task::Test => (&["test"], solution.path.clone(), solution.dir().to_path_buf()),
-            Task::Run => match self.runnable.get(self.startup) {
+            Task::Run => match runnable.get(self.startup) {
                 Some(project) => {
                     (&["run", "--project"], project.path.clone(), project.dir().to_path_buf())
                 }
                 None => return self.set_status("No project here can be run", cx),
             },
         };
-        if !self.save_dirty(cx) {
+        if !self.save_dirty(window, cx) {
             return;
         }
         let (job, mut events) = match Job::start(args, &target, &dir) {
@@ -686,9 +829,10 @@ impl Workspace {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.job.is_some();
-        let idle = self.solution.is_some() && !running;
-        let startup = self.runnable.get(self.startup).map(|p| p.name.clone());
-        let projects: Vec<String> = self.runnable.iter().map(|p| p.name.clone()).collect();
+        let idle = self.scan.is_some() && !running;
+        let runnable = self.scan.as_ref().map(|scan| &scan.runnable[..]).unwrap_or_default();
+        let startup = runnable.get(self.startup).map(|p| p.name.clone());
+        let projects: Vec<String> = runnable.iter().map(|p| p.name.clone()).collect();
         let selected = self.startup;
         let this = cx.entity();
         TitleBar::new().child(
@@ -704,7 +848,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.open_solution(&OpenSolution, w, cx))),
                 )
                 .child(div().flex_1().text_center().text_color(cx.theme().muted_foreground).children(
-                    self.solution.as_ref().map(|s| s.name.clone()),
+                    self.scan.as_ref().map(|scan| scan.solution.name.clone()),
                 ))
                 .when_some(startup, |row, name| {
                     row.child(
@@ -730,18 +874,18 @@ impl Workspace {
                 .child(
                     button("build", IconName::Hammer, "Build")
                         .disabled(!idle)
-                        .on_click(cx.listener(|this, _, _, cx| this.start(Task::Build, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Build, w, cx))),
                 )
                 .child(
                     button("run", IconName::Play, "Run")
-                        .when(idle && !self.runnable.is_empty(), |b| b.text_color(cx.theme().success))
-                        .disabled(!idle || self.runnable.is_empty())
-                        .on_click(cx.listener(|this, _, _, cx| this.start(Task::Run, cx))),
+                        .when(idle && !runnable.is_empty(), |b| b.text_color(cx.theme().success))
+                        .disabled(!idle || runnable.is_empty())
+                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Run, w, cx))),
                 )
                 .child(
                     button("test", IconName::FlaskConical, "Test")
                         .disabled(!idle)
-                        .on_click(cx.listener(|this, _, _, cx| this.start(Task::Test, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Test, w, cx))),
                 )
                 .child(
                     button("stop", IconName::Square, "Stop")
@@ -860,7 +1004,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_color(cx.theme().muted_foreground)
-                    .child(shortcuts(self.solution.is_some(), cx)),
+                    .child(shortcuts(self.scan.is_some(), cx)),
             })
     }
 
@@ -952,7 +1096,7 @@ impl Workspace {
 
     /// Where the open file sits: solution, folders, project, path.
     fn breadcrumb(&self) -> String {
-        let Some(solution) = &self.solution else {
+        let Some(Scan { solution, .. }) = &self.scan else {
             return String::new();
         };
         let mut parts = vec![solution.name.clone()];
@@ -1017,9 +1161,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))
-            .on_action(cx.listener(|this, _: &Build, _, cx| this.start(Task::Build, cx)))
-            .on_action(cx.listener(|this, _: &Run, _, cx| this.start(Task::Run, cx)))
-            .on_action(cx.listener(|this, _: &Test, _, cx| this.start(Task::Test, cx)))
+            .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
+            .on_action(cx.listener(|this, _: &Run, w, cx| this.start(Task::Run, w, cx)))
+            .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
             .on_action(cx.listener(|this, _: &Stop, _, _| this.stop_job()))
             .size_full()
             .flex()
@@ -1138,6 +1282,24 @@ fn project_items(
         .collect();
     items.extend(here);
     items
+}
+
+/// Opens and closes the folders in `new` as they are in `old`.
+fn keep_expanded(old: &TreeItem, new: &TreeItem) {
+    fn note(item: &TreeItem, states: &mut HashMap<SharedString, bool>) {
+        states.insert(item.id.clone(), item.is_expanded());
+        item.children.iter().filter(|child| child.is_folder()).for_each(|child| note(child, states));
+    }
+    fn apply(item: &TreeItem, states: &HashMap<SharedString, bool>) {
+        if let Some(open) = states.get(&item.id) {
+            // Clones share their state.
+            let _ = item.clone().expanded(*open);
+        }
+        item.children.iter().filter(|child| child.is_folder()).for_each(|child| apply(child, states));
+    }
+    let mut states = HashMap::new();
+    note(old, &mut states);
+    apply(new, &states);
 }
 
 fn heading(label: &'static str, cx: &App) -> impl IntoElement {
