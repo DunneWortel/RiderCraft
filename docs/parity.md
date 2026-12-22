@@ -12,7 +12,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
 | Edit C# with semantic colours | Yes | window |
-| Look | Rider's dark colours; system fonts instead of Inter and JetBrains Mono, own icons | window |
+| Look | Rider's dark colours, its fonts and text sizes; own icons | window |
 | Completion | Yes; no icons for kinds | window, test |
 | Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |

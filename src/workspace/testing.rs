@@ -12,7 +12,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{Panel, Task, Workspace};
-use crate::testing::{self, Outcome, TestResult};
+use crate::{
+    look,
+    testing::{self, Outcome, TestResult},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Counts {
@@ -340,7 +343,7 @@ impl Workspace {
 
     pub(super) fn render_details(&self, cx: &mut Context<Self>) -> UniformList {
         let (lines, this) = (self.tests.details.clone(), cx.entity());
-        uniform_list("test-details", lines.len(), move |range, _, cx| {
+        let list = uniform_list("test-details", lines.len(), move |range, _, cx| {
             let theme = cx.theme();
             let line = |i: usize| {
                 let ((text, place), this) = (lines[i].clone(), this.clone());
@@ -364,8 +367,7 @@ impl Workspace {
         .min_w_0()
         .h_full()
         .border_l_1()
-        .border_color(cx.theme().border)
-        .text_sm()
-        .font_family(cx.theme().mono_font_family.clone())
+        .border_color(cx.theme().border);
+        look::code(list, cx)
     }
 }

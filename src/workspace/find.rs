@@ -24,6 +24,7 @@ use gpui_kit::{
 
 use super::{Panel, Workspace, code::Report};
 use crate::{
+    look,
     find::{self, Found, MAX_MATCHES, Match, Query, Replacement},
     search,
 };
@@ -409,7 +410,7 @@ pub(super) fn match_list(
                         .text_color(theme.muted_foreground)
                         .child(place),
                 )
-                .child(div().font_family(theme.mono_font_family.clone()).child(line))
+                .child(look::code(div(), cx).child(line))
                 .on_click(move |_, window, cx| this.update(cx, |this, cx| open(this, i, window, cx)))
         };
         range.map(row).collect()

@@ -1,6 +1,6 @@
 //! Rider's dark colors, as measured from its window, set over gpui-kit's theme.
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::*;
 
 /// Behind and between the panels, and the lines on them.
@@ -22,6 +22,27 @@ const PRESSED: u32 = 0x494b4e;
 const TEXT: u32 = 0xd1d3d9;
 const QUIET: u32 = 0x73767c;
 const ACCENT: u32 = 0x3c5d9f;
+
+/// Rider's code is 13 px with whole-pixel columns 8 wide; this size gives those.
+const CODE_SIZE: f32 = 40. / 3.;
+pub const CODE_LINE: f32 = 22.;
+/// Small text, which nearly everything is, comes out at 13 px.
+const TEXT_SIZE: f32 = 13. / 0.875;
+
+/// The fonts Rider ships, both under the SIL Open Font License.
+macro_rules! fonts {
+    ($($file:literal),* $(,)?) => {
+        [$(include_bytes!(concat!("../assets/fonts/", $file)) as &[u8]),*]
+    };
+}
+const FONTS: [&[u8]; 6] = fonts![
+    "inter/Inter-Regular.ttf",
+    "inter/Inter-Medium.ttf",
+    "inter/Inter-SemiBold.ttf",
+    "inter/Inter-Bold.ttf",
+    "jetbrains-mono/JetBrainsMono-Regular.ttf",
+    "jetbrains-mono/JetBrainsMono-Bold.ttf",
+];
 
 /// Colors of code, by the highlighter's names.
 const CODE: [(&str, u32); 23] = [
@@ -50,11 +71,26 @@ const CODE: [(&str, u32); 23] = [
     ("variable.special", 0x6c95eb),
 ];
 
+/// Sets text in the code font, outside an editor.
+pub fn code<E: Styled>(element: E, cx: &App) -> E {
+    let theme = cx.theme();
+    element
+        .font_family(theme.mono_font_family.clone())
+        .text_size(theme.mono_font_size)
+        .font_features(FontFeatures::disable_ligatures())
+}
+
 pub fn apply(cx: &mut App) {
+    if let Err(error) = cx.text_system().add_fonts(FONTS.map(std::borrow::Cow::Borrowed).into()) {
+        log::error!("fonts: {error:#}");
+    }
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         let hsla = |hex: u32| -> Hsla { rgb(hex).into() };
-        theme.mono_font_size = px(14.);
+        theme.font_family = "Inter".into();
+        theme.font_size = px(TEXT_SIZE);
+        theme.mono_font_family = "JetBrains Mono".into();
+        theme.mono_font_size = px(CODE_SIZE);
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));
         code.editor_foreground = Some(hsla(0xbdbdbd));

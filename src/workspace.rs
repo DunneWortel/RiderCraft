@@ -1161,6 +1161,8 @@ impl Workspace {
                             .child(
                                 Editor::new(&document.editor)
                                     .h_full()
+                                    .line_height(px(look::CODE_LINE))
+                                    .font_features(FontFeatures::disable_ligatures())
                                     .bordered(false)
                                     .readonly(document.generated())
                                     .when(document.buffer.is_some(), |editor| {
@@ -1206,10 +1208,10 @@ impl Workspace {
             Panel::Output => {
                 let lines = self.output.clone();
                 uniform_list("output", lines.len(), move |range, _, _| {
-                    range.map(|i| div().px_3().whitespace_nowrap().child(lines[i].clone())).collect()
+                    let line = |i: usize| div().px_3().whitespace_nowrap().child(lines[i].clone());
+                    range.map(line).collect()
                 })
                 .track_scroll(&self.output_scroll)
-                .font_family(cx.theme().mono_font_family.clone())
             }
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
@@ -1268,6 +1270,7 @@ impl Workspace {
             }
         };
         let list = list.flex_1().min_w_0().h_full().text_sm();
+        let list = if shown == Panel::Output { look::code(list, cx) } else { list };
         card(cx)
             .child(
                 div()
@@ -1306,6 +1309,7 @@ impl Workspace {
             format!("Ln {}, Col {}   {ending}   UTF-8", at.line + 1, at.character + 1)
         });
         StatusBar::new()
+            .text_sm()
             .text_color(rgb(look::STATUS))
             .left(self.breadcrumb())
             .child(self.status.clone())
