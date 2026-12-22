@@ -261,6 +261,12 @@ interface!(Process12 (0x4dcd6fb9 0x3cf0 0x43f0 0x9edfe833070fe644) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TypeId(u64, u64);
 
+impl std::fmt::Display for TypeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:x}:{:x}", self.0, self.1)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapObject {

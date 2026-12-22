@@ -8,6 +8,7 @@ mod dap;
 mod edits;
 mod engine;
 mod eval;
+mod heap;
 mod il;
 mod memory;
 mod metadata;

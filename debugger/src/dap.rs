@@ -335,6 +335,11 @@ impl Engine {
                 ensure!(self.stopped, "the program is running");
                 Ok(json!({ "tasks": self.tasks()? }))
             }
+            "heapClasses" => self.heap_classes(),
+            "heapObjects" => {
+                let entries = self.heap_objects(ask)?;
+                Ok(json!({ "variables": entries.iter().map(|entry| self.describe(entry)).collect::<Vec<_>>() }))
+            }
             "readMemory" => self.read_memory(ask),
             "writeMemory" => self.write_memory(ask),
             "modules" => {

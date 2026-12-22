@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,14 +39,12 @@ impl Engine {
     }
 
     fn heap_tasks(&self) -> Result<Vec<(u64, Val)>> {
-        let process = self.process.as_ref().context("the program is not running")?.cast::<com::Process5>()?;
-        ensure!(process.heap_info()?.valid != 0, "the program is in the middle of a garbage collection");
         let Ok(task) = self.units.find_ty("System.Threading.Tasks.Task", Vec::new()) else {
             return Ok(Vec::new());
         };
         let flags = self.units.field(&task, "m_stateFlags").context("no m_stateFlags")?;
         let class = self.units.all[flags.unit].com.class(self.units.definition(&task).context("no task")?.1)?;
-        let is_task = |id| {
+        let is_task = |process: &com::Process5, id| {
             let ty = process.type_of(id).ok().and_then(|ty| self.units.from_com(&ty).ok());
             ty.is_some_and(|ty| self.units.is_a(&ty, &task))
         };
@@ -58,25 +56,18 @@ impl Engine {
         };
         let mut types: HashMap<com::TypeId, bool> = HashMap::new();
         let mut found = Vec::new();
-        let heap = process.heap()?;
-        let mut objects = vec![com::HeapObject::default(); 4096];
-        while found.len() < MOST
-            && let Ok(count @ 1..) = heap.next(objects.len() as u32, objects.as_mut_ptr())
-        {
-            for object in &objects[..count as usize] {
-                if !*types.entry(object.ty).or_insert_with(|| is_task(object.ty)) {
-                    continue;
-                }
-                let Ok(value) = process.object(object.address) else { continue };
-                if is_over(&value).unwrap_or(true) {
-                    continue;
-                }
+        self.walk_heap(|process, object| {
+            if *types.entry(object.ty).or_insert_with(|| is_task(process, object.ty))
+                && let Ok(value) = process.object(object.address)
+                && !is_over(&value).unwrap_or(true)
+            {
                 match self.read(&value) {
                     Ok(task) => found.push((object.address, task)),
                     Err(error) => log::debug!("a task: {error:#}"),
                 }
             }
-        }
+            found.len() < MOST
+        })?;
         Ok(found)
     }
 

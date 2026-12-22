@@ -484,6 +484,45 @@ fn tasks_and_memory_are_shown() {
 
 #[test]
 #[ignore]
+fn objects_are_counted_by_class() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["values"], &["values"]);
+        s.stop();
+        let people = |s: &mut Session| {
+            let classes = s.ask("heapClasses", json!({}))["classes"].as_array().unwrap().clone();
+            assert!(classes.iter().any(|class| class["name"] == "string"), "{net:?}: {classes:#?}");
+            classes.into_iter().find(|class| class["name"] == "Person").unwrap()
+        };
+        let before = people(&mut s);
+        s.eval("new Person(\"Cy\", 5)");
+        let class = people(&mut s);
+        assert_eq!(before["id"], class["id"]);
+        let count = class["count"].as_u64().unwrap();
+        assert_eq!(count, before["count"].as_u64().unwrap() + 1, "{net:?}");
+        assert_eq!(class["bytes"].as_u64().unwrap() % count, 0);
+
+        let ask = json!({ "class": class["id"], "start": 0, "count": 100 });
+        let all = s.ask("heapObjects", ask)["variables"].as_array().unwrap().clone();
+        assert_eq!(all.len() as u64, count);
+        assert!(all[0]["name"].as_str().unwrap().starts_with("@0x"));
+        let ask = json!({ "class": class["id"], "start": 1, "count": 1 });
+        let second = s.ask("heapObjects", ask)["variables"].as_array().unwrap().clone();
+        assert_eq!((second.len(), &second[0]["value"]), (1, &all[1]["value"]));
+        // They can be looked into.
+        let mut names = Vec::new();
+        for person in &all {
+            let ask = json!({ "variablesReference": person["variablesReference"] });
+            let parts = s.ask("variables", ask)["variables"].as_array().unwrap().clone();
+            names.extend(parts.iter().filter(|part| part["name"] == "Name").map(|part| part["value"].to_string()));
+        }
+        for name in ["Ann", "Bob", "Cy"] {
+            assert!(names.iter().any(|known| known.contains(name)), "{net:?}: {names:?}");
+        }
+    });
+}
+
+#[test]
+#[ignore]
 fn a_program_that_waits_for_a_debugger_is_ended() {
     let start = |mode: &str| {
         let mut child = Command::new("dotnet").arg(program(Ten)).arg(mode).stdout(Stdio::piped()).spawn().unwrap();
