@@ -254,7 +254,7 @@ fn each(nets: &[Net], test: impl Fn(Net) + Sync) {
 }
 
 macro_rules! check {
-    ($net:expr, $session:expr, $($command:literal => $expected:literal),* $(,)?) => {
+    ($net:expr, $session:expr, $($command:literal => $expected:expr),* $(,)?) => {
         $(assert_eq!($session.go($command), $expected, "{:?}, {}", $net, $command);)*
     };
 }
@@ -362,11 +362,12 @@ fn steps_go_over_into_and_out() {
     each(&[Ten, Eleven], |net| {
         let mut s = Session::start(net, &["steps"], &["steps"]);
         assert_eq!(s.stop(), "breakpoint steps");
-        check!(net, s, "next" => "step over", "next" => "step into", "stepIn" => "step 66");
+        let inside = format!("step {}", line("double") - 1);
+        check!(net, s, "next" => "step over", "next" => "step into", "stepIn" => *inside);
         check!(net, s, "next" => "step double", "stepOut" => "step into");
-        check!(net, s, "stepIn" => "step 66", "stepOut" => "step into", "next" => "step through");
+        check!(net, s, "stepIn" => *inside, "stepOut" => "step into", "next" => "step through");
         // `Through` asks to be left out, but not what it calls.
-        check!(net, s, "stepIn" => "step 66", "stepOut" => "step through", "next" => "step foreach");
+        check!(net, s, "stepIn" => *inside, "stepOut" => "step through", "next" => "step foreach");
     });
 }
 
@@ -397,6 +398,119 @@ fn breakpoints_count_check_and_write() {
         assert_eq!(none, "");
         assert!(output.contains("i is 0 {x}\n") && output.contains("i is 5 {x}\n"), "{output}");
     });
+}
+
+#[test]
+#[ignore]
+fn breakpoints_go_away_and_wait_for_others() {
+    each(&[Ten], |net| {
+        let at = |name: &str, more: Value| {
+            let mut mark = json!({ "line": line(name) });
+            mark.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            mark
+        };
+        let stops = |marks: Vec<Value>| {
+            let mut s = Session::start_with(net, &["loop"], marks, &[]);
+            let mut found = Vec::new();
+            loop {
+                match s.stop().as_str() {
+                    "breakpoint loop" => found.push(format!("i{}", s.eval("i"))),
+                    "breakpoint double" => found.push(format!("x{}", s.eval("x"))),
+                    _ => break,
+                }
+                s.ask("continue", json!({ "threadId": s.thread }));
+            }
+            found.join(" ")
+        };
+        assert_eq!(stops(vec![at("loop", json!({ "once": true, "condition": "i > 1" }))]), "i2");
+        let after = |again: bool| {
+            let path = Path::new(SOURCES).join("Program.cs");
+            json!({ "after": { "path": path, "line": line("loop"), "again": again } })
+        };
+        // The other one stops too, only writes, or is gone after its first hit.
+        let third = json!({ "condition": "i == 3" });
+        assert_eq!(stops(vec![at("loop", third), at("double", after(false))]), "i3 x3 x4 x5");
+        let writes = json!({ "condition": "i % 2 == 1", "logMessage": "odd" });
+        assert_eq!(stops(vec![at("loop", writes), at("double", after(true))]), "x1 x3 x5");
+        let once = json!({ "once": true });
+        assert_eq!(stops(vec![at("loop", once), at("double", after(true))]), "i0 x0");
+        assert_eq!(stops(vec![at("double", after(false))]), "");
+        // It is told, so that it can be taken off the editor.
+        let mut s = Session::start_with(net, &["loop"], vec![at("loop", json!({ "once": true }))], &[]);
+        assert_eq!(s.event(&["breakpoint"])["body"]["reason"], "changed");
+        assert_eq!(s.event(&["breakpoint"])["body"]["reason"], "removed");
+    });
+}
+
+#[test]
+#[ignore]
+fn tasks_and_memory_are_shown() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["tasks"], &["tasks"]);
+        assert_eq!(s.stop(), "breakpoint tasks");
+        let tasks = s.ask("tasks", json!({}))["tasks"].as_array().unwrap().clone();
+        let find = |status: &str| {
+            let task = tasks.iter().find(|task| task["status"] == status && task["source"].is_object());
+            task.unwrap_or_else(|| panic!("{net:?}: no {status} in {tasks:#?}"))
+        };
+        assert_eq!(place(find("Blocked")), "blocks", "{net:?}");
+        assert!(find("Blocked")["threadId"].is_u64());
+        assert_eq!(place(find("Awaiting")), "waits", "{net:?}");
+        assert_eq!(find("Awaiting")["name"], "Program.Waits()", "{net:?}");
+        assert_eq!(place(find("Created")), "created", "{net:?}");
+        // The numbers are those the program would give them.
+        for (name, status) in [("blocked", "Blocked"), ("created", "Created")] {
+            let id = s.eval(&format!("{name}.Id"));
+            let again = s.ask("tasks", json!({}))["tasks"].as_array().unwrap().clone();
+            assert!(again.iter().any(|task| task["status"] == status && task["id"].to_string() == id), "{again:#?}");
+        }
+
+        let ask = json!({ "expression": "nums", "frameId": s.frame, "context": "watch" });
+        let place = s.ask("evaluate", ask)["memoryReference"].clone();
+        let ask = json!({ "memoryReference": place, "offset": 8, "count": 20 });
+        let read = s.ask("readMemory", ask)["data"].as_str().unwrap().to_string();
+        // How many there are, and then the numbers.
+        let numbers = debugger::decode(&read).unwrap();
+        let numbers: Vec<u32> = numbers.chunks(4).map(|four| u32::from_le_bytes(four.try_into().unwrap())).collect();
+        assert_eq!(numbers, [3, 0, 1, 2, 258], "{net:?}");
+        let ask = json!({ "memoryReference": place, "offset": 24, "data": debugger::encode(&[7, 0, 0, 0]) });
+        assert_eq!(s.ask("writeMemory", ask)["bytesWritten"], 4);
+        assert_eq!(s.eval("nums[2]"), "7", "{net:?}");
+        let nothing = s.ask("readMemory", json!({ "memoryReference": "0x10", "count": 32 }));
+        assert_eq!((nothing["data"].as_str(), nothing["unreadableBytes"].as_u64()), (Some(""), Some(32)));
+        check!(net, s, "continue" => "exited 7");
+    });
+}
+
+#[test]
+#[ignore]
+fn a_program_that_waits_for_a_debugger_is_ended() {
+    let start = |mode: &str| {
+        let mut child = Command::new("dotnet").arg(program(Ten)).arg(mode).stdout(Stdio::piped()).spawn().unwrap();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+        child
+    };
+    let mut child = start("greets");
+    let mut s = Session::new();
+    s.ask("attach", json!({ "processId": child.id(), "greets": true }));
+    s.set("Program.cs", vec![json!({ "line": line("greeted") })]);
+    s.ask("configurationDone", json!({}));
+    // Its own stop is not shown.
+    assert_eq!(s.stop(), "breakpoint greeted");
+    let threads = s.ask("threads", json!({}))["threads"].as_array().unwrap().clone();
+    let main: Vec<u64> =
+        threads.iter().filter(|t| t["name"] == "Main Thread").filter_map(|t| t["id"].as_u64()).collect();
+    assert_eq!(json!(main), json!([s.thread]), "{threads:?}");
+    s.ask("disconnect", json!({ "terminateDebuggee": true }));
+    assert!(child.wait().unwrap().code().is_some());
+
+    let mut other =
+        Command::new("cmd").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut s = Session::new();
+    let error = s.try_ask("attach", json!({ "processId": other.id() })).unwrap_err();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(error.contains("does not run .NET"), "{error}");
 }
 
 #[test]
@@ -506,9 +620,9 @@ fn a_running_program_is_taken_over_and_let_go() {
         s.ask("pause", json!({ "threadId": 0 }));
         assert!(s.stop().starts_with("pause "));
         let threads = s.ask("threads", json!({}));
-        for name in ["waiter", "Main Thread"] {
-            assert!(threads["threads"].as_array().unwrap().iter().any(|thread| thread["name"] == name), "{threads}");
-        }
+        // The main thread has a name of its own here, so none is called that.
+        let named = |name: &str| threads["threads"].as_array().unwrap().iter().filter(|t| t["name"] == name).count();
+        assert_eq!((named("waiter"), named("Main Thread")), (1, 0), "{threads}");
         s.ask("disconnect", json!({ "terminateDebuggee": false }));
         std::thread::sleep(Duration::from_millis(500));
         let alone = child.try_wait().unwrap().is_none();

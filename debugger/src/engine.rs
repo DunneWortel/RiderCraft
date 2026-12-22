@@ -67,6 +67,21 @@ impl HitRule {
     }
 }
 
+/// The breakpoint that has to be hit before another one counts.
+#[derive(Clone, Debug)]
+pub struct After {
+    pub path: PathBuf,
+    pub line: u32,
+    /// Whether it has to be hit again for each time.
+    pub again: bool,
+}
+
+impl PartialEq for After {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line && self.again == other.again && same_path(&self.path, &other.path)
+    }
+}
+
 /// A breakpoint somebody set.
 pub struct Mark {
     pub id: i64,
@@ -75,6 +90,11 @@ pub struct Mark {
     pub condition: Option<String>,
     pub hit: Option<HitRule>,
     pub log: Option<String>,
+    /// Whether it is gone once it was hit.
+    pub once: bool,
+    pub after: Option<After>,
+    /// Whether the breakpoint it waits for was hit.
+    pub armed: bool,
     pub hits: u64,
     /// Where it really is, if not on its line.
     pub at: Option<u32>,
@@ -112,8 +132,9 @@ pub struct Engine {
     pub readers: Vec<JoinHandle<()>>,
     debugger: Option<com::CorDebug>,
     pub process: Option<com::Process>,
-    /// The first thread there was, which runs `Main`.
-    pub main_thread: Option<u32>,
+    /// The program asks for a debugger and stops itself when it has one,
+    /// which nobody needs to see.
+    pub greeting: bool,
     pub units: Units,
     /// The modules the user works on.
     pub mine: HashSet<usize>,
@@ -164,7 +185,7 @@ impl Engine {
             readers: Vec::new(),
             debugger: None,
             process: None,
-            main_thread: None,
+            greeting: false,
             units: Units::default(),
             mine: HashSet::new(),
             stopped: false,
@@ -237,8 +258,12 @@ impl Engine {
             }
             Err(error) => {
                 self.output("console", &format!("The program cannot be debugged: {error}\n"));
-                if let Some(child) = &mut self.child {
-                    let _ = child.kill();
+                match &mut self.child {
+                    Some(child) => _ = child.kill(),
+                    None => {
+                        self.ended = true;
+                        self.wire.event("terminated", json!({}));
+                    }
                 }
             }
         }
@@ -418,6 +443,7 @@ impl Engine {
                     _ => self.go(),
                 }
             }
+            Callback::Break { .. } if std::mem::take(&mut self.greeting) => self.go(),
             Callback::Break { thread } => match thread.id() {
                 Ok(id) => self.stop(id, "breakpoint", "", None),
                 Err(_) => self.go(),
@@ -434,10 +460,6 @@ impl Engine {
                 } else {
                     self.go();
                 }
-            }
-            Callback::ThreadStarted(thread) => {
-                self.main_thread = self.main_thread.or(thread.id().ok());
-                self.go();
             }
             Callback::ThreadEnded(thread) => {
                 if let Ok(id) = thread.id() {
@@ -524,6 +546,27 @@ impl Engine {
         }
         self.wire.event("exited", json!({ "exitCode": code }));
         self.wire.event("terminated", json!({}));
+    }
+
+    /// Ends a program that was running before.
+    pub fn end(&mut self) {
+        let Some(process) = self.process.clone().filter(|_| !self.ended && self.child.is_none()) else {
+            return;
+        };
+        self.cancel_step();
+        if !self.stopped {
+            let _ = process.stop(0);
+        }
+        match process.terminate(1) {
+            // It is only over when the runtime says so.
+            Ok(()) => {
+                self.nodes.clear();
+                self.thrown = None;
+                self.go();
+                self.ended = true;
+            }
+            Err(error) => log::warn!("ending the program: {error}"),
+        }
     }
 
     /// Ends the program, or leaves one alone that was running before.
@@ -634,10 +677,9 @@ impl Engine {
             let mut ids = Vec::new();
             for mut mark in wanted.drain(..) {
                 // One that stays the same goes on counting.
-                let same = old.iter().find(|old| {
-                    (old.line, &old.condition, old.hit, &old.log) == (mark.line, &mark.condition, mark.hit, &mark.log)
-                });
+                let same = old.iter().find(|old| old.is_like(&mark));
                 mark.hits = same.map_or(0, |old| old.hits);
+                mark.armed = same.is_some_and(|old| old.armed);
                 mark.id = match same {
                     Some(old) => old.id,
                     None => {
@@ -699,6 +741,9 @@ impl Engine {
         let Some(at) = self.marks.iter().position(is) else {
             return false;
         };
+        if self.marks[at].after.is_some() && !self.marks[at].armed {
+            return false;
+        }
         self.focus = Some((thread, 0));
         if let Some(condition) = self.marks[at].condition.clone() {
             match self.holds(&condition) {
@@ -721,14 +766,32 @@ impl Engine {
         if mark.hit.is_some_and(|rule| !rule.holds(mark.hits)) {
             return false;
         }
-        let id = mark.id;
-        if let Some(message) = mark.log.clone() {
+        let (id, log) = (mark.id, mark.log.clone());
+        self.counted(at);
+        if let Some(message) = log {
             let text = self.fill(&message);
             self.output("stdout", &format!("{text}\n"));
             return false;
         }
         self.stop(thread, "breakpoint", "", Some(id));
         true
+    }
+
+    /// What a hit means for the breakpoint itself and for those that wait for
+    /// it.
+    fn counted(&mut self, at: usize) {
+        let (path, line) = (self.marks[at].path.clone(), self.marks[at].line);
+        if self.marks[at].after.as_ref().is_some_and(|after| after.again) {
+            self.marks[at].armed = false;
+        }
+        for mark in &mut self.marks {
+            mark.armed |= mark.after.as_ref().is_some_and(|after| after.line == line && same_path(&after.path, &path));
+        }
+        if self.marks[at].once {
+            let mark = self.marks.remove(at);
+            mark.bound.iter().for_each(|(_, breakpoint)| _ = breakpoint.activate(0));
+            self.wire.event("breakpoint", json!({ "reason": "removed", "breakpoint": mark.describe() }));
+        }
     }
 
     // Frames
@@ -794,6 +857,16 @@ impl Engine {
 }
 
 impl Mark {
+    /// Whether both ask for the same.
+    fn is_like(&self, other: &Self) -> bool {
+        self.line == other.line
+            && self.condition == other.condition
+            && self.hit == other.hit
+            && self.log == other.log
+            && self.once == other.once
+            && self.after == other.after
+    }
+
     pub fn describe(&self) -> serde_json::Value {
         json!({ "id": self.id, "verified": !self.bound.is_empty(), "line": self.at.unwrap_or(self.line) })
     }

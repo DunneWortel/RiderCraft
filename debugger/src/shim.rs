@@ -49,6 +49,22 @@ impl Shim {
         Ok(child)
     }
 
+    /// Whether a process that is running has a .NET runtime.
+    pub fn has_runtime(&self, id: u32) -> Result<bool> {
+        type Enumerate = unsafe extern "system" fn(u32, *mut *mut c_void, *mut *mut c_void, *mut u32) -> i32;
+        type Close = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32;
+        let (mut handles, mut names, mut count) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        unsafe {
+            let enumerate = self.library.get::<Enumerate>(b"EnumerateCLRs\0")?;
+            check(enumerate(id, &mut handles, &mut names, &mut count))
+                .with_context(|| format!("looking for the .NET runtime of process {id}"))?;
+            if count > 0 {
+                self.library.get::<Close>(b"CloseCLREnumeration\0")?(handles, names, count);
+            }
+        }
+        Ok(count > 0)
+    }
+
     /// Debugs the process as soon as it has a runtime.
     pub fn wait(&mut self, id: u32, out: &Sender<Message>) -> Result<()> {
         type Register = unsafe extern "system" fn(u32, Started, *mut c_void, *mut *mut c_void) -> i32;

@@ -275,7 +275,7 @@ impl Engine {
         Val::new(ty.clone(), kind)
     }
 
-    fn fetch(&self, place: &Place) -> Result<com::Value> {
+    pub fn fetch(&self, place: &Place) -> Result<com::Value> {
         Ok(match place {
             Place::Slot { thread, frame, argument, index } => {
                 let frame = self.frame(*thread, *frame)?.cast::<com::IlFrame>()?;

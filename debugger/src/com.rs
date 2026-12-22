@@ -244,6 +244,7 @@ interface!(Process (0x3d6f5f64 0x7538 0x11d3 0x8d5b00104b35e7ef) {
     7 threads() -> List;
     8 set_all_threads_debug_state(state: i32, except: Option<&Thread>);
     9 detach();
+    10 terminate(code: u32);
     15 thread(id: u32) -> Thread;
     21 read_memory(address: u64, size: u32, into: *mut u8) -> usize;
     22 write_memory(address: u64, size: u32, from: *const u8) -> usize;
@@ -253,6 +254,46 @@ interface!(Process (0x3d6f5f64 0x7538 0x11d3 0x8d5b00104b35e7ef) {
 
 interface!(Process12 (0x4dcd6fb9 0x3cf0 0x43f0 0x9edfe833070fe644) {
     3 async_stack(continuation: u64) -> StackWalk;
+});
+
+/// How the runtime names a type.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TypeId(u64, u64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapObject {
+    pub address: u64,
+    pub size: u64,
+    pub ty: TypeId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapInfo {
+    pub valid: i32,
+    pointer_size: u32,
+    heaps: u32,
+    concurrent: i32,
+    kind: i32,
+}
+
+plain!(TypeId HeapInfo);
+
+interface!(Process5 (0x21e9d9c0 0xfcb8 0x11df 0x8cff0800200c9a66) {
+    3 heap_info() -> HeapInfo;
+    4 heap() -> Heap;
+    6 object(address: u64) -> Value;
+    10 type_of(id: TypeId) -> Type;
+});
+
+interface!(Heap (0x76d7dab8 0xd044 0x11df 0x9a157e29dfd72085) {
+    7 next(count: u32, into: *mut HeapObject) -> u32;
+});
+
+interface!(DelegateValue (0x3af70cc7 0x6047 0x47f6 0xa5c5090a1a622638) {
+    4 function() -> Function;
 });
 
 interface!(StackWalk (0xa0647de9 0x55de 0x4816 0x929c385271c64cf7) {

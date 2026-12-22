@@ -73,7 +73,7 @@ impl Engine {
     }
 
     /// The task of the async method that a frame runs.
-    fn task_of(&self, frame: &com::Frame) -> Result<Val> {
+    pub fn task_of(&self, frame: &com::Frame) -> Result<Val> {
         let spot = self.spot(frame)?;
         let unit = &self.units.all[spot.unit];
         unit.symbols(&spot).and_then(|pdb| pdb.kickoff(spot.method)).context("not an async method")?;
@@ -116,7 +116,7 @@ impl Engine {
     }
 
     /// Where a state machine goes on.
-    fn waits_at(&self, machine: &Val) -> Option<Spot> {
+    pub fn waits_at(&self, machine: &Val) -> Option<Spot> {
         let Ty::Class { unit, token, .. } = &machine.ty else {
             return None;
         };

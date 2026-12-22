@@ -9,6 +9,7 @@ mod edits;
 mod engine;
 mod eval;
 mod il;
+mod memory;
 mod metadata;
 mod model;
 mod names;
@@ -21,10 +22,12 @@ mod scene;
 mod shim;
 mod show;
 mod step;
+mod tasks;
 mod units;
 mod values;
 mod waiters;
 
+pub use memory::{decode, encode};
 pub use nearby::names;
 use serde_json::Value;
 

@@ -35,6 +35,8 @@ public static class Program
             case "asyncthrow": await Fails(); break;
             case "throw": Throws(args[1]); break;
             case "wait": Wait(); break;
+            case "tasks": Tasks(); break;
+            case "greets": Greets(); break;
             case "edit": Edited.Run(); break; case "again": Edited.Again(); break; case "busy": await Edited.Busy(); break;
         }
         Console.WriteLine("done");
@@ -148,6 +150,40 @@ public static class Program
         }
         if (how == "user") Task.Run(() => throw new InvalidOperationException("user")).ContinueWith(_ => { }).Wait(); // @user
         if (how == "never") new Thread(() => throw new InvalidOperationException("never")).Start(); // @never
+    }
+
+    static void Tasks()
+    {
+        var gate = new ManualResetEventSlim();
+        var source = new TaskCompletionSource();
+        var blocked = Task.Factory.StartNew(() => gate.Wait(), TaskCreationOptions.LongRunning); // @blocks
+        var awaiting = Waits(source.Task);
+        var created = new Task(() => Double(1)); // @created
+        var over = Task.Run(() => Double(2));
+        over.Wait();
+        while (blocked.Status != TaskStatus.Running) Thread.Sleep(5);
+        Thread.Sleep(100);
+        int[] nums = { 1, 2, 258 };
+        Console.WriteLine($"{blocked.Id} {created.Id} {nums[2]}"); // @tasks
+        Console.WriteLine(nums[2]); // @changed
+        gate.Set();
+        source.SetResult();
+        Task.WaitAll(blocked, awaiting);
+    }
+
+    static async Task Waits(Task until)
+    {
+        await until; // @waits
+        Console.WriteLine("waited");
+    }
+
+    /// Does what a test host does that is to be debugged.
+    static void Greets()
+    {
+        Console.WriteLine("waiting");
+        while (!System.Diagnostics.Debugger.IsAttached) Thread.Sleep(50);
+        System.Diagnostics.Debugger.Break();
+        Double(8); // @greeted
     }
 
     static void Wait()

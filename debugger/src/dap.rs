@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     Message, SHIM,
     com::{self, Interface as _},
-    engine::{Engine, HitRule, Mark, Spot, places},
+    engine::{After, Engine, HitRule, Mark, Spot, places},
     metadata::{row_of, table::TYPE_DEF},
     scene::{FrameRef, Scene},
     shim::{self, Launch, Shim},
@@ -114,6 +114,32 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_string)
 }
 
+/// When a thread began, to compare with others.
+#[cfg(windows)]
+fn born(thread: u32) -> u64 {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION},
+    };
+    let mut times = [FILETIME::default(); 4];
+    let [born, ended, kernel, user] = &mut times;
+    let known = unsafe {
+        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
+        let known = !handle.is_null() && GetThreadTimes(handle, born, ended, kernel, user) != 0;
+        if !handle.is_null() {
+            CloseHandle(handle);
+        }
+        known
+    };
+    if known { (born.dwHighDateTime as u64) << 32 | born.dwLowDateTime as u64 } else { u64::MAX }
+}
+
+/// Threads are numbered in order, from the process's own number.
+#[cfg(not(windows))]
+fn born(thread: u32) -> u64 {
+    thread.into()
+}
+
 fn thread_of(ask: &Value) -> u32 {
     ask["threadId"].as_u64().unwrap_or(0) as u32
 }
@@ -145,6 +171,9 @@ impl Engine {
             if ask["terminateDebuggee"] == false && self.child.take().is_some() {
                 log::debug!("the program goes on alone");
             }
+            if ask["terminateDebuggee"] == true {
+                self.end();
+            }
             self.finish();
             self.wire.answer(request, Ok(json!({})));
             return command == "terminate";
@@ -173,6 +202,8 @@ impl Engine {
                 "supportsGotoTargetsRequest": true,
                 "supportsExceptionInfoRequest": true,
                 "supportsModulesRequest": true,
+                "supportsReadMemoryRequest": true,
+                "supportsWriteMemoryRequest": true,
                 "supportsTerminateRequest": true,
                 "supportTerminateDebuggee": true,
                 "exceptionBreakpointFilters": [
@@ -184,6 +215,8 @@ impl Engine {
             "attach" => {
                 let id = ask["processId"].as_u64().context("no process")? as u32;
                 let mut shim = self.load_shim(ask)?;
+                ensure!(shim.has_runtime(id)?, "process {id} does not run .NET");
+                self.greeting = ask["greets"] == true;
                 shim.wait(id, &self.sender)?;
                 self.shim = Some(shim);
                 Ok(json!({}))
@@ -216,8 +249,10 @@ impl Engine {
                 let val = self.evaluate_in(&scene, code);
                 self.may_change = true;
                 let entry = Entry { name: code.into(), val: Ok(val?), path: code.into(), what: What::Value };
+                let place = entry.val.as_ref().ok().and_then(|val| self.memory_of(val));
                 let mut shown = self.describe(&entry);
                 shown["result"] = shown["value"].take();
+                shown["memoryReference"] = place.map(|address| format!("0x{address:X}")).into();
                 Ok(shown)
             }
             "setVariable" => {
@@ -296,6 +331,12 @@ impl Engine {
                 let paths: Vec<PathBuf> = paths.iter().filter_map(|path| path.as_str()).map(PathBuf::from).collect();
                 self.while_still(|engine| engine.hot_reload(&paths))
             }
+            "tasks" => {
+                ensure!(self.stopped, "the program is running");
+                Ok(json!({ "tasks": self.tasks()? }))
+            }
+            "readMemory" => self.read_memory(ask),
+            "writeMemory" => self.write_memory(ask),
             "modules" => {
                 let units = self.units.all.iter().enumerate().filter(|(_, unit)| unit.loaded);
                 let module = |(id, unit): (usize, &Rc<crate::units::Unit>)| {
@@ -368,6 +409,13 @@ impl Engine {
                 condition: text(&breakpoint["condition"]),
                 hit: text(&breakpoint["hitCondition"]).map(|rule| HitRule::parse(&rule)).transpose()?,
                 log: text(&breakpoint["logMessage"]),
+                once: breakpoint["once"] == true,
+                after: text(&breakpoint["after"]["path"]).map(|path| After {
+                    path: path.into(),
+                    line: breakpoint["after"]["line"].as_u64().unwrap_or(0) as u32,
+                    again: breakpoint["after"]["again"] == true,
+                }),
+                armed: false,
                 hits: 0,
                 at: None,
                 bound: Vec::new(),
@@ -385,12 +433,16 @@ impl Engine {
             let Some(process) = &engine.process else {
                 return Ok(Vec::new());
             };
+            let threads = process.threads()?.all::<com::Thread>();
+            let ids: Vec<u32> = threads.iter().filter_map(|thread| thread.id().ok()).collect();
+            // `Main` runs on the first thread that the process had.
+            let main = ids.into_iter().min_by_key(|id| born(*id));
             let mut found = Vec::new();
-            for thread in process.threads()?.all::<com::Thread>() {
+            for thread in threads {
                 let id = thread.id()?;
                 let object = thread.object().ok().and_then(|object| engine.read(&object).ok());
                 let field = |name| engine.named_field(object.as_ref()?, name).ok();
-                let main = || (engine.main_thread == Some(id)).then(|| "Main Thread".into());
+                let main = || (main == Some(id)).then(|| "Main Thread".into());
                 let name = field("_name").and_then(|name| name.as_text()).or_else(main);
                 found.push(json!({ "id": id, "name": name.unwrap_or_else(|| format!("Thread {id}")) }));
             }
@@ -404,7 +456,9 @@ impl Engine {
         let thread = thread_of(ask);
         let number = |name: &str| ask[name].as_u64().map(|number| number as usize);
         let mut all: Vec<FrameRef> = (0..self.frames_of(thread).len()).map(FrameRef::Running).collect();
-        all.extend(self.waiting(thread));
+        if ask["waiting"] != false {
+            all.extend(self.waiting(thread));
+        }
         let total = all.len();
         let some = all.into_iter().skip(number("startFrame").unwrap_or(0));
         let levels = number("levels").filter(|levels| *levels > 0).unwrap_or(usize::MAX);
@@ -437,7 +491,7 @@ impl Engine {
         Ok(json!({ "stackFrames": found, "totalFrames": total }))
     }
 
-    fn frame_name(&self, spot: &Spot) -> String {
+    pub fn frame_name(&self, spot: &Spot) -> String {
         let meta = self.units.meta(spot.unit);
         let class = meta.owner_of_method(spot.method);
         let raw = meta.type_name(class);
@@ -479,7 +533,7 @@ impl Engine {
     }
 
     /// Values that were shown may be different now.
-    fn changed(&mut self) {
+    pub fn changed(&mut self) {
         self.nodes.iter_mut().for_each(|node| node.entries = None);
     }
 
