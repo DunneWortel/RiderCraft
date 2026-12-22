@@ -10,6 +10,7 @@ use gpui::{
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
+use crate::{HintedFont, HintedFonts};
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use parking_lot::RwLock;
@@ -59,10 +60,16 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    hinted: HintedFonts,
+    /// The bold twins of hinted fonts whose family has no bold face.
+    emboldened: FxHashMap<FontId, FontId>,
 }
 
+#[derive(Clone)]
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
+    /// The font in `CosmicTextSystemState::hinted`, if the application added it.
+    hinted: Option<HintedFont>,
     features: CosmicFontFeatures,
     has_color_glyphs: bool,
     /// resolved at load time so `layout_line` shares one chain across faces.
@@ -141,6 +148,8 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            hinted: HintedFonts::default(),
+            emboldened: FxHashMap::default(),
         }))
     }
 
@@ -160,6 +169,8 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            hinted: HintedFonts::default(),
+            emboldened: FxHashMap::default(),
         }))
     }
 }
@@ -205,7 +216,8 @@ impl PlatformTextSystem for CosmicTextSystem {
 
         let ix = find_best_match(font, candidates, &state)?;
 
-        Ok(candidates[ix])
+        let font_id = candidates[ix];
+        Ok(state.embolden(font_id, font.weight))
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -330,6 +342,7 @@ impl CosmicTextSystemState {
         self.font_ids_by_family_cache.clear();
         let db = self.font_system.db_mut();
         for bytes in fonts {
+            self.hinted.add(bytes.clone());
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
         Ok(())
@@ -433,8 +446,10 @@ impl CosmicTextSystemState {
 
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
+            let hinted = self.hinted_font(database_id);
             self.loaded_fonts.push(LoadedFont {
                 font,
+                hinted,
                 features: cosmic_features.clone(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
@@ -443,6 +458,38 @@ impl CosmicTextSystemState {
         }
 
         Ok(loaded_font_ids)
+    }
+
+    /// Finds or adds the bold twin of a hinted font when its own face is too light.
+    fn embolden(&mut self, font_id: FontId, weight: gpui::FontWeight) -> FontId {
+        let loaded_font = self.loaded_font(font_id);
+        let is_light = |weight: f32| weight < gpui::FontWeight::SEMIBOLD.0;
+        let face = self.font_system.db().face(loaded_font.font.id());
+        let (Some(hinted), Some(face)) = (loaded_font.hinted, face) else {
+            return font_id;
+        };
+        if is_light(weight.0) || !is_light(face.weight.0.into()) {
+            return font_id;
+        }
+        if let Some(&emboldened) = self.emboldened.get(&font_id) {
+            return emboldened;
+        }
+        let twin = LoadedFont {
+            hinted: Some(hinted.emboldened()),
+            ..loaded_font.clone()
+        };
+        let emboldened = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(twin);
+        self.emboldened.insert(font_id, emboldened);
+        emboldened
+    }
+
+    /// An installed font may have the name of an added one, but other glyphs.
+    fn hinted_font(&self, id: cosmic_text::fontdb::ID) -> Option<HintedFont> {
+        let face = self.font_system.db().face(id)?;
+        matches!(face.source, cosmic_text::fontdb::Source::Binary(_))
+            .then(|| self.hinted.find(&face.post_script_name))
+            .flatten()
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -463,6 +510,9 @@ impl CosmicTextSystemState {
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        if let Some(glyph) = self.hinted_glyph(params) {
+            return Ok(glyph.bounds);
+        }
         let Some(image) = self.render_glyph_image(params)? else {
             return Ok(Bounds::default());
         };
@@ -484,6 +534,10 @@ impl CosmicTextSystemState {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
+        }
+
+        if let Some(glyph) = self.hinted_glyph(params) {
+            return Ok((glyph.bounds.size, glyph.pixels));
         }
 
         let mut image = match self.pending_glyph_images.remove(params) {
@@ -511,6 +565,11 @@ impl CosmicTextSystemState {
                 }
             }
         }
+    }
+
+    fn hinted_glyph(&mut self, params: &RenderGlyphParams) -> Option<crate::HintedGlyph> {
+        let font = self.loaded_font(params.font_id).hinted?;
+        self.hinted.rasterize(font, params)
     }
 
     fn render_glyph_image(
@@ -578,8 +637,10 @@ impl CosmicTextSystemState {
                 .get_font(id, cosmic_text::Weight::NORMAL)
                 .context("failed to get fallback font from cosmic-text font system")?;
             let font_id = FontId(self.loaded_fonts.len());
+            let hinted = self.hinted_font(id);
             self.loaded_fonts.push(LoadedFont {
                 font,
+                hinted,
                 features: CosmicFontFeatures::new(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
@@ -822,9 +883,16 @@ impl CosmicTextSystemState {
             sink.report(missing_glyphs);
         }
 
+        let loaded_fonts = &self.loaded_fonts;
+        let width = self
+            .hinted
+            .snap(text, font_size, &mut runs, layout.w.into(), |font_id| {
+                loaded_fonts[font_id.0].hinted
+            });
+
         LineLayout {
             font_size,
-            width: layout.w.into(),
+            width,
             ascent: layout.max_ascent.into(),
             descent: layout.max_descent.into(),
             runs,

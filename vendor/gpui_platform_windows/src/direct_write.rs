@@ -7,7 +7,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui_util::{ResultExt, collections::FxHashMap, maybe};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use gpui_renderer_wgpu::{HintedFont, HintedFonts};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
@@ -27,8 +28,6 @@ pub(crate) struct FontRenderingParams {
     pub(crate) gamma_ratios: [f32; 4],
     pub(crate) grayscale_enhanced_contrast: f32,
     #[cfg(feature = "vulkan")]
-    pub(crate) subpixel_enhanced_contrast: f32,
-    #[cfg(feature = "vulkan")]
     pub(crate) is_bgr: bool,
 }
 
@@ -43,8 +42,6 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
             #[cfg(feature = "vulkan")]
-            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
-            #[cfg(feature = "vulkan")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })
@@ -57,6 +54,8 @@ struct FontInfo {
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    /// The font in `DirectWriteState::hinted`, if the application added it.
+    hinted: Option<HintedFont>,
 }
 
 pub(crate) struct DirectWriteTextSystem {
@@ -95,6 +94,7 @@ struct DirectWriteState {
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
+    hinted: Mutex<HintedFonts>,
 }
 
 impl DirectWriteTextSystem {
@@ -150,6 +150,7 @@ impl DirectWriteTextSystem {
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
+                hinted: Mutex::default(),
             }),
         })
     }
@@ -239,7 +240,7 @@ impl DirectWriteState {
         font: &Font,
     ) -> Option<FontId> {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let info = [&this.custom_font_collection, &this.system_font_collection]
+            let mut info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
                 .find_map(|font_collection| unsafe {
                     DirectWriteState::make_font_from_font_collection(
@@ -250,6 +251,10 @@ impl DirectWriteState {
                         &components.system_ui_font_name,
                     )
                 })?;
+            // An installed font may have the name of an added one, but other glyphs.
+            if info.font_collection == this.custom_font_collection {
+                info.hinted = this.hinted_font(&info.font_face);
+            }
 
             let font_id = FontId(this.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
@@ -279,12 +284,23 @@ impl DirectWriteState {
         Some(font_id)
     }
 
+    /// None for a face DirectWrite slants itself.
+    fn hinted_font(&self, font_face: &IDWriteFontFace3) -> Option<HintedFont> {
+        let font = self.hinted.lock().find(&postscript_name(font_face)?)?;
+        match unsafe { font_face.GetSimulations() } {
+            DWRITE_FONT_SIMULATIONS_NONE => Some(font),
+            DWRITE_FONT_SIMULATIONS_BOLD => Some(font.emboldened()),
+            _ => None,
+        }
+    }
+
     fn add_fonts(
         &mut self,
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
         for font_data in fonts {
+            self.hinted.get_mut().add(font_data.clone());
             match font_data {
                 Cow::Borrowed(data) => unsafe {
                     let font_file = components
@@ -433,6 +449,7 @@ impl DirectWriteState {
                     features: direct_write_features,
                     fallbacks,
                     font_collection: collection.clone(),
+                    hinted: None,
                 };
                 Some(font_info)
             });
@@ -654,7 +671,14 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
-            let runs = renderer_context.finish_runs();
+            let mut runs = renderer_context.finish_runs();
+            let fonts = &self.fonts;
+            let width = self
+                .hinted
+                .get_mut()
+                .snap(text, font_size, &mut runs, width, |font_id| {
+                    fonts[font_id.0].hinted
+                });
 
             Ok(LineLayout {
                 font_size,
@@ -839,6 +863,9 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
+        if let Some(glyph) = self.hinted_glyph(params) {
+            return Ok(glyph.bounds);
+        }
         let color_layers = if params.is_emoji {
             self.color_layers(components, params)
                 .context("Failed to measure color glyph layers")
@@ -875,6 +902,11 @@ impl DirectWriteState {
         Ok(union.unwrap_or_default())
     }
 
+    fn hinted_glyph(&self, params: &RenderGlyphParams) -> Option<gpui_renderer_wgpu::HintedGlyph> {
+        let font = self.fonts[params.font_id.0].hinted?;
+        self.hinted.lock().rasterize(font, params)
+    }
+
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
         let font_info = &self.fonts[font_id.0];
         let codepoints = ch as u32;
@@ -896,6 +928,9 @@ impl DirectWriteState {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
+        }
+        if let Some(glyph) = self.hinted_glyph(params) {
+            return Ok((glyph.bounds.size, glyph.pixels));
         }
 
         let bitmap_data = if params.is_emoji {
@@ -1715,6 +1750,21 @@ fn get_font_names_from_collection(
     }
 }
 
+fn postscript_name(font_face: &IDWriteFontFace3) -> Option<String> {
+    let mut names = None;
+    let mut exists = BOOL(0);
+    unsafe {
+        font_face
+            .GetInformationalStrings(
+                DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+                &mut names,
+                &mut exists,
+            )
+            .log_err()?;
+    }
+    get_name(names?, &HSTRING::from("en-us")).log_err()
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -1910,6 +1960,15 @@ mod tests {
     };
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    #[path = "../../../../../tests/text/compare.rs"]
+    mod compare;
+
+    #[test]
+    fn text_matches_rider() -> Result<()> {
+        compare::assert_matches_rider(&DirectWriteTextSystem::new()?);
+        Ok(())
+    }
 
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {

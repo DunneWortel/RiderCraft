@@ -83,13 +83,7 @@ pub(crate) struct VulkanRenderer {
 
 impl VulkanRenderer {
     fn apply_font_params(&mut self) {
-        let params = self.font_params;
-        self.renderer.set_subpixel_layout(params.is_bgr);
-        self.renderer.set_font_rendering(
-            params.gamma_ratios,
-            params.grayscale_enhanced_contrast,
-            params.subpixel_enhanced_contrast,
-        );
+        self.renderer.set_subpixel_layout(self.font_params.is_bgr);
     }
 
     pub(crate) fn resize(&mut self, size: Size<DevicePixels>) {

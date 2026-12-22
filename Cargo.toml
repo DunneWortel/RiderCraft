@@ -27,6 +27,9 @@ gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-htm
 
 [dev-dependencies]
 gpui-kit = { version = "1.1", features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_renderer_wgpu = "=0.3.0"
+naga = { version = "31", features = ["wgsl-in"] }
 
 [profile.dev.package."*"]
 opt-level = 1

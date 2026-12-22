@@ -43,8 +43,7 @@ const TEXT: u32 = 0xd1d3d9;
 const QUIET: u32 = 0x73767c;
 const ACCENT: u32 = 0x3c5d9f;
 
-/// Rider's code is 13 px with whole-pixel columns 8 wide; this size gives those.
-const CODE_SIZE: f32 = 40. / 3.;
+const CODE_SIZE: f32 = 13.;
 pub const CODE_LINE: f32 = 22.;
 /// Small text, which nearly everything is, comes out at 13 px.
 const TEXT_SIZE: f32 = 13. / 0.875;
@@ -55,11 +54,8 @@ macro_rules! fonts {
         [$(include_bytes!(concat!("../assets/fonts/", $file)) as &[u8]),*]
     };
 }
-const FONTS: [&[u8]; 6] = fonts![
-    "inter/Inter-Regular.ttf",
-    "inter/Inter-Medium.ttf",
-    "inter/Inter-SemiBold.ttf",
-    "inter/Inter-Bold.ttf",
+const FONTS: [&[u8]; 3] = fonts![
+    "inter/Inter-Regular.otf",
     "jetbrains-mono/JetBrainsMono-Regular.ttf",
     "jetbrains-mono/JetBrainsMono-Bold.ttf",
 ];

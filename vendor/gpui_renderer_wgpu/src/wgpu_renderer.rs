@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    Scene, Size, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -15,6 +15,9 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// The gamma text is blended with, measured from what Rider draws.
+const TEXT_GAMMA: f32 = 1.17;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -103,11 +106,9 @@ struct SurfaceParams {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GammaParams {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
+    text_gamma: f32,
     is_bgr: u32,
-    _pad: u32,
+    _pad: [u32; 2],
 }
 
 pub struct WgpuSurfaceConfig {
@@ -219,7 +220,6 @@ struct WgpuRendererCore {
     max_instance_data_size: u64,
     instance_data_alignment: u64,
     uses_texture_instance_data: bool,
-    rendering_params: RenderingParameters,
     is_bgr: bool,
     dual_source_blending: bool,
     transient_attachments: bool,
@@ -1033,22 +1033,6 @@ impl WgpuRenderer {
         }
     }
 
-    /// Replaces the text gamma and contrast read from the environment.
-    pub fn set_font_rendering(
-        &mut self,
-        gamma_ratios: [f32; 4],
-        grayscale_enhanced_contrast: f32,
-        subpixel_enhanced_contrast: f32,
-    ) {
-        if let Some(core) = self.core_mut() {
-            core.rendering_params = RenderingParameters {
-                gamma_ratios,
-                grayscale_enhanced_contrast,
-                subpixel_enhanced_contrast,
-            };
-        }
-    }
-
     pub fn update_transparency(&mut self, transparent: bool) {
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
@@ -1201,7 +1185,6 @@ impl WgpuRendererCore {
     ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
-        let rendering_params = RenderingParameters::new();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
@@ -1311,7 +1294,6 @@ impl WgpuRendererCore {
             max_instance_data_size,
             instance_data_alignment,
             uses_texture_instance_data,
-            rendering_params,
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
@@ -1371,11 +1353,9 @@ impl WgpuRendererCore {
         self.atlas.before_frame();
 
         let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
+            text_gamma: TEXT_GAMMA,
             is_bgr: self.is_bgr as u32,
-            _pad: 0,
+            _pad: [0; 2],
         };
         self.resources.queue.write_buffer(
             &self.resources.globals_buffer,
@@ -2837,43 +2817,6 @@ fn create_surface(
                 raw_window_handle,
             })
             .map_err(|e| anyhow::anyhow!("{e}"))
-    }
-}
-
-struct RenderingParameters {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
-}
-
-impl RenderingParameters {
-    fn new() -> Self {
-        use std::env;
-
-        let gamma = env::var("GPUI_FONTS_GAMMA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.8_f32)
-            .clamp(1.0, 2.2);
-        let gamma_ratios = get_gamma_correction_ratios(gamma);
-
-        let grayscale_enhanced_contrast = env::var("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.0_f32)
-            .max(0.0);
-
-        let subpixel_enhanced_contrast = env::var("GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5_f32)
-            .max(0.0);
-
-        Self {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
-        }
     }
 }
 

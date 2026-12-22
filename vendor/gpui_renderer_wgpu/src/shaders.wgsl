@@ -28,53 +28,28 @@ fn heat_map_color(value: f32, minValue: f32, maxValue: f32, position: vec2<f32>)
 
 */
 
-// Contrast and gamma correction adapted from https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
 fn color_brightness(color: vec3<f32>) -> f32 {
     // REC. 601 luminance coefficients for perceived brightness
     return dot(color, vec3<f32>(0.30, 0.59, 0.11));
 }
 
-fn light_on_dark_contrast(enhancedContrast: f32, color: vec3<f32>) -> f32 {
-    let brightness = color_brightness(color);
-    let multiplier = saturate(4.0 * (0.75 - brightness));
-    return enhancedContrast * multiplier;
+// Java blends text as mix(background^g, color^g, coverage)^(1/g). The GPU blends
+// linearly and hides the background from us, so this finds the coverage that gives
+// the same result on the likely one: near black under light text, white under dark.
+fn text_coverage3(coverage: vec3<f32>, color: vec3<f32>, gamma: f32) -> vec3<f32> {
+    let background = select(1.0, 0.1, color_brightness(color) > 0.3);
+    // The result has a limit where the two are equal, but the division does not.
+    let near = abs(color - background) < vec3<f32>(0.02);
+    let foreground = select(color, vec3<f32>(background + select(0.02, -0.02, background > 0.5)), near);
+    let blended = pow(
+        mix(vec3<f32>(pow(background, gamma)), pow(foreground, vec3<f32>(gamma)), coverage),
+        vec3<f32>(1.0 / gamma),
+    );
+    return saturate((blended - background) / (foreground - background));
 }
 
-fn enhance_contrast(alpha: f32, k: f32) -> f32 {
-    return alpha * (k + 1.0) / (alpha * k + 1.0);
-}
-
-fn enhance_contrast3(alpha: vec3<f32>, k: f32) -> vec3<f32> {
-    return alpha * (k + 1.0) / (alpha * k + 1.0);
-}
-
-fn apply_alpha_correction(a: f32, b: f32, g: vec4<f32>) -> f32 {
-    let brightness_adjustment = g.x * b + g.y;
-    let correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0 - a) * correction;
-}
-
-fn apply_alpha_correction3(a: vec3<f32>, b: vec3<f32>, g: vec4<f32>) -> vec3<f32> {
-    let brightness_adjustment = g.x * b + g.y;
-    let correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0 - a) * correction;
-}
-
-fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> f32 {
-    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-    let brightness = color_brightness(color);
-
-    let contrasted = enhance_contrast(sample, enhanced_contrast);
-    return apply_alpha_correction(contrasted, brightness, gamma_ratios);
-}
-
-fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> vec3<f32> {
-    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-
-    let contrasted = enhance_contrast3(sample, enhanced_contrast);
-    return apply_alpha_correction3(contrasted, color, gamma_ratios);
+fn text_coverage(coverage: f32, color: vec3<f32>, gamma: f32) -> f32 {
+    return text_coverage3(vec3<f32>(coverage), vec3<f32>(color_brightness(color)), gamma).x;
 }
 
 struct GlobalParams {
@@ -88,11 +63,9 @@ struct GlobalParams {
 }
 
 struct GammaParams {
-    gamma_ratios: vec4<f32>,
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
+    text_gamma: f32,
     is_bgr: u32,
-    pad: u32,
+    pad: vec2<u32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;
@@ -1399,7 +1372,7 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
+    let alpha_corrected = text_coverage(sample, input.color.rgb, gamma_params.text_gamma);
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {

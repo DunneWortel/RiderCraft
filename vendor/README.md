@@ -12,14 +12,25 @@ on Windows and Linux. Both are Apache-2.0; the originals are by the gpui authors
 - `src/window.rs`: the font parameter conversion for Direct3D is gone, and a frame that
   presented nothing is rendered again.
 - `src/direct_write.rs`: the font rendering parameters are visible to the new renderer. Subpixel glyphs are
-  written as BGRA, the order the wgpu atlas takes.
+  written as BGRA, the order the wgpu atlas takes. Fonts the application adds are drawn and spaced by
+  `HintedFonts` (below); DirectWrite still shapes them, and draws the rest.
 
 ## gpui_renderer_wgpu 0.3.0
 
 - The wgpu instance is limited to the Vulkan backend: no OpenGL fallback.
-- New `WgpuRenderer::set_font_rendering`, for the system's text gamma and contrast.
+- New `src/hinted_fonts.rs`: FreeType draws the fonts an application adds the way the JetBrains IDEs
+  do, with hinted outlines, whole-pixel advances and unfiltered subpixels. `src/cosmic_text_system.rs`
+  uses it on Linux.
+- `src/shaders.wgsl`, `src/shaders_subpixel.wgsl`: text is blended with a gamma of 1.17, measured from
+  Rider, instead of the system's gamma and contrast. `RenderingParameters` is gone.
 - Native wgpu features are cut to `std`, `vulkan` and `wgsl`.
 - Development dependencies and benchmarks are removed.
+
+Portions of this software are copyright © The FreeType Project (https://freetype.org).
+All rights reserved. FreeType is used under the FreeType License.
+
+`tests/text.rs` compares Linux's text with Rider's pixels. For the same check of DirectWrite's side:
+`cargo test -p gpui_platform_windows --lib direct_write`.
 
 ## Updating
 
