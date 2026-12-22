@@ -307,7 +307,8 @@ impl Engine {
 
     fn launch(&mut self, ask: &Value) -> Result<Value> {
         let program = PathBuf::from(text(&ask["program"]).context("no program")?);
-        let mut args: Vec<String> = ask["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str()).map(Into::into).collect();
+        let mut args: Vec<String> =
+            ask["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str()).map(Into::into).collect();
         let is_dll = program.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
         if program.components().count() > 1 {
             ensure!(program.is_file(), "{} does not exist", program.display());
@@ -366,7 +367,9 @@ impl Engine {
 
     fn threads(&mut self) -> Result<Value> {
         let threads = self.while_still(|engine| -> Result<Vec<Value>> {
-            let Some(process) = &engine.process else { return Ok(Vec::new()) };
+            let Some(process) = &engine.process else {
+                return Ok(Vec::new());
+            };
             let mut found = Vec::new();
             for thread in process.threads()?.all::<com::Thread>() {
                 let id = thread.id()?;

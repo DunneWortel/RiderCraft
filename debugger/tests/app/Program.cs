@@ -1,0 +1,162 @@
+// What the tests in `live.rs` debug. A line is found by the name after `@`.
+using System.Diagnostics;
+
+public enum Color { Red, Green }
+
+[DebuggerDisplay("Money {Amount} {Unit}")]
+public class Money { public int Amount = 5; public string Unit = "EUR"; }
+
+public record Person(string Name, int Age);
+
+public class Shop(string title)
+{
+    public int Sold { get; set; } = 3;
+    public static int Shops = 1;
+
+    public int Look()
+    {
+        int n = title.Length;
+        return n; // @primary
+    }
+}
+
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        switch (args[0])
+        {
+            case "values": Values(); break;
+            case "steps": Steps(); break;
+            case "loop": Loop(); break;
+            case "async": Console.WriteLine(await Outer(1)); break; // @main
+            case "twice": await Task.WhenAll(Twice(1), Twice(2)); break;
+            case "quick": Console.WriteLine(await Quick()); break;
+            case "asyncthrow": await Fails(); break;
+            case "throw": Throws(args[1]); break;
+            case "wait": Wait(); break;
+            case "edit": Edited.Run(); break;
+        }
+        Console.WriteLine("done");
+        return 7;
+    }
+
+    static void Values()
+    {
+        var people = new List<Person> { new("Ann", 31), new("Bob", 42) };
+        var map = new Dictionary<string, int> { ["one"] = 1, ["two"] = 2 };
+        int[] nums = { 3, 4, 5 };
+        int[,] grid = { { 1, 2 }, { 3, 4 } };
+        int? maybe = 7;
+        int? nothing = null;
+        float f = 9.9f;
+        decimal price = 12.50m;
+        var color = Color.Green;
+        var money = new Money();
+        var pair = (1, "b");
+        object boxed = 5;
+        var when = new DateTime(2024, 5, 6);
+        Func<int, int> twice = x => x * nums.Length;
+        Console.WriteLine(people.Count + nums.Length + f); // @values
+        new Shop("abc").Look();
+        Console.WriteLine($"{nums[0]} {money.Amount} {maybe} {color} {people[0].Name} {price} {grid[1, 1]}"); // @print
+    }
+
+    static int Double(int x)
+    {
+        return x * 2; // @double
+    }
+
+    [DebuggerStepThrough]
+    static int Through(int x) => Double(x);
+
+    static IEnumerable<int> Numbers()
+    {
+        yield return 1; // @yield1
+        yield return 2; // @yield2
+    }
+
+    static void Steps()
+    {
+        int a = 1; // @steps
+        a = Double(a); // @over
+        a = Double(Double(a)); // @into
+        a = Through(a); // @through
+        foreach (var n in Numbers()) // @foreach
+            a += n; // @body
+        Array.ForEach(new[] { 1 }, x => a += x); // @lambda
+        Console.WriteLine($"a {a}"); // @stepped
+    } // @stepsend
+
+    static void Loop()
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            Double(i); // @loop
+        }
+    }
+
+    static async Task<int> Outer(int v)
+    {
+        int b = await Middle(v) + 1; // @outer
+        return b; // @outerafter
+    } // @outerend
+
+    static async Task<int> Middle(int v)
+    {
+        int m = v * 10; // @middle
+        m += await Inner(v); // @await
+        m += 1; // @after
+        return m; // @return
+    } // @end
+
+    static async Task<int> Inner(int v)
+    {
+        await Task.Delay(30); // @delay
+        return v + 1; // @inner
+    } // @innerend
+
+    static async Task Twice(int v)
+    {
+        await Task.Delay(v * 20);
+        await Task.Delay(60); // @twice
+        Console.WriteLine($"twice {v}"); // @twiceafter
+    }
+
+    static async Task<int> Quick()
+    {
+        int q = await Task.FromResult(4); // @quick
+        return q; // @quickafter
+    }
+
+    static async Task Fails()
+    {
+        await Task.Delay(10);
+        throw new InvalidOperationException("later"); // @fails
+    }
+
+    static void Throws(string how)
+    {
+        try
+        {
+            if (how == "caught") throw new InvalidOperationException("boom", new Exception("inner")); // @caught
+            if (how == "framework") int.Parse("x"); // @framework
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine(e.Message); // @catch
+        }
+        if (how == "user") Task.Run(() => throw new InvalidOperationException("user")).ContinueWith(_ => { }).Wait(); // @user
+        if (how == "never") new Thread(() => throw new InvalidOperationException("never")).Start(); // @never
+    }
+
+    static void Wait()
+    {
+        Thread.CurrentThread.Name = "waiter";
+        Console.WriteLine("waiting");
+        for (int i = 0; i < 600; i++)
+        {
+            Thread.Sleep(50); // @wait
+        }
+    }
+}

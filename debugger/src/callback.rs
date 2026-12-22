@@ -12,17 +12,37 @@ use std::{
 use crate::{Message, com::*};
 
 pub enum Callback {
-    Breakpoint { thread: Thread, breakpoint: Breakpoint },
-    Step { thread: Thread, stepper: Stepper },
+    Breakpoint {
+        thread: Thread,
+        breakpoint: Breakpoint,
+    },
+    Step {
+        thread: Thread,
+        stepper: Stepper,
+    },
     /// `Debugger.Break()`
-    Break { thread: Thread },
-    Exception { thread: Thread, kind: u32, frame: Option<Frame>, offset: u32 },
-    Evaluated { failed: bool, eval: Eval },
+    Break {
+        thread: Thread,
+    },
+    Exception {
+        thread: Thread,
+        kind: u32,
+        frame: Option<Frame>,
+        offset: u32,
+    },
+    Evaluated {
+        failed: bool,
+        eval: Eval,
+    },
     ModuleLoaded(Module),
     ModuleUnloaded(Module),
     ThreadEnded(Thread),
     /// Old code is about to run a line that has new code.
-    Remap { thread: Thread, new: Function, offset: u32 },
+    Remap {
+        thread: Thread,
+        new: Function,
+        offset: u32,
+    },
     Exited,
     Failed(i32),
     /// Nothing the engine cares about, but the program waits all the same.
@@ -169,9 +189,8 @@ unsafe extern "system" fn remap(this: Raw, _: Raw, thread: Raw, _: Raw, new: Raw
 
 unsafe extern "system" fn exception(this: Raw, _: Raw, thread: Raw, frame: Raw, offset: u32, kind: i32, _: u32) -> i32 {
     unsafe {
-        let what = || {
-            Ok(Callback::Exception { thread: lent(thread)?, kind: kind as u32, frame: lent(frame).ok(), offset })
-        };
+        let what =
+            || Ok(Callback::Exception { thread: lent(thread)?, kind: kind as u32, frame: lent(frame).ok(), offset });
         send::<1>(this, what())
     }
 }

@@ -156,7 +156,9 @@ impl Pdb {
             let first = self.points(next.0).iter().filter(|p| !p.is_hidden()).map(|p| p.line).min()?;
             (first < line).then_some(next)
         };
-        let Some((_, found)) = starts.or_else(around).or_else(next).copied() else { return Vec::new() };
+        let Some((_, found)) = starts.or_else(around).or_else(next).copied() else {
+            return Vec::new();
+        };
         let mut places: Vec<(u32, Point)> = Vec::new();
         for (method, point) in &points {
             // `finally` blocks are there twice: once is enough for each method.
@@ -280,6 +282,14 @@ impl Pdb {
         let mut rows = 1..=pdb.rows(STATE_MACHINE);
         let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 0) == row_of(method))?;
         Some(token(METHOD, pdb.cell(STATE_MACHINE, row, 1)))
+    }
+
+    /// The method with the code of one that only starts a state machine.
+    pub fn machine_code(&self, kickoff: u32) -> Option<u32> {
+        let pdb = &self.metadata;
+        let mut rows = 1..=pdb.rows(STATE_MACHINE);
+        let row = rows.find(|row| pdb.cell(STATE_MACHINE, *row, 1) == row_of(kickoff))?;
+        Some(token(METHOD, pdb.cell(STATE_MACHINE, row, 0)))
     }
 
     fn debug_info(&self, method: u32, kind: [u8; 16]) -> Option<&[u8]> {

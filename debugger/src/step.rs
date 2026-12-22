@@ -37,6 +37,18 @@ enum What {
     Resumes(Val),
     /// The task of the method that was left is waited for no more.
     Completed,
+    /// The step ends here if its thread comes by.
+    Lands,
+}
+
+/// What a breakpoint was for.
+pub enum Trapped {
+    /// Not for the step.
+    No,
+    /// For the step, which goes on.
+    On,
+    /// The step is where it should be.
+    Arrived,
 }
 
 impl Step {
@@ -99,9 +111,9 @@ impl Engine {
                     self.trap(spot, wait.leaves, What::Leaves(wait.resumes))?;
                 }
             }
-            range = pdb.point_at(spot.method, spot.offset).map(|(point, next)| {
-                [point.offset, next.unwrap_or(unit.code(spot.method).len() as u32)]
-            });
+            range = pdb
+                .point_at(spot.method, spot.offset)
+                .map(|(point, next)| [point.offset, next.unwrap_or(unit.code(spot.method).len() as u32)]);
         }
         let stepper = frame.stepper()?;
         stepper.set_intercept_mask(0)?;
@@ -127,14 +139,34 @@ impl Engine {
 
     /// The step came somewhere. Whether that is where it ends.
     pub fn stepped(&mut self, thread: u32) -> bool {
-        let Some(step) = &mut self.step else { return false };
+        let Some(step) = &mut self.step else {
+            return false;
+        };
         step.thread = thread;
         let how = step.how;
-        let Ok(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)) else { return true };
+        let Ok(spot) = self.frame(thread, 0).and_then(|frame| self.spot(&frame)) else {
+            return true;
+        };
+        log::debug!("a step came to {}", {
+            let m = self.units.meta(spot.unit);
+            format!(
+                "{}.{} +{:x} {:?}",
+                m.type_name(m.owner_of_method(spot.method)),
+                m.method_name(spot.method),
+                spot.offset,
+                spot.point
+            )
+        });
         let unit = &self.units.all[spot.unit];
         let point = unit.pdb.as_ref().and_then(|pdb| pdb.point_at(spot.method, spot.offset));
         let there = match point {
-            Some((point, _)) => !point.is_hidden(),
+            // Where a method goes on after an `await`, the rest of that
+            // statement is still to be done.
+            Some((point, _)) if point.is_hidden() => {
+                let mut awaits = unit.pdb.iter().flat_map(|pdb| pdb.awaits(spot.method));
+                how == How::Out && awaits.any(|wait| (point.offset..=spot.offset).contains(&wait.resumes))
+            }
+            Some(_) => true,
             None => false,
         };
         if there {
@@ -144,31 +176,60 @@ impl Engine {
             // From here on it is the way to the next line.
             self.step.as_mut().expect("a step").how = How::Over;
         }
-        if let Err(error) = self.plan() {
+        if let Err(error) = self.plan().and_then(|()| self.expect_landing(&spot)) {
             log::warn!("stepping on: {error:#}");
             return true;
         }
         false
     }
 
+    /// An async method starts in code without lines, and so does each part of
+    /// it that goes on after an `await`.
+    fn expect_landing(&mut self, spot: &Spot) -> Result<()> {
+        let unit = self.units.all[spot.unit].clone();
+        let Some(pdb) = unit.pdb.as_ref().filter(|_| self.mine.contains(&spot.unit)) else {
+            return Ok(());
+        };
+        let first = |method| pdb.points(method).iter().find(|point| !point.is_hidden()).map(|point| point.offset);
+        let meta = unit.meta();
+        // Its first step is to make the object that keeps its state.
+        let own = || meta.methods(meta.owner_of_method(spot.method)).find(|method| pdb.kickoff(*method).is_some());
+        if let Some(code) = pdb.machine_code(spot.method).or_else(|| own().filter(|code| *code != spot.method)) {
+            if let Some(offset) = first(code) {
+                self.trap(&Spot { unit: spot.unit, method: code, offset, point: None }, offset, What::Lands)?;
+            }
+        } else if first(spot.method).is_some_and(|offset| spot.offset < offset) {
+            for wait in pdb.awaits(spot.method) {
+                self.trap(spot, wait.resumes, What::Lands)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a breakpoint was one of the step's own. The program goes on
     /// after it.
-    pub fn trapped(&mut self, thread: u32, breakpoint: &com::Breakpoint) -> bool {
-        let Some(step) = &self.step else { return false };
-        let Some(at) = step.traps.iter().position(|trap| trap.at.is(breakpoint)) else { return false };
+    pub fn trapped(&mut self, thread: u32, breakpoint: &com::Breakpoint) -> Trapped {
+        let Some(step) = &self.step else {
+            return Trapped::No;
+        };
+        let Some(at) = step.traps.iter().position(|trap| trap.at.is(breakpoint)) else {
+            return Trapped::No;
+        };
         let own = step.thread;
         match &step.traps[at].what {
+            What::Lands if thread == own => return Trapped::Arrived,
+            What::Lands => {}
             What::Leaves(resumes) => {
                 let resumes = *resumes;
                 if thread != own {
-                    return true;
+                    return Trapped::On;
                 }
                 report(self.follow_wait(thread, resumes));
             }
             What::Resumes(run) => {
                 let same = self.run_of(thread, 0).is_ok_and(|now| self.same_object(&now, run));
                 if !same {
-                    return true;
+                    return Trapped::On;
                 }
                 self.step.as_mut().expect("a step").thread = thread;
                 self.focus = Some((thread, 0));
@@ -181,7 +242,7 @@ impl Engine {
                 report(self.plan());
             }
         }
-        true
+        Trapped::On
     }
 
     /// The method leaves the thread. The step goes on where it comes back.
@@ -209,16 +270,21 @@ impl Engine {
         }
     }
 
+    pub fn builder_of(&self, machine: &Val) -> Result<Val> {
+        let mut builder = self.named_field(machine, "<>t__builder")?;
+        while let Ok(inner) = self.named_field(&builder, "_builder").or(self.named_field(&builder, "_methodBuilder")) {
+            builder = inner;
+        }
+        Ok(builder)
+    }
+
     /// Asks the task of an async method to tell when it is done and somebody
     /// has waited for it.
     fn await_completion(&mut self, thread: u32) -> Result<bool> {
         self.focus = Some((thread, 0));
         let ask = |engine: &mut Self| -> Result<()> {
             let machine = engine.at(crate::values::Place::Slot { thread, frame: 0, argument: true, index: 0 })?;
-            let mut builder = engine.named_field(&machine, "<>t__builder")?;
-            while let Ok(inner) = engine.named_field(&builder, "_builder").or(engine.named_field(&builder, "_methodBuilder")) {
-                builder = inner;
-            }
+            let builder = engine.builder_of(&machine)?;
             engine.call_named(&builder, "SetNotificationForWaitCompletion", &[Val::bool(true)])?;
             let task = engine.units.find_ty("System.Threading.Tasks.Task", Vec::new())?;
             let methods = engine.units.methods(&task, "NotifyDebuggerOfWaitCompletion");
@@ -238,7 +304,9 @@ impl Engine {
 
     /// Whether a type was made for a method that waits or yields.
     pub fn is_machine(&self, ty: &Ty) -> bool {
-        let Ty::Class { unit, token, .. } = ty else { return false };
+        let Ty::Class { unit, token, .. } = ty else {
+            return false;
+        };
         let meta = self.units.meta(*unit);
         let name = meta.string(crate::metadata::table::TYPE_DEF, row_of(*token), 1);
         made::split(name).is_some_and(|(_, rest)| rest.starts_with("d__"))
@@ -248,12 +316,5 @@ impl Engine {
 fn report(result: Result<()>) {
     if let Err(error) = result {
         log::warn!("stepping: {error:#}");
-    }
-}
-
-impl Engine {
-    /// The methods that wait for the innermost async method of a thread.
-    pub fn waiting(&self, _: u32) -> Vec<crate::scene::FrameRef> {
-        Vec::new()
     }
 }

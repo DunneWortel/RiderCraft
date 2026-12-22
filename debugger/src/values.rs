@@ -130,6 +130,9 @@ pub enum Arg {
     Handle(Rc<Handle>),
     Place(Rc<Place>),
     /// The only element of an array that was made for it.
+    /// What is in a box.
+    Boxed(Rc<Handle>),
+    /// The first item of an array.
     Held(Rc<Handle>),
 }
 
@@ -293,6 +296,19 @@ impl Engine {
             return Ok(constant(kind, value, field.ty.clone()));
         }
         match self.at(Place::Static(field.clone())) {
+            // It may be empty because the type has not been used yet.
+            Ok(val)
+                if self.may_run
+                    && (val.is_null() || val.as_bits() == Some(0))
+                    && !self.set_up.contains(&field.owner) =>
+            {
+                self.set_up.push(field.owner.clone());
+                let has = !self.units.methods(&field.owner, ".cctor").is_empty();
+                match has && self.set_up(&field.owner).is_ok() {
+                    true => self.at(Place::Static(field.clone())),
+                    false => Ok(val),
+                }
+            }
             Ok(val) => Ok(val),
             Err(first) => {
                 // The type has not been used yet: let it set itself up.
@@ -307,16 +323,21 @@ impl Engine {
         let handle = self.property_of(&kind, "TypeHandle")?;
         let helpers = self.units.find_ty("System.Runtime.CompilerServices.RuntimeHelpers", Vec::new())?;
         let methods = self.units.methods(&helpers, "RunClassConstructor");
-        let method = methods.first().context("no way to set the type up")?;
+        let method = methods.iter().find(|method| method.signature.params == [handle.ty.clone()]);
+        let method = method.context("no way to set the type up")?;
         self.call(method, &[], &[handle]).map(drop)
     }
 
     /// The `System.Type` for a type.
     pub fn type_object(&mut self, ty: &Ty) -> Result<Val> {
-        // An empty array knows what it is made for.
-        let of = self.new_array(ty, 0)?;
         let object = self.units.find_ty("System.Object", Vec::new())?;
         let method = self.units.methods(&object, "GetType").into_iter().next().context("no GetType")?;
+        if matches!(ty, Ty::Class { value: true, .. }) {
+            let blank = self.blank(ty)?;
+            return self.call(&method, &[], &[blank]);
+        }
+        // An empty array knows what it is made for.
+        let of = self.new_array(ty, 0)?;
         let array = self.call(&method, &[], &[of])?;
         self.call_named(&array, "GetElementType", &[])
     }
@@ -358,9 +379,7 @@ impl Engine {
     pub fn store(&mut self, place: &Place, val: &Val) -> Result<()> {
         let val = match &val.kind {
             Kind::Text(_, None) => &self.in_program(val)?,
-            Kind::Bits(_) | Kind::Struct(_) if val.boxed.is_none() && !self.holds_values(place) => {
-                &self.in_box(val)?
-            }
+            Kind::Bits(_) | Kind::Struct(_) if val.boxed.is_none() && !self.holds_values(place) => &self.in_box(val)?,
             _ => val,
         };
         let to = dereference(self.fetch(place)?)?;
@@ -411,25 +430,37 @@ impl Engine {
     }
 
     fn in_box(&mut self, val: &Val) -> Result<Val> {
-        let (unit, token) = self.units.definition(&val.ty).context("the type is not loaded")?;
         if let Some(inner) = self.units.nullable(&val.ty) {
             return match self.nullable_value(val)? {
                 Some(value) => self.in_box(&value),
                 None => Ok(Val::new(inner, Kind::Null)),
             };
         }
-        let class = self.units.all[unit].com.class(token)?;
-        let domain = self.domain()?;
-        let args = val.ty.args().iter().map(|ty| self.units.to_com(ty, &domain)).collect::<Result<Vec<_>>>()?;
-        let raw: Vec<_> = args.iter().map(|arg| arg.pointer().raw()).collect();
-        let made =
-            self.run(|eval| eval.cast::<com::Eval2>()?.new_object_no_constructor(&class, raw.len() as u32, raw.as_ptr()))?;
-        let boxed = made.boxed.context("no box was made")?;
+        let boxed = self.blank(&val.ty)?.boxed.context("no box was made")?;
         self.write(&inside(&boxed)?, val)?;
         Ok(Val { boxed: Some(boxed), place: None, ..val.clone() })
     }
 
+    /// A zero of a value type in a box.
+    fn blank(&mut self, ty: &Ty) -> Result<Val> {
+        let (unit, token) = self.units.definition(ty).context("the type is not loaded")?;
+        let class = self.units.all[unit].com.class(token)?;
+        let domain = self.domain()?;
+        let args = ty.args().iter().map(|ty| self.units.to_com(ty, &domain)).collect::<Result<Vec<_>>>()?;
+        let raw: Vec<_> = args.iter().map(|arg| arg.pointer().raw()).collect();
+        self.run(|eval| eval.cast::<com::Eval2>()?.new_object_no_constructor(&class, raw.len() as u32, raw.as_ptr()))
+    }
+
     pub fn new_array(&mut self, of: &Ty, length: u32) -> Result<Val> {
+        if matches!(of, Ty::Class { value: true, .. }) {
+            // The runtime makes no arrays of these for a debugger.
+            let kind = self.type_object(of)?;
+            let array = self.units.find_ty("System.Array", Vec::new())?;
+            let wanted = [Ty::Prim(I4)];
+            let methods = self.units.methods(&array, "CreateInstance");
+            let method = methods.into_iter().find(|method| method.signature.params[1..] == wanted);
+            return self.call(&method.context("no way to make an array")?, &[], &[kind, Val::int(length as i32)]);
+        }
         let of = self.units.to_com(of, &self.domain()?)?;
         self.run(|eval| eval.cast::<com::Eval2>()?.new_array(&of, 1, &length, &0))
     }
@@ -450,10 +481,7 @@ impl Engine {
                 Val::new(ty.clone(), Kind::Bits(0))
             }
             _ if self.units.is_enum(ty) => Val::new(ty.clone(), Kind::Bits(0)),
-            _ if ty.is_value() => {
-                let array = self.new_array(ty, 1)?;
-                self.element(&array, 0)?.loose()
-            }
+            _ if ty.is_value() => Val { boxed: None, ..self.blank(ty)?.loose() },
             _ => Val::new(ty.clone(), Kind::Null),
         })
     }
@@ -485,8 +513,15 @@ impl Engine {
         }
     }
 
-    /// Puts a value into an array of its own, where a method can find it.
+    /// Puts a value into an object of its own, where a method can find it.
     fn held(&mut self, val: &Val, ty: &Ty) -> Result<Arg> {
+        if matches!(ty, Ty::Class { value: true, .. }) {
+            let boxed = self.blank(ty)?.boxed.context("no box was made")?;
+            if !val.is_null() {
+                self.write(&inside(&boxed)?, val)?;
+            }
+            return Ok(Arg::Boxed(boxed));
+        }
         let array = self.new_array(ty, 1)?;
         if !val.is_null() {
             self.store(&Place::Element { of: array.clone(), index: 0 }, val)?;
@@ -541,6 +576,7 @@ impl Engine {
                     value.cast::<com::GenericValue>()?.set(bits.to_le_bytes().as_ptr())?;
                     value
                 }
+                Arg::Boxed(boxed) => inside(boxed)?,
                 Arg::Handle(handle) => handle.0.cast()?,
                 Arg::Place(place) => dereference(self.fetch(place)?)?,
                 Arg::Held(array) => inside(array)?.cast::<com::ArrayValue>()?.at(0)?,

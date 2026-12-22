@@ -51,7 +51,10 @@ impl Engine {
     /// The scene again, after something in it was changed.
     pub fn refresh(&self, scene: &Scene) -> Scene {
         let again = |val: &Val| val.place.as_ref().and_then(|place| self.again(place).ok()).unwrap_or(val.clone());
-        let vars = scene.vars.iter().map(|var| Var { name: var.name.clone(), val: var.val.as_ref().map(again).map_err(Clone::clone) });
+        let vars = scene
+            .vars
+            .iter()
+            .map(|var| Var { name: var.name.clone(), val: var.val.as_ref().map(again).map_err(Clone::clone) });
         Scene {
             this: scene.this.as_ref().map(again),
             vars: vars.collect(),
@@ -118,11 +121,15 @@ impl Engine {
         let names = meta.parameter_names(spot.method);
         for at in 0..meta.method_signature(spot.method).params.len() as u32 {
             // Parameters count from 1; 0 is what the method returns.
-            let Some(name) = names.get(&(at + 1)).filter(|name| !made::is_made(name)) else { continue };
+            let Some(name) = names.get(&(at + 1)).filter(|name| !made::is_made(name)) else {
+                continue;
+            };
             let val = slot(true, at + first).map_err(|error| format!("{error:#}"));
             scene.vars.push(Var { name: name.to_string(), val });
         }
-        let Some(pdb) = &unit.pdb else { return Ok(scene) };
+        let Some(pdb) = &unit.pdb else {
+            return Ok(scene);
+        };
         let mut locals = pdb.locals(spot.method, spot.offset);
         locals.sort_by_key(|local| local.slot);
         for local in locals {
@@ -205,9 +212,10 @@ impl Engine {
 }
 
 fn made_for(engine: &Engine, val: &Val) -> bool {
-    engine.units.definition(&val.ty).is_some_and(|(unit, token)| {
-        made::is_made(engine.units.meta(unit).string(TYPE_DEF, row_of(token), 1))
-    })
+    engine
+        .units
+        .definition(&val.ty)
+        .is_some_and(|(unit, token)| made::is_made(engine.units.meta(unit).string(TYPE_DEF, row_of(token), 1)))
 }
 
 impl Scene {

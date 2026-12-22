@@ -196,7 +196,7 @@ impl Engine {
     /// Puts values into a text like `Count = {Count}`.
     fn fill_display(&mut self, text: &str, of: &Val, quotes: bool) -> String {
         let scene = std::rc::Rc::new(self.scene_of(of));
-        self.fill_with(text, |engine, hole, alone| {
+        self.fill_with(text, false, |engine, hole, alone| {
             let (code, format) = split_format(hole);
             let val = engine.evaluate_in(&scene, code)?;
             Ok(match val.as_text() {
@@ -217,13 +217,24 @@ impl Engine {
         text
     }
 
-    /// Replaces what is in braces.
-    pub fn fill_with(&mut self, text: &str, mut hole: impl FnMut(&mut Self, &str, bool) -> Result<String>) -> String {
+    /// Replaces what is in braces. With `doubled` two of them are one that stays.
+    pub fn fill_with(
+        &mut self,
+        text: &str,
+        doubled: bool,
+        mut hole: impl FnMut(&mut Self, &str, bool) -> Result<String>,
+    ) -> String {
         let mut out = String::new();
         let mut rest = text;
-        while let Some(at) = rest.find(['{', '\\']) {
+        while let Some(at) = rest.find(if doubled { &['{', '\\', '}'][..] } else { &['{', '\\'] }) {
             out.push_str(&rest[..at]);
             let after = &rest[at + 1..];
+            let sign = rest.as_bytes()[at] as char;
+            if sign == '}' || doubled && sign == '{' && after.starts_with('{') {
+                out.push(sign);
+                rest = after.strip_prefix(sign).unwrap_or(after);
+                continue;
+            }
             if rest.as_bytes()[at] == b'\\' {
                 // `\{` is a brace.
                 let next = after.chars().next();
@@ -309,7 +320,9 @@ impl Engine {
         if let Ty::Array(..) = val.ty {
             return self.items(val, path);
         }
-        let Some(proxy) = self.proxy(val) else { return self.members(val, path) };
+        let Some(proxy) = self.proxy(val) else {
+            return self.members(val, path);
+        };
         let mut found = self.members_of(&proxy, "", true);
         for entry in &mut found {
             // The view is not part of the program. An item can be had from
@@ -323,7 +336,9 @@ impl Engine {
     }
 
     fn items(&mut self, val: &Val, path: &str) -> Vec<Entry> {
-        let Ok((count, sizes, lows)) = self.array(val) else { return Vec::new() };
+        let Ok((count, sizes, lows)) = self.array(val) else {
+            return Vec::new();
+        };
         let mut found = Vec::new();
         for index in 0..count.min(MAX_ITEMS) {
             let (mut left, mut at) = (index, Vec::new());
@@ -360,7 +375,9 @@ impl Engine {
     fn members_of(&mut self, val: &Val, path: &str, public: bool) -> Vec<Entry> {
         let mut found: Vec<Entry> = Vec::new();
         let mut statics = false;
-        let part = |name: &str| if path.is_empty() { String::new() } else { format!("{}.{name}", whole(path)) };
+        let part = |name: &str| {
+            if path.is_empty() { String::new() } else { format!("{}.{name}", whole(path)) }
+        };
         for ty in self.units.line(&val.ty) {
             let properties = self.units.properties(&ty);
             let fields = self.units.fields(&ty);
@@ -384,13 +401,19 @@ impl Engine {
                 add(entry, state == 3, self);
             }
             for property in properties {
-                let Some(getter) = property.getter.as_ref().filter(|getter| getter.signature.params.is_empty()) else { continue };
+                let Some(getter) = property.getter.as_ref().filter(|getter| getter.signature.params.is_empty()) else {
+                    continue;
+                };
+                // Every record has this one; nobody wrote it.
+                if property.name == "EqualityContract" {
+                    continue;
+                }
                 let state = self.browsable(property.unit, property.token);
                 if getter.signature.is_static
                     || state == 0
                     || property.name.contains('.')
                     || public && self.units.meta(getter.unit).method_flags(getter.token) & 7 != 6
-                 {
+                {
                     continue;
                 }
                 let inner = self.get(Some(val), &property);

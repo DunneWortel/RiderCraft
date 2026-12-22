@@ -184,7 +184,15 @@ pub fn read_output(child: &mut Child, out: &Sender<Message>) -> Vec<thread::Join
 fn whole_text(bytes: &mut Vec<u8>) -> String {
     let cut = (1..=3.min(bytes.len())).find(|back| {
         let first = bytes[bytes.len() - back];
-        first >= 0xC0 && *back < if first >= 0xF0 { 4 } else if first >= 0xE0 { 3 } else { 2 }
+        first >= 0xC0
+            && *back
+                < if first >= 0xF0 {
+                    4
+                } else if first >= 0xE0 {
+                    3
+                } else {
+                    2
+                }
     });
     let rest = bytes.split_off(bytes.len() - cut.unwrap_or(0));
     let text = String::from_utf8_lossy(bytes).into_owned();

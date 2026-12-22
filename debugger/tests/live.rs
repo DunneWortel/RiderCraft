@@ -1,0 +1,534 @@
+//! Debugs real programs. This needs .NET SDKs, and `RIDERCRAFT_DBGSHIM` has to
+//! say where dbgshim is:
+//!
+//!     cargo test -p ridercraft-debugger --test live -- --ignored
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{OnceLock, mpsc},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/app");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Net {
+    /// Async methods are state machines.
+    Ten,
+    Eleven,
+    /// The runtime does async methods itself.
+    RuntimeAsync,
+}
+use Net::*;
+
+const ALL: [Net; 3] = [Ten, Eleven, RuntimeAsync];
+
+/// Builds the program, once for each kind.
+fn program(net: Net) -> PathBuf {
+    static BUILT: [OnceLock<PathBuf>; 3] = [const { OnceLock::new() }; 3];
+    BUILT[net as usize].get_or_init(|| build(Path::new(SOURCES), net, &format!("{net:?}"))).clone()
+}
+
+fn build(sources: &Path, net: Net, name: &str) -> PathBuf {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let mut command = Command::new("dotnet");
+    command.arg("build").arg(sources).args(["-v", "q", "--nologo", "-c", "Debug"]);
+    command.arg(format!("-p:Net={}", if net == Ten { "net10.0" } else { "net11.0" }));
+    command.arg(format!("-p:RuntimeAsync={}", if net == RuntimeAsync { "on" } else { "off" }));
+    command.arg(format!("-p:BaseIntermediateOutputPath={}/", out.join("obj").display()));
+    command.arg(format!("-p:OutputPath={}/", out.join("bin").display()));
+    let output = command.output().expect("dotnet");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    out.join("bin/App.dll")
+}
+
+/// The number of the line with a name, counted from 1.
+fn line(name: &str) -> u64 {
+    for file in ["Program.cs", "Edited.cs"] {
+        let text = std::fs::read_to_string(Path::new(SOURCES).join(file)).unwrap();
+        if let Some(at) = text.lines().position(|line| line.ends_with(&format!("// @{name}"))) {
+            return at as u64 + 1;
+        }
+    }
+    panic!("no line {name}");
+}
+
+struct Session {
+    child: Child,
+    input: ChildStdin,
+    messages: mpsc::Receiver<Value>,
+    events: Vec<Value>,
+    output: String,
+    number: i64,
+    thread: u64,
+    frame: u64,
+}
+
+impl Session {
+    fn new() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ridercraft-debugger"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut head = String::new();
+                if out.read_line(&mut head).unwrap_or(0) == 0 {
+                    return;
+                }
+                let length = head.trim().rsplit(' ').next().unwrap().parse().unwrap();
+                out.read_line(&mut head).unwrap();
+                let mut body = vec![0; length];
+                out.read_exact(&mut body).unwrap();
+                if sender.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let input = child.stdin.take().unwrap();
+        let mut session =
+            Self { child, input, messages, events: Vec::new(), output: String::new(), number: 0, thread: 0, frame: 0 };
+        session.ask("initialize", json!({}));
+        session
+    }
+
+    /// Starts the program with breakpoints on named lines.
+    fn start(net: Net, args: &[&str], marks: &[&str]) -> Self {
+        let marks = marks.iter().map(|name| json!({ "line": line(name) })).collect();
+        Self::start_with(net, args, marks, &["user-unhandled"])
+    }
+
+    fn start_with(net: Net, args: &[&str], marks: Vec<Value>, filters: &[&str]) -> Self {
+        let program = program(net);
+        let mut session = Self::new();
+        session.ask("launch", json!({ "program": program, "args": args }));
+        session.set("Program.cs", marks);
+        session.ask("setExceptionBreakpoints", json!({ "filters": filters }));
+        session.ask("configurationDone", json!({}));
+        session
+    }
+
+    fn set(&mut self, file: &str, marks: Vec<Value>) -> Value {
+        let path = Path::new(SOURCES).join(file);
+        self.ask("setBreakpoints", json!({ "source": { "path": path }, "breakpoints": marks }))
+    }
+
+    fn try_ask(&mut self, command: &str, arguments: Value) -> Result<Value, String> {
+        self.number += 1;
+        let body = json!({ "seq": self.number, "type": "request", "command": command, "arguments": arguments });
+        let body = body.to_string();
+        write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        loop {
+            let message = self.message(command);
+            if message["request_seq"] == self.number {
+                return match message["success"] == true {
+                    true => Ok(message["body"].clone()),
+                    false => Err(message["message"].as_str().unwrap_or_default().to_string()),
+                };
+            }
+            self.events.push(message);
+        }
+    }
+
+    #[track_caller]
+    fn ask(&mut self, command: &str, arguments: Value) -> Value {
+        match self.try_ask(command, arguments) {
+            Ok(body) => body,
+            Err(error) => panic!("{command}: {error}"),
+        }
+    }
+
+    fn message(&mut self, wait_for: &str) -> Value {
+        let message = self.messages.recv_timeout(Duration::from_secs(20));
+        let message = message.unwrap_or_else(|_| panic!("no {wait_for}; the program wrote {:?}", self.output));
+        if message["event"] == "output" {
+            self.output += message["body"]["output"].as_str().unwrap();
+        }
+        message
+    }
+
+    fn event(&mut self, names: &[&str]) -> Value {
+        loop {
+            let event = match self.events.is_empty() {
+                true => self.message(names[0]),
+                false => self.events.remove(0),
+            };
+            if names.iter().any(|name| event["event"] == *name) {
+                return event;
+            }
+        }
+    }
+
+    /// Why and where the program stops next: `step middle`, or `exited 7`.
+    fn stop(&mut self) -> String {
+        let event = self.event(&["stopped", "exited"]);
+        if event["event"] == "exited" {
+            return format!("exited {}", event["body"]["exitCode"]);
+        }
+        self.thread = event["body"]["threadId"].as_u64().unwrap();
+        let top = self.stack().remove(0);
+        self.frame = top["id"].as_u64().unwrap();
+        format!("{} {}", event["body"]["reason"].as_str().unwrap(), place(&top))
+    }
+
+    fn stack(&mut self) -> Vec<Value> {
+        let body = self.ask("stackTrace", json!({ "threadId": self.thread }));
+        body["stackFrames"].as_array().unwrap().clone()
+    }
+
+    fn go(&mut self, command: &str) -> String {
+        self.ask(command, json!({ "threadId": self.thread }));
+        self.stop()
+    }
+
+    fn eval(&mut self, code: &str) -> String {
+        self.eval_in(code, "repl")
+    }
+
+    fn eval_in(&mut self, code: &str, context: &str) -> String {
+        let ask = json!({ "expression": code, "frameId": self.frame, "context": context });
+        match self.try_ask("evaluate", ask) {
+            Ok(body) => body["result"].as_str().unwrap().to_string(),
+            Err(error) => format!("! {error}"),
+        }
+    }
+
+    fn vars(&mut self, reference: &Value) -> Vec<(String, String)> {
+        let body = self.ask("variables", json!({ "variablesReference": reference }));
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        body["variables"].as_array().unwrap().iter().map(|v| (text(&v["name"]), text(&v["value"]))).collect()
+    }
+
+    fn locals(&mut self) -> Vec<(String, String)> {
+        let scopes = self.ask("scopes", json!({ "frameId": self.frame }));
+        self.vars(&scopes["scopes"][0]["variablesReference"])
+    }
+
+    fn children(&mut self, code: &str) -> Vec<(String, String)> {
+        let body = self.ask("evaluate", json!({ "expression": code, "frameId": self.frame, "context": "watch" }));
+        self.vars(&body["variablesReference"])
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The name of the line a frame is on, or its number.
+fn place(frame: &Value) -> String {
+    let number = frame["line"].as_u64().unwrap();
+    let Some(path) = frame["source"]["path"].as_str() else {
+        return "outside".into();
+    };
+    let text = std::fs::read_to_string(path).unwrap();
+    let line = text.lines().nth(number as usize - 1).unwrap_or_default();
+    line.rsplit_once("// @").map_or(number.to_string(), |(_, name)| name.to_string())
+}
+
+fn places(stack: &[Value]) -> Vec<String> {
+    stack.iter().filter(|frame| frame["source"].is_object()).map(place).collect()
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+}
+
+/// Runs a test for each kind of program at the same time.
+fn each(nets: &[Net], test: impl Fn(Net) + Sync) {
+    std::thread::scope(|scope| {
+        for net in nets {
+            let test = &test;
+            std::thread::Builder::new().name(format!("{net:?}")).spawn_scoped(scope, move || test(*net)).unwrap();
+        }
+    });
+}
+
+macro_rules! check {
+    ($net:expr, $session:expr, $($command:literal => $expected:literal),* $(,)?) => {
+        $(assert_eq!($session.go($command), $expected, "{:?}, {}", $net, $command);)*
+    };
+}
+
+#[test]
+#[ignore]
+fn values_are_shown_and_expressions_evaluated() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["values"], &["values", "primary", "print"]);
+        assert_eq!(s.stop(), "breakpoint values");
+        let expected = [
+            ("people.Count", "2"),
+            ("people[0].Name", "\"Ann\""),
+            ("people.Where(p => p.Age > 40).Count()", "1"),
+            ("people.Count()", "2"),
+            ("people.Any(x => x.Age > 40)", "true"),
+            ("people.Select(p => p.Name).First()", "\"Ann\""),
+            ("people.OrderByDescending(p => p.Age).First().Name", "\"Bob\""),
+            ("people.Sum(p => p.Age)", "73"),
+            ("nums.Length", "3"),
+            ("nums[1]", "4"),
+            ("nums[^1]", "5"),
+            ("grid[1, 0]", "3"),
+            ("maybe.HasValue", "true"),
+            ("maybe", "7"),
+            ("maybe + 1", "8"),
+            ("nothing", "null"),
+            ("nothing ?? 3", "3"),
+            ("f", "9.9"),
+            ("price", "12.50"),
+            ("price * 2", "25.00"),
+            ("money", "Money 5 EUR"),
+            ("money.Amount * 2", "10"),
+            ("(people[0] with { Age = 1 }).Age", "1"),
+            ("$\"{money.Amount} x\"", "\"5 x\""),
+            ("nums is int[]", "true"),
+            ("boxed is int n && n > 4", "true"),
+            ("(int)boxed", "5"),
+            ("color == Color.Green", "true"),
+            ("color", "Green"),
+            ("color.ToString()", "\"Green\""),
+            ("map[\"one\"]", "1"),
+            ("new Person(\"Z\", 1).Name", "\"Z\""),
+            ("(object)f", "9.9"),
+            ("typeof(int).Name", "\"Int32\""),
+            ("pair", "(1, \"b\")"),
+            ("pair.Item2", "\"b\""),
+            ("money?.Unit", "\"EUR\""),
+            ("1 > 0 ? 5 : 6", "5"),
+            ("System.Math.Max(3, 4)", "4"),
+            ("Math.Sqrt(16)", "4"),
+            ("string.Join(\",\", nums)", "\"3,4,5\""),
+            ("when.Year", "2024"),
+            ("twice(5)", "15"),
+            ("Double(4)", "8"),
+            ("Shop.Shops", "1"),
+            ("nameof(people)", "\"people\""),
+            ("color switch { Color.Red => 1, _ => 2 }", "2"),
+        ];
+        let wrong: Vec<_> = expected
+            .iter()
+            .map(|(code, value)| (*code, s.eval(code), *value))
+            .filter(|(_, got, value)| got != value)
+            .collect();
+        assert!(wrong.is_empty(), "{net:?}: {wrong:#?}");
+        assert!(s.eval("people[5]").contains("ArgumentOutOfRangeException"));
+        assert!(s.eval("missing").starts_with("! "));
+
+        let raw = ("Raw View", "");
+        assert_eq!(s.children("people"), pairs(&[("[0]", "{Person}"), ("[1]", "{Person}"), raw]));
+        assert_eq!(s.children("map"), pairs(&[("[\"one\"]", "1"), ("[\"two\"]", "2"), raw]));
+        assert_eq!(s.children("nums"), pairs(&[("[0]", "3"), ("[1]", "4"), ("[2]", "5")]));
+        assert_eq!(s.children("money"), pairs(&[("Amount", "5"), ("Unit", "\"EUR\"")]));
+        assert_eq!(s.children("people[0]"), pairs(&[("Name", "\"Ann\""), ("Age", "31")]));
+
+        // A watch must not change the program, but whoever asks may.
+        assert!(s.eval_in("money.Amount = 9", "watch").starts_with("! "));
+        assert_eq!(s.eval("money.Amount"), "5");
+        assert_eq!(s.eval("money.Amount = 9"), "9");
+        let scopes = s.ask("scopes", json!({ "frameId": s.frame }));
+        let locals = scopes["scopes"][0]["variablesReference"].clone();
+        for (name, value) in [("maybe", "8"), ("color", "Color.Red"), ("price", "1.5m")] {
+            s.ask("setVariable", json!({ "variablesReference": locals, "name": name, "value": value }));
+        }
+        let nums = s.ask("evaluate", json!({ "expression": "nums", "frameId": s.frame }))["variablesReference"].clone();
+        s.ask("setVariable", json!({ "variablesReference": nums, "name": "[0]", "value": "nums[2] + 1" }));
+        assert!(
+            s.try_ask("setVariable", json!({ "variablesReference": nums, "name": "[0]", "value": "\"x\"" })).is_err()
+        );
+
+        check!(net, s, "continue" => "breakpoint primary");
+        assert_eq!(s.eval("title"), "\"abc\"");
+        assert_eq!(s.eval("title.Length + n"), "6");
+        assert_eq!(s.eval("this.Sold"), "3");
+        assert_eq!(s.eval("Sold = 4"), "4");
+        assert_eq!(s.eval("Sold"), "4");
+        check!(net, s, "continue" => "breakpoint print", "continue" => "exited 7");
+        assert!(s.output.contains("6 9 8 Red Ann 1.5 4"), "{}", s.output);
+    });
+}
+
+#[test]
+#[ignore]
+fn steps_go_over_into_and_out() {
+    each(&[Ten, Eleven], |net| {
+        let mut s = Session::start(net, &["steps"], &["steps"]);
+        assert_eq!(s.stop(), "breakpoint steps");
+        check!(net, s, "next" => "step over", "next" => "step into", "stepIn" => "step 66");
+        check!(net, s, "next" => "step double", "stepOut" => "step into");
+        check!(net, s, "stepIn" => "step 66", "stepOut" => "step into", "next" => "step through");
+        // `Through` asks to be left out, but not what it calls.
+        check!(net, s, "stepIn" => "step 66", "stepOut" => "step through", "next" => "step foreach");
+    });
+}
+
+#[test]
+#[ignore]
+fn breakpoints_count_check_and_write() {
+    let mark = |more: Value| {
+        let mut mark = json!({ "line": line("loop") });
+        mark.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        vec![mark]
+    };
+    each(&[Ten], |net| {
+        let stops = |more: Value| {
+            let mut s = Session::start_with(net, &["loop"], mark(more), &[]);
+            let mut found = Vec::new();
+            while s.stop() == "breakpoint loop" {
+                found.push(s.eval("i"));
+                s.ask("continue", json!({ "threadId": s.thread }));
+            }
+            (found.join(" "), s.output.clone())
+        };
+        assert_eq!(stops(json!({ "condition": "i % 2 == 1" })).0, "1 3 5");
+        assert_eq!(stops(json!({ "hitCondition": "3" })).0, "2");
+        assert_eq!(stops(json!({ "hitCondition": ">= 5" })).0, "4 5");
+        assert_eq!(stops(json!({ "hitCondition": "% 2" })).0, "1 3 5");
+        assert_eq!(stops(json!({ "condition": "i > 1", "hitCondition": "2" })).0, "3");
+        let (none, output) = stops(json!({ "logMessage": "i is {i} {{x}}" }));
+        assert_eq!(none, "");
+        assert!(output.contains("i is 0 {x}\n") && output.contains("i is 5 {x}\n"), "{output}");
+    });
+}
+
+#[test]
+#[ignore]
+fn steps_go_through_await() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["async"], &["middle"]);
+        assert_eq!(s.stop(), "breakpoint middle");
+        check!(net, s, "next" => "step await", "next" => "step after");
+        assert_eq!(s.eval("m"), "12");
+        check!(net, s, "next" => "step return", "next" => "step end");
+        // The method that waited is next.
+        check!(net, s, "next" => "step outer", "next" => "step outerafter");
+        assert_eq!(s.eval("b"), "14");
+        check!(net, s, "continue" => "exited 7");
+    });
+}
+
+#[test]
+#[ignore]
+fn steps_go_into_and_out_of_async_methods() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["async"], &["await"]);
+        assert_eq!(s.stop(), "breakpoint await");
+        let into = s.go("stepIn");
+        assert_eq!(into, format!("step {}", line("delay") - 1), "{net:?}");
+        check!(net, s, "next" => "step delay", "next" => "step inner");
+        check!(net, s, "stepOut" => "step await", "next" => "step after");
+        check!(net, s, "stepOut" => "step outer", "stepOut" => "step main");
+    });
+}
+
+#[test]
+#[ignore]
+fn a_step_stays_with_its_own_run() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["twice"], &["twice"]);
+        assert_eq!(s.stop(), "breakpoint twice");
+        let v = s.eval("v");
+        s.set("Program.cs", vec![]);
+        check!(net, s, "next" => "step twiceafter");
+        assert_eq!(s.eval("v"), v, "{net:?}");
+
+        let mut s = Session::start(net, &["quick"], &["quick"]);
+        assert_eq!(s.stop(), "breakpoint quick");
+        check!(net, s, "next" => "step quickafter");
+        assert_eq!(s.eval("q"), "4");
+    });
+}
+
+#[test]
+#[ignore]
+fn the_stack_shows_who_waits() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["async"], &["inner"]);
+        assert_eq!(s.stop(), "breakpoint inner");
+        let stack = s.stack();
+        assert_eq!(places(&stack), ["inner", "await", "outer", "main"], "{net:?}");
+        s.frame = stack.iter().find(|frame| place(frame) == "await").unwrap()["id"].as_u64().unwrap();
+        assert_eq!(s.eval("m"), "10", "{net:?}");
+        assert!(s.locals().contains(&("v".into(), "1".into())), "{net:?}");
+    });
+}
+
+#[test]
+#[ignore]
+fn exceptions_stop_the_program() {
+    each(&[Ten, Eleven], |net| {
+        let start = |how: &str, filters: &[&str]| Session::start_with(net, &["throw", how], vec![], filters);
+        let mut s = start("caught", &["user-unhandled"]);
+        assert_eq!(s.stop(), "exited 7");
+        let mut s = start("caught", &["all"]);
+        assert_eq!(s.stop(), "exception caught");
+        let info = s.ask("exceptionInfo", json!({ "threadId": s.thread }));
+        assert_eq!(info["exceptionId"], "System.InvalidOperationException");
+        assert_eq!(info["description"], "boom");
+        assert_eq!(info["details"]["innerException"][0]["message"], "inner");
+        assert_eq!(s.eval("$exception.Message"), "\"boom\"");
+        check!(net, s, "continue" => "exited 7");
+        let mut s = start("framework", &["user-unhandled"]);
+        assert_eq!(s.stop(), "exited 7");
+        let mut s = start("user", &["user-unhandled"]);
+        assert_eq!(s.stop(), "exception user");
+        check!(net, s, "continue" => "exited 7");
+        let mut s = start("never", &[]);
+        assert_eq!(s.stop(), "exception never");
+        assert!(s.go("continue").starts_with("exited"));
+        let mut s = Session::start_with(net, &["asyncthrow"], vec![], &["all"]);
+        assert_eq!(s.stop(), "exception fails");
+    });
+}
+
+#[test]
+#[ignore]
+fn a_running_program_is_taken_over_and_let_go() {
+    each(&ALL, |net| {
+        let mut child = Command::new("dotnet").arg(program(net)).arg("wait").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut String::new()).unwrap();
+        let mut s = Session::new();
+        s.ask("attach", json!({ "processId": child.id() }));
+        s.set("Program.cs", vec![json!({ "line": line("wait") })]);
+        s.ask("configurationDone", json!({}));
+        assert_eq!(s.stop(), "breakpoint wait");
+        s.set("Program.cs", vec![]);
+        s.ask("continue", json!({ "threadId": s.thread }));
+        s.ask("pause", json!({ "threadId": 0 }));
+        assert!(s.stop().starts_with("pause "));
+        let threads = s.ask("threads", json!({}));
+        assert!(threads["threads"].as_array().unwrap().iter().any(|thread| thread["name"] == "waiter"));
+        s.ask("disconnect", json!({ "terminateDebuggee": false }));
+        std::thread::sleep(Duration::from_millis(500));
+        let alone = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alone, "{net:?}");
+    });
+}
+
+#[test]
+#[ignore]
+fn the_program_jumps_to_another_line() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["steps"], &["through"]);
+        assert_eq!(s.stop(), "breakpoint through");
+        let path = Path::new(SOURCES).join("Program.cs");
+        let ask = json!({ "source": { "path": path }, "line": line("over") });
+        let target = s.ask("gotoTargets", ask)["targets"][0]["id"].clone();
+        s.ask("goto", json!({ "threadId": s.thread, "targetId": target }));
+        assert_eq!(s.stop(), "goto over");
+        assert_eq!(s.eval("a"), "8");
+        check!(net, s, "next" => "step into");
+        assert_eq!(s.eval("a"), "16");
+    });
+}

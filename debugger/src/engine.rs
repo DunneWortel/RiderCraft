@@ -22,8 +22,8 @@ use crate::{
     pdb::{Pdb, Point},
     scene::FrameRef,
     shim::Shim,
-    step::Step,
-    units::{Unit, Units, same_path},
+    step::{Step, Trapped},
+    units::{Ty, Unit, Units, same_path},
     values::Val,
 };
 
@@ -125,6 +125,8 @@ pub struct Engine {
     pub focus: Option<(u32, usize)>,
     /// Whether an expression may run code of the program.
     pub may_run: bool,
+    /// Types whose static constructor has certainly run.
+    pub set_up: Vec<Ty>,
     /// Whether an expression may change the program.
     pub may_change: bool,
     /// The exception the program stopped at.
@@ -164,6 +166,7 @@ impl Engine {
             filters: Vec::new(),
             focus: None,
             may_run: true,
+            set_up: Vec::new(),
             may_change: true,
             thrown: None,
             failure: None,
@@ -381,9 +384,14 @@ impl Engine {
                 self.go();
             }
             Callback::Breakpoint { thread, breakpoint } => {
-                let Ok(id) = thread.id() else { return self.go() };
-                if self.skip.take() == Some(id) || self.trapped(id, &breakpoint) || !self.hit(id, &breakpoint) {
-                    self.go();
+                let Ok(id) = thread.id() else {
+                    return self.go();
+                };
+                let skipped = self.skip.take() == Some(id);
+                match self.trapped(id, &breakpoint) {
+                    Trapped::Arrived => self.stop(id, "step", "", None),
+                    Trapped::No if !skipped && self.hit(id, &breakpoint) => {}
+                    _ => self.go(),
                 }
             }
             Callback::Step { thread, stepper } => {
@@ -404,7 +412,9 @@ impl Engine {
                 Err(_) => self.go(),
             },
             Callback::Exception { thread, kind, frame, .. } => {
-                let Ok(id) = thread.id() else { return self.go() };
+                let Ok(id) = thread.id() else {
+                    return self.go();
+                };
                 if self.cares(id, kind, frame.as_ref()) {
                     self.focus = Some((id, 0));
                     self.thrown = thread.exception().ok().and_then(|value| self.read(&value).ok());
@@ -520,7 +530,9 @@ impl Engine {
     // Modules
 
     fn module_loaded(&mut self, module: com::Module) {
-        let Some(process) = self.process.clone() else { return };
+        let Some(process) = self.process.clone() else {
+            return;
+        };
         let unit = match Unit::load(module.clone(), &process) {
             Ok(unit) => unit,
             Err(error) => return log::debug!("a module: {error:#}"),
@@ -620,7 +632,9 @@ impl Engine {
 
     fn bind(&mut self, mark: usize, at: usize) -> bool {
         let unit = &self.units.all[at];
-        let Some(pdb) = unit.pdb.as_ref().filter(|_| unit.loaded) else { return false };
+        let Some(pdb) = unit.pdb.as_ref().filter(|_| unit.loaded) else {
+            return false;
+        };
         let mark = &mut self.marks[mark];
         let mut found = false;
         for (method, point) in places(pdb, &mark.path, mark.line) {
@@ -657,7 +671,9 @@ impl Engine {
     /// Whether a breakpoint stops the program.
     fn hit(&mut self, thread: u32, breakpoint: &com::Breakpoint) -> bool {
         let is = |mark: &Mark| mark.bound.iter().any(|(_, bound)| bound.is(breakpoint));
-        let Some(at) = self.marks.iter().position(is) else { return false };
+        let Some(at) = self.marks.iter().position(is) else {
+            return false;
+        };
         self.focus = Some((thread, 0));
         if let Some(condition) = self.marks[at].condition.clone() {
             match self.holds(&condition) {
@@ -701,11 +717,21 @@ impl Engine {
             let chains = self.process.as_ref()?.thread(thread).ok()?.chains().ok()?.all::<com::Chain>();
             let managed = chains.iter().filter(|chain| chain.is_managed().is_ok_and(|managed| managed != 0));
             let frames = managed.filter_map(|chain| chain.frames().ok()).flat_map(|frames| frames.all::<com::Frame>());
-            Some(frames.filter(|frame| frame.cast::<com::IlFrame>().is_ok()).collect::<Vec<_>>())
+            let frames = frames.filter(|frame| frame.cast::<com::IlFrame>().is_ok());
+            // The part of the runtime that throws is not what threw.
+            Some(frames.skip_while(|frame| self.throws(frame)).collect::<Vec<_>>())
         };
         let frames = walk().unwrap_or_default();
         self.frames.borrow_mut().insert(thread, frames.clone());
         frames
+    }
+
+    fn throws(&self, frame: &com::Frame) -> bool {
+        let Ok(spot) = self.spot(frame) else {
+            return false;
+        };
+        let meta = self.units.meta(spot.unit);
+        meta.type_name(meta.owner_of_method(spot.method)) == "System.Runtime.EH"
     }
 
     pub fn frame(&self, thread: u32, index: usize) -> Result<com::Frame> {

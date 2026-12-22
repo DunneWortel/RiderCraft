@@ -15,6 +15,7 @@ mod show;
 mod step;
 mod units;
 mod values;
+mod waiters;
 
 use serde_json::Value;
 

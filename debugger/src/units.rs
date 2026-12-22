@@ -65,7 +65,12 @@ pub fn keyword(name: &str) -> Option<Ty> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
     Prim(u8),
-    Class { unit: usize, token: u32, value: bool, args: Vec<Ty> },
+    Class {
+        unit: usize,
+        token: u32,
+        value: bool,
+        args: Vec<Ty>,
+    },
     /// Rank 0 is `T[]`.
     Array(Box<Ty>, u32),
     Ref(Box<Ty>),
@@ -458,7 +463,9 @@ impl Units {
             found.extend(open[2.min(open.len())..].to_vec());
         }
         while let Some(next) = open.pop() {
-            let Some((unit, token)) = self.definition(&next) else { continue };
+            let Some((unit, token)) = self.definition(&next) else {
+                continue;
+            };
             for of in self.meta(unit).interfaces(token) {
                 let interface = self.resolve_token(unit, of).with(next.args(), &[]);
                 if !found.contains(&interface) {
@@ -516,14 +523,18 @@ impl Units {
     }
 
     pub fn is_enum(&self, ty: &Ty) -> bool {
-        let Ty::Class { unit, token, value: true, .. } = ty else { return false };
+        let Ty::Class { unit, token, value: true, .. } = ty else {
+            return false;
+        };
         let meta = self.meta(*unit);
         meta.type_name(meta.coded(TYPE_DEF, row_of(*token), 3)) == "System.Enum"
     }
 
     /// The number type of an enum.
     pub fn underlying(&self, ty: &Ty) -> Option<u8> {
-        let Ty::Class { unit, token, .. } = ty else { return None };
+        let Ty::Class { unit, token, .. } = ty else {
+            return None;
+        };
         let meta = self.meta(*unit);
         let field = meta.fields(*token).find(|field| meta.field_flags(*field) & 0x10 == 0)?;
         match meta.field_type(field) {
@@ -533,7 +544,9 @@ impl Units {
     }
 
     pub fn enum_values(&self, ty: &Ty) -> Vec<(String, u64)> {
-        let Ty::Class { unit, token, .. } = ty else { return Vec::new() };
+        let Ty::Class { unit, token, .. } = ty else {
+            return Vec::new();
+        };
         let meta = self.meta(*unit);
         let constants = meta.fields(*token).filter(|field| meta.field_flags(*field) & 0x40 != 0);
         constants
@@ -546,19 +559,25 @@ impl Units {
 
     /// What is in a `T?`.
     pub fn nullable(&self, ty: &Ty) -> Option<Ty> {
-        let Ty::Class { value: true, args, .. } = ty else { return None };
+        let Ty::Class { value: true, args, .. } = ty else {
+            return None;
+        };
         (args.len() == 1 && self.full_name(ty) == "System.Nullable`1").then(|| args[0].clone())
     }
 
     pub fn attributes(&self, ty: &Ty) -> Vec<(String, Vec<u8>)> {
-        let Some((unit, token)) = self.definition(ty) else { return Vec::new() };
+        let Some((unit, token)) = self.definition(ty) else {
+            return Vec::new();
+        };
         self.meta(unit).attributes(token).into_iter().map(|(name, blob)| (name, blob.to_vec())).collect()
     }
 
     // Members
 
     pub fn fields(&self, ty: &Ty) -> Vec<Field> {
-        let Some((unit, token)) = self.definition(ty) else { return Vec::new() };
+        let Some((unit, token)) = self.definition(ty) else {
+            return Vec::new();
+        };
         let meta = self.meta(unit);
         let field = |field| Field {
             unit,
@@ -586,14 +605,18 @@ impl Units {
 
     /// The methods a type itself declares with a name.
     pub fn methods(&self, ty: &Ty, name: &str) -> Vec<Method> {
-        let Some((unit, token)) = self.definition(ty) else { return Vec::new() };
+        let Some((unit, token)) = self.definition(ty) else {
+            return Vec::new();
+        };
         let meta = self.meta(unit);
         let found = meta.methods(token).filter(|method| meta.method_name(*method) == name);
         found.map(|method| self.method(ty, unit, method)).collect()
     }
 
     pub fn properties(&self, ty: &Ty) -> Vec<Property> {
-        let Some((unit, token)) = self.definition(ty) else { return Vec::new() };
+        let Some((unit, token)) = self.definition(ty) else {
+            return Vec::new();
+        };
         let meta = self.meta(unit);
         let property = |property| Property {
             unit,

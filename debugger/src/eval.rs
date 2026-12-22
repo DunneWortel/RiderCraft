@@ -86,8 +86,14 @@ impl Engine {
     pub fn evaluate_in(&mut self, scene: &Rc<Scene>, code: &str) -> Result<Val> {
         let (text, tree) = parse(code)?;
         let node = expression(&tree).context("not an expression")?;
-        let mut eval =
-            Eval { engine: self, scene: scene.clone(), code: &text, vars: Vec::new(), receivers: Vec::new(), calling: false };
+        let mut eval = Eval {
+            engine: self,
+            scene: scene.clone(),
+            code: &text,
+            vars: Vec::new(),
+            receivers: Vec::new(),
+            calling: false,
+        };
         eval.val(node)
     }
 
@@ -104,7 +110,7 @@ impl Engine {
 
     /// Puts values into the message of a breakpoint.
     pub fn fill(&mut self, text: &str) -> String {
-        self.fill_with(text, |engine, hole, _| {
+        self.fill_with(text, true, |engine, hole, _| {
             let val = engine.evaluate_here(hole)?;
             engine.text_of(&val)
         })
@@ -119,9 +125,7 @@ impl Engine {
                 _ => None,
             },
             Place::Slot { .. } if now.ty.is_value() && now.boxed.is_none() => Some(now.ty.clone()),
-            Place::Slot { thread, frame, argument, index } => {
-                self.slot_type(*thread, *frame, *argument, *index).ok()
-            }
+            Place::Slot { thread, frame, argument, index } => self.slot_type(*thread, *frame, *argument, *index).ok(),
         };
         declared.map_or(now.ty.clone(), |ty| ty.unref().clone())
     }
@@ -251,7 +255,9 @@ impl Engine {
             return match self.nullable_value(&val)? {
                 Some(inner) => self.convert_as(inner, to, explicit),
                 None if !to.is_value() => Ok(Val::new(to.clone(), Kind::Null)),
-                None => bail!("System.InvalidOperationException: Nullable object must have a value."),
+                None => {
+                    bail!("System.InvalidOperationException: Nullable object must have a value.")
+                }
             };
         }
         if val.is_null() {
@@ -366,7 +372,9 @@ impl Engine {
         }
         let found = self.units.methods(ty, ".ctor");
         let wanted: Vec<Option<&Val>> = args.iter().map(Some).collect();
-        let choice = self.choose(&found, &wanted, &[]).with_context(|| format!("no such constructor of {}", self.units.name(ty)))?;
+        let choice = self
+            .choose(&found, &wanted, &[])
+            .with_context(|| format!("no such constructor of {}", self.units.name(ty)))?;
         let args = self.arrange(&choice, args)?;
         self.construct(&choice.method, &args)
     }
@@ -381,7 +389,9 @@ impl Engine {
                 continue;
             }
             for spread in [false, true] {
-                let Some((cost, choice)) = self.fit(method, args, types, spread) else { continue };
+                let Some((cost, choice)) = self.fit(method, args, types, spread) else {
+                    continue;
+                };
                 if best.as_ref().is_none_or(|(least, _)| cost < *least) {
                     best = Some((cost, choice));
                 }
@@ -399,7 +409,8 @@ impl Engine {
             let attribute = "System.ParamArrayAttribute";
             let last = params.len() as u32;
             let row = meta.parameter_rows(method.token).find(|row| meta.cell(8, *row, 1) == last)?;
-            let Some(Ty::Array(of, 0)) = params.pop().filter(|_| meta.has_attribute(crate::metadata::token(8, row), attribute))
+            let Some(Ty::Array(of, 0)) =
+                params.pop().filter(|_| meta.has_attribute(crate::metadata::token(8, row), attribute))
             else {
                 return None;
             };
@@ -686,7 +697,9 @@ impl<'e> Eval<'e> {
                 let of = self.val(of)?;
                 for arm in parts {
                     let arm = named(arm);
-                    let (Some(pattern), Some(result)) = (arm.first(), arm.last()) else { continue };
+                    let (Some(pattern), Some(result)) = (arm.first(), arm.last()) else {
+                        continue;
+                    };
                     let when = arm.iter().find(|part| part.kind() == "when_clause");
                     if self.matches(&of, *pattern)?
                         && when.map(|when| self.truth(self.first(*when)?)).transpose()? != Some(false)
@@ -830,7 +843,9 @@ impl<'e> Eval<'e> {
                     None => Val::new(Ty::Prim(VOID), Kind::Void),
                 }
             }
-            "lambda_expression" | "anonymous_method_expression" => bail!("a lambda cannot stand alone"),
+            "lambda_expression" | "anonymous_method_expression" => {
+                bail!("a lambda cannot stand alone")
+            }
             _ => bail!("the debugger cannot evaluate `{}`", self.text(node)),
         }))
     }
@@ -946,7 +961,9 @@ impl<'e> Eval<'e> {
                         return Ok(op);
                     }
                 }
-                Import::Alias(alias, space) if alias == name => return Ok(Op::Space(space.clone())),
+                Import::Alias(alias, space) if alias == name => {
+                    return Ok(Op::Space(space.clone()));
+                }
                 _ => {}
             }
         }
@@ -1026,6 +1043,9 @@ impl<'e> Eval<'e> {
 
     fn ty(&mut self, node: Node) -> Result<Ty> {
         Ok(match node.kind() {
+            "predefined_type" if self.text(node) == "decimal" => {
+                self.engine.units.find_ty("System.Decimal", Vec::new())?
+            }
             "predefined_type" => keyword(self.text(node)).context("an unknown type")?,
             "array_type" => {
                 let of = self.ty(self.field(node, "type")?)?;
@@ -1245,9 +1265,7 @@ impl<'e> Eval<'e> {
             let of = *named(arg).last().context("an empty argument")?;
             let name = arg.child_by_field_name("name").map(|name| self.text(name).to_string());
             found.push(match of.kind() {
-                "lambda_expression" | "anonymous_method_expression" => {
-                    Argument { name, val: None, lambda: Some(of) }
-                }
+                "lambda_expression" | "anonymous_method_expression" => Argument { name, val: None, lambda: Some(of) },
                 _ => Argument { name, val: Some(self.val(of)?), lambda: None },
             });
         }
@@ -1295,7 +1313,9 @@ impl<'e> Eval<'e> {
             }
             return self.engine.call(&choice.method, &choice.types, &ready);
         }
-        let Some(this) = &group.this else { return Err(self.no_fit(&group, &methods)) };
+        let Some(this) = &group.this else {
+            return Err(self.no_fit(&group, &methods));
+        };
         let has_lambda = args.iter().any(|arg| arg.lambda.is_some());
         if !has_lambda {
             let extensions = self.extensions(&group.name);
@@ -1309,7 +1329,9 @@ impl<'e> Eval<'e> {
         }
         match self.query(this, &group.name, &group.types, &args)? {
             Some(val) => Ok(val),
-            None if has_lambda && !methods.is_empty() => bail!("a lambda cannot be passed to the program"),
+            None if has_lambda && !methods.is_empty() => {
+                bail!("a lambda cannot be passed to the program")
+            }
             None => Err(self.no_fit(&group, &methods)),
         }
     }
@@ -1392,12 +1414,54 @@ impl<'e> Eval<'e> {
     /// The common queries over collections, whose lambdas are run here.
     fn query(&mut self, this: &Val, name: &str, types: &[Ty], args: &[Argument]) -> Result<Option<Val>> {
         const KNOWN: [&str; 48] = [
-            "Where", "FindAll", "Select", "SelectMany", "Any", "Exists", "All", "TrueForAll", "Count", "LongCount",
-            "First", "FirstOrDefault", "Find", "Last", "LastOrDefault", "FindLast", "Single", "SingleOrDefault",
-            "FindIndex", "ElementAt", "ElementAtOrDefault", "Skip", "Take", "SkipWhile", "TakeWhile", "SkipLast",
-            "TakeLast", "OrderBy", "OrderByDescending", "Order", "OrderDescending", "Reverse", "Distinct",
-            "DistinctBy", "Min", "Max", "MinBy", "MaxBy", "Sum", "Average", "Contains", "Concat", "Append",
-            "Prepend", "ToArray", "ToList", "Aggregate", "Cast",
+            "Where",
+            "FindAll",
+            "Select",
+            "SelectMany",
+            "Any",
+            "Exists",
+            "All",
+            "TrueForAll",
+            "Count",
+            "LongCount",
+            "First",
+            "FirstOrDefault",
+            "Find",
+            "Last",
+            "LastOrDefault",
+            "FindLast",
+            "Single",
+            "SingleOrDefault",
+            "FindIndex",
+            "ElementAt",
+            "ElementAtOrDefault",
+            "Skip",
+            "Take",
+            "SkipWhile",
+            "TakeWhile",
+            "SkipLast",
+            "TakeLast",
+            "OrderBy",
+            "OrderByDescending",
+            "Order",
+            "OrderDescending",
+            "Reverse",
+            "Distinct",
+            "DistinctBy",
+            "Min",
+            "Max",
+            "MinBy",
+            "MaxBy",
+            "Sum",
+            "Average",
+            "Contains",
+            "Concat",
+            "Append",
+            "Prepend",
+            "ToArray",
+            "ToList",
+            "Aggregate",
+            "Cast",
         ];
         if !KNOWN.contains(&name) && name != "OfType" {
             return Ok(None);
@@ -1487,7 +1551,9 @@ impl<'e> Eval<'e> {
                 let at = whole(number)?;
                 return match items.into_iter().nth(at) {
                     Some(item) => Ok(Some(item)),
-                    None if name == "ElementAt" => bail!("System.ArgumentOutOfRangeException: outside the collection"),
+                    None if name == "ElementAt" => {
+                        bail!("System.ArgumentOutOfRangeException: outside the collection")
+                    }
                     None => self.engine.default_of(&of).map(Some),
                 };
             }
@@ -1609,7 +1675,9 @@ impl<'e> Eval<'e> {
                 let items = items.into_iter().filter(|item| self.is(item, ty)).collect();
                 return self.engine.array_of(ty, items).map(Some);
             }
-            "Cast" => return self.engine.array_of(types.first().context("a type is needed")?, items).map(Some),
+            "Cast" => {
+                return self.engine.array_of(types.first().context("a type is needed")?, items).map(Some);
+            }
             _ => items,
         };
         let array = self.engine.array_of(&of, result)?;
@@ -1880,7 +1948,9 @@ impl<'e> Eval<'e> {
         }
         methods.retain(|method| method.signature.is_static);
         let wanted: Vec<Option<&Val>> = args.iter().map(Some).collect();
-        let Some(choice) = self.engine.choose(&methods, &wanted, &[]) else { return Ok(None) };
+        let Some(choice) = self.engine.choose(&methods, &wanted, &[]) else {
+            return Ok(None);
+        };
         let ready = self.engine.arrange(&choice, &args)?;
         self.engine.call(&choice.method, &[], &ready).map(Some)
     }
@@ -1938,7 +2008,9 @@ impl<'e> Eval<'e> {
                         _ => Val::new(ty, Kind::Bits(bits)),
                     });
                 }
-                (Ty::Pointer(_), _) | (_, Ty::Pointer(_)) if equality => return Ok(Val::bool((a == b) == (op == "=="))),
+                (Ty::Pointer(_), _) | (_, Ty::Pointer(_)) if equality => {
+                    return Ok(Val::bool((a == b) == (op == "==")));
+                }
                 _ => {}
             }
         }

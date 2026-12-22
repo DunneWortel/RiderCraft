@@ -368,7 +368,9 @@ impl Metadata {
 
     /// A cell that refers to one of several tables, as a token.
     pub fn coded(&self, table: u8, row: u32, column: usize) -> u32 {
-        let Coded(coded) = columns(table)[column] else { return 0 };
+        let Coded(coded) = columns(table)[column] else {
+            return 0;
+        };
         let value = self.cell(table, row, column);
         let to = coded.tables.get(value as usize & ((1 << coded.bits) - 1));
         to.filter(|t| **t != NONE).map_or(0, |to| token(*to, value >> coded.bits))
@@ -399,7 +401,9 @@ impl Metadata {
     pub fn guid(&self, table: u8, row: u32, column: usize) -> [u8; 16] {
         let at = self.cell(table, row, column) as usize;
         let heap = &self.data[self.guids.clone()];
-        at.checked_sub(1).and_then(|at| heap.get(at * 16..at * 16 + 16)).map_or([0; 16], |guid| guid.try_into().unwrap())
+        at.checked_sub(1)
+            .and_then(|at| heap.get(at * 16..at * 16 + 16))
+            .map_or([0; 16], |guid| guid.try_into().unwrap())
     }
 
     /// Text of a `ldstr` instruction.
@@ -644,7 +648,11 @@ impl Metadata {
 pub enum Sig {
     /// An element type that stands for itself, from `void` to `object`.
     Prim(u8),
-    Named { token: u32, value: bool, args: Vec<Sig> },
+    Named {
+        token: u32,
+        value: bool,
+        args: Vec<Sig>,
+    },
     /// Rank 0 is an array with one dimension that starts at 0.
     Array(Box<Sig>, u32),
     Ref(Box<Sig>),
@@ -785,7 +793,9 @@ impl<'a> Image<'a> {
 
     pub fn symbols(&self) -> Symbols {
         let mut symbols = Symbols::default();
-        let Some((address, size)) = self.directories.get(6).copied() else { return symbols };
+        let Some((address, size)) = self.directories.get(6).copied() else {
+            return symbols;
+        };
         let mut entries = Reader(self.at(address));
         for _ in 0..size / 28 {
             entries.bytes(4);
@@ -796,7 +806,9 @@ impl<'a> Image<'a> {
                 true => self.at(address),
                 false => self.data.get(raw as usize..).unwrap_or_default(),
             };
-            let Some(data) = data.get(..size) else { continue };
+            let Some(data) = data.get(..size) else {
+                continue;
+            };
             let mut reader = Reader(data);
             match (kind, reader.u32()) {
                 (2, 0x5344_5352) => {

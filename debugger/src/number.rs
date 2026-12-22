@@ -89,7 +89,13 @@ pub fn meet(a: u8, b: u8) -> u8 {
         _ if has(I8) => I8,
         _ if has(UINTPTR) => UINTPTR,
         _ if has(INTPTR) => INTPTR,
-        _ if has(U4) => if signed(a) || signed(b) { I8 } else { U4 },
+        _ if has(U4) => {
+            if signed(a) || signed(b) {
+                I8
+            } else {
+                U4
+            }
+        }
         _ => I4,
     }
 }
@@ -148,12 +154,15 @@ pub fn shift(op: &str, kind: u8, value: u64, by: u64) -> u64 {
     let wide = !matches!(kind, I4 | U4);
     let by = by as u32 & if wide { 63 } else { 31 };
     let whole = as_integer(kind, value);
-    from_integer(kind, match op {
-        "<<" => whole << by,
-        ">>>" if wide => (value >> by) as i128,
-        ">>>" => (value as u32 >> by) as i128,
-        _ => whole >> by,
-    })
+    from_integer(
+        kind,
+        match op {
+            "<<" => whole << by,
+            ">>>" if wide => (value >> by) as i128,
+            ">>>" => (value as u32 >> by) as i128,
+            _ => whole >> by,
+        },
+    )
 }
 
 /// A whole or real literal: its kind and value. `m` is not for here.
