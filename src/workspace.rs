@@ -39,8 +39,11 @@ use crate::{
     solution::{self, Node, Project, Scan},
 };
 
+mod code;
 #[cfg(test)]
 mod tests;
+
+use code::{FindUsages, FormatFile, Rename, Usages};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
@@ -71,6 +74,10 @@ pub fn bind_keys(cx: &mut App) {
     let editor = Some("Input && mode == editor");
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
+        KeyBinding::new("shift-f12", FindUsages, editor),
+        KeyBinding::new("f2", Rename, editor),
+        KeyBinding::new("ctrl-r ctrl-r", Rename, editor),
+        KeyBinding::new("ctrl-k ctrl-d", FormatFile, editor),
         KeyBinding::new("ctrl-space", ShowCompletions, editor),
         KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
     ]);
@@ -118,6 +125,7 @@ impl Document {
 enum Panel {
     Output,
     Problems,
+    Usages,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,6 +163,7 @@ pub struct Workspace {
     built: Vec<Problem>,
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     seen: HashSet<(PathBuf, u32, u32, String)>,
+    usages: Option<Rc<Usages>>,
     job: Option<(Task, Job)>,
     stopped: bool,
     status: SharedString,
@@ -162,6 +171,8 @@ pub struct Workspace {
     server_status: SharedString,
     _server: gpui_kit::Task<()>,
     _refresh: gpui_kit::Task<()>,
+    /// The last question about usages, a rename or formatting.
+    _code: gpui_kit::Task<()>,
     _activation: Subscription,
 }
 
@@ -189,6 +200,7 @@ impl Workspace {
             built: Vec::new(),
             checked: BTreeMap::new(),
             seen: HashSet::new(),
+            usages: None,
             job: None,
             stopped: false,
             status: "Ready".into(),
@@ -196,6 +208,7 @@ impl Workspace {
             server_status: SharedString::default(),
             _server: gpui_kit::Task::ready(()),
             _refresh: gpui_kit::Task::ready(()),
+            _code: gpui_kit::Task::ready(()),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh(window, cx);
@@ -1029,7 +1042,14 @@ impl Workspace {
                                 Editor::new(&document.editor)
                                     .h_full()
                                     .bordered(false)
-                                    .readonly(document.generated()),
+                                    .readonly(document.generated())
+                                    .when(document.buffer.is_some(), |editor| {
+                                        let state = document.editor.clone();
+                                        let readonly = document.generated();
+                                        editor.context_menu(move |menu, _, cx| {
+                                            code::menu(menu, &state, readonly, cx)
+                                        })
+                                    }),
                             ),
                     ),
                 None => area
@@ -1057,6 +1077,48 @@ impl Workspace {
                 })
                 .track_scroll(&self.output_scroll)
                 .font_family(cx.theme().mono_font_family.clone())
+            }
+            Panel::Usages => {
+                let found = self.usages.clone();
+                let this = cx.entity();
+                let count = found.as_ref().map_or(0, |found| found.list.len());
+                uniform_list("usages", count, move |range, _, cx| {
+                    let list = found.as_ref().map(|found| &found.list[range.clone()]).unwrap_or_default();
+                    let style = HighlightStyle {
+                        color: Some(cx.theme().primary),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    };
+                    let row = |(i, usage): (usize, &code::Usage)| {
+                        let (path, at, this) = (usage.path.clone(), usage.at, this.clone());
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        let place = format!("{file}:{}", at.line + 1);
+                        let line = StyledText::new(usage.line.clone())
+                            .with_highlights([(usage.hit.clone(), style)]);
+                        div()
+                            .id(i)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|row| row.bg(cx.theme().list_hover))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(180.))
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(place),
+                            )
+                            .child(div().font_family(cx.theme().mono_font_family.clone()).child(line))
+                            .on_click(move |_, window, cx| {
+                                this.update(cx, |this, cx| this.open_file(&path, Some(at), window, cx))
+                            })
+                    };
+                    range.clone().zip(list).map(row).collect()
+                })
             }
             Panel::Problems => {
                 let problems = self.problems.clone();
@@ -1098,6 +1160,7 @@ impl Workspace {
                 })
             }
         };
+        let list = list.flex_1().min_h_0().text_sm();
         card(cx)
             .child(
                 div()
@@ -1109,9 +1172,13 @@ impl Workspace {
                         "show-problems",
                         format!("Problems {}", self.problems.len()),
                         Panel::Problems,
-                    )),
+                    ))
+                    .children(self.usages.as_ref().map(|found| {
+                        let label = format!("Usages of {} {}", found.name, found.list.len());
+                        tab("show-usages", label, Panel::Usages)
+                    })),
             )
-            .child(list.flex_1().min_h_0().text_sm())
+            .child(list)
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1191,6 +1258,9 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::format_file))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))

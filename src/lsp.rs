@@ -179,6 +179,25 @@ impl Client {
     }
 }
 
+/// For tests that take the server's place.
+#[cfg(test)]
+impl Client {
+    pub fn fake() -> (Self, mpsc::Receiver<Value>) {
+        let (out, sent) = mpsc::channel();
+        let inner = Inner {
+            out,
+            waiting: Mutex::new(Some(HashMap::new())),
+            next: AtomicI64::new(1),
+            capabilities: OnceLock::new(),
+        };
+        (Self(Arc::new(inner)), sent)
+    }
+
+    pub fn answer(&self, id: &Value, result: Value) {
+        receive(json!({ "id": id, "result": result }), &Arc::downgrade(&self.0), &unbounded().0);
+    }
+}
+
 fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>) {
     let Some(inner) = inner.upgrade() else { return };
     let Some(method) = message["method"].as_str() else {
@@ -317,7 +336,7 @@ mod tests {
     /// Needs .NET and the installed server: `cargo test -- --ignored`.
     #[test]
     #[ignore]
-    fn finds_symbols_in_a_real_project() {
+    fn answers_about_a_real_project() {
         let dir = std::env::temp_dir().join(format!("ridercraft-lsp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.join("App.csproj");
@@ -326,7 +345,10 @@ mod tests {
         std::fs::write(&project, text).unwrap();
         let code = "namespace N;\nclass Greeter { public string GreetAll(int x) => \"\"; int count; int Size { get; } }\nenum Color { Red }\n";
         std::fs::write(dir.join("Greeter.cs"), code).unwrap();
+        let using = "namespace N;\nclass Use {Greeter  g = new Greeter(); }\n";
+        std::fs::write(dir.join("Use.cs"), using).unwrap();
         futures::executor::block_on(async {
+            use crate::csharp::{self, Buffer};
             use futures::StreamExt as _;
             let server = installed().expect("the server is installed");
             let (client, mut events) = Client::start(&server, &project).await.unwrap();
@@ -337,6 +359,32 @@ mod tests {
             assert_eq!(names, ["Greeter", "GreetAll"]);
             assert_eq!(found[1].path, dir.join("Greeter.cs"));
             assert_eq!(found[1].at, Some(lsp_types::Position::new(1, 30)));
+
+            // `Greeter` is declared in one file and used in this one.
+            let path = dir.join("Use.cs");
+            let text = ropey::Rope::from_str(using);
+            let buffer = Buffer::open(client, uri(&path).unwrap(), &text);
+            let at = using.find("Greeter").unwrap();
+            let used = buffer.usages(&text, at).await.unwrap();
+            assert_eq!(used.len(), 2);
+            assert!(used.iter().all(|place| super::path(place.uri.as_str()).as_ref() == Some(&path)));
+            assert_eq!(buffer.rename_target(&text, at).await.unwrap(), Some(at..at + 7));
+            assert_eq!(buffer.rename_target(&text, 0).await.unwrap(), None);
+            assert!(buffer.rename(&text, at, "1 bad").await.unwrap().is_none());
+
+            let files = buffer.rename(&text, at, "Greeters").await.unwrap().unwrap();
+            let after = |name: &str, text: &str| {
+                let (_, edits) = files.iter().find(|(path, _)| *path == dir.join(name)).unwrap();
+                csharp::apply(text, &csharp::changes(&ropey::Rope::from_str(text), edits).unwrap())
+            };
+            assert_eq!(files.len(), 2);
+            assert_eq!(after("Greeter.cs", code), code.replace("Greeter ", "Greeters "));
+            assert_eq!(after("Use.cs", using), using.replace("Greeter", "Greeters"));
+
+            let edits = buffer.format(&text).await.unwrap();
+            let neat = csharp::apply(using, &csharp::changes(&text, &edits).unwrap());
+            // The server also wants an empty line below the namespace.
+            assert_eq!(neat, "namespace N;\n\nclass Use { Greeter g = new Greeter(); }\n");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

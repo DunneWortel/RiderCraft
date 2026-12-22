@@ -18,7 +18,16 @@ Completion, hover, go to definition (F12) and live errors in C# come from Micros
 with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
 your own copy.
 
-Ctrl+T searches everywhere: types, members and files.
+| Shortcut | |
+| --- | --- |
+| Ctrl+T | Search everywhere: types, members and files |
+| F12 | Go to definition |
+| Shift+F12 | Find usages |
+| F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
+| Ctrl+K, Ctrl+D | Format the file |
+
+The right-click menu has the last three too. Undo takes a rename back only in open files, and
+nothing warns about a new name that is already taken.
 
 `cargo test` opens no windows. `cargo test -- --include-ignored` also tests against the real
 language server, which has to be installed.

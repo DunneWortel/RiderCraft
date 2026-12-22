@@ -6,11 +6,13 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use futures::future::join_all;
 use gpui_kit::component::input::{
     CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
@@ -25,7 +27,7 @@ use lsp_types::{
 use ropey::Rope;
 use serde_json::{Value, json};
 
-use crate::lsp::Client;
+use crate::lsp::{self, Client};
 
 const MAX_COMPLETIONS: usize = 100;
 
@@ -96,9 +98,67 @@ impl Buffer {
         }
     }
 
+    /// Where a symbol is used, without its declaration.
+    pub fn usages(&self, text: &Rope, offset: usize) -> impl Future<Output = Result<Vec<Location>>> + use<> {
+        let params = json!({
+            "position": to_utf16(text, offset),
+            "context": { "includeDeclaration": false },
+        });
+        let answer = self.ask("textDocument/references", text, params);
+        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+    }
+
+    /// The bytes of the name at `offset`, if it can be renamed.
+    pub fn rename_target(
+        &self,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Option<Range<usize>>>> + use<> {
+        let answer = self.ask_at("textDocument/prepareRename", text, offset);
+        let text = text.clone();
+        async move {
+            let range: Option<lsp_types::Range> = serde_json::from_value(answer.await?)?;
+            range.map(|range| to_bytes(&text, range)).transpose()
+        }
+    }
+
+    /// The edits to each file, or `None` if the server refuses the name.
+    pub fn rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Vec<(PathBuf, Vec<TextEdit>)>>>> + use<> {
+        let params = json!({ "position": to_utf16(text, offset), "newName": name });
+        let answer = self.ask("textDocument/rename", text, params);
+        async move {
+            let answer = answer.await?;
+            if answer.is_null() {
+                return Ok(None);
+            }
+            // One file can come more than once, as a part of several projects.
+            let mut files = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
+            for change in answer["documentChanges"].as_array().context("an answer without changes")? {
+                let uri = change["textDocument"]["uri"].as_str().context("a change without a file")?;
+                let path = lsp::path(uri).with_context(|| format!("{uri} is not a file"))?;
+                let edits: Vec<TextEdit> = serde_json::from_value(change["edits"].clone())?;
+                files.entry(path).or_default().extend(edits);
+            }
+            files.retain(|_, edits| !edits.is_empty());
+            Ok(Some(files.into_iter().collect()))
+        }
+    }
+
+    pub fn format(&self, text: &Rope) -> impl Future<Output = Result<Vec<TextEdit>>> + use<> {
+        // An .editorconfig wins over these.
+        let options = json!({ "options": { "tabSize": 4, "insertSpaces": true } });
+        let answer = self.ask("textDocument/formatting", text, options);
+        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+    }
+
     /// Every request sends the text it is about first: the editor asks before
     /// it announces a change.
-    fn sync(&self, text: &Rope) {
+    pub fn sync(&self, text: &Rope) {
         if !self.open.get() || *self.sent.borrow() == *text {
             return;
         }
@@ -447,6 +507,96 @@ pub fn visible(mut diagnostic: Diagnostic) -> Diagnostic {
     diagnostic
 }
 
+/// Bytes of a text and what replaces them.
+pub type Change = (Range<usize>, String);
+
+fn to_bytes(text: &Rope, range: lsp_types::Range) -> Result<Range<usize>> {
+    ensure!((range.end.line as usize) < text.lines_len(), "the server sees another version of the file");
+    let at = |at| text.position_to_offset(&from_utf16(text, at));
+    let range = at(range.start)..at(range.end);
+    ensure!(range.start <= range.end, "a range that ends before it starts");
+    Ok(range)
+}
+
+/// Reads the server's edits, in the order of the text.
+pub fn changes(text: &Rope, edits: &[TextEdit]) -> Result<Vec<Change>> {
+    // C# also ends lines at these, the editor does not: every line number
+    // after one would be off.
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let odd = matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}') || c == '\r' && chars.peek() != Some(&'\n');
+        ensure!(!odd, "the file has unusual line endings");
+    }
+    let mut changes = Vec::with_capacity(edits.len());
+    for edit in edits {
+        changes.push((to_bytes(text, edit.range)?, edit.new_text.replace("\r\n", "\n")));
+    }
+    changes.sort_by_key(|(range, _)| (range.start, range.end));
+    // A file that several projects share can get the same edit from each.
+    changes.dedup();
+    let apart = changes.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start);
+    ensure!(apart, "the server's edits overlap");
+    Ok(changes)
+}
+
+pub fn apply(text: &str, changes: &[Change]) -> String {
+    let (mut out, mut from) = (String::with_capacity(text.len()), 0);
+    for (range, new) in changes {
+        out.push_str(&text[from..range.start]);
+        out.push_str(new);
+        from = range.end;
+    }
+    out + &text[from..]
+}
+
+/// Where the text at `offset` ends up.
+pub fn moved(changes: &[Change], offset: usize) -> usize {
+    let mut now = offset;
+    for (range, new) in changes.iter().rev() {
+        if range.end <= offset {
+            now = now - range.len() + new.len();
+        } else if range.start < offset {
+            // Inside of what is replaced.
+            now = range.start + floor(new, offset - range.start);
+        }
+    }
+    now
+}
+
+fn floor(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len())).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0)
+}
+
+/// The same with the editor's positions.
+pub fn to_editor(text: &Rope, changes: &[Change]) -> Vec<TextEdit> {
+    let at = |offset| text.offset_to_position(offset);
+    let edit = |(range, new): &Change| {
+        TextEdit::new(lsp_types::Range::new(at(range.start), at(range.end)), new.clone())
+    };
+    changes.iter().map(edit).collect()
+}
+
+/// The name that `offset` touches.
+pub fn name_at(text: &Rope, offset: usize) -> String {
+    let before: Vec<char> =
+        text.slice(..offset).chars_at(offset).reversed().take_while(|c| is_word(*c)).collect();
+    before.into_iter().rev().chain(text.slice(offset..).chars().take_while(|c| is_word(*c))).collect()
+}
+
+/// The line where `range` starts, without the space around it, and the bytes
+/// of it that are in the range.
+pub fn line_of(text: &Rope, range: lsp_types::Range) -> (String, Range<usize>) {
+    let line = text.slice_line(range.start.line as usize);
+    let byte = |column: u32| line.utf16_to_byte_idx((column as usize).min(line.len_utf16()));
+    let start = byte(range.start.character);
+    let end = if range.end.line == range.start.line { byte(range.end.character) } else { line.len() };
+    let line = line.to_string();
+    let shown = line.trim();
+    let cut = line.len() - line.trim_start().len();
+    let inside = |at: usize| at.saturating_sub(cut).min(shown.len());
+    (shown.to_string(), inside(start)..inside(end))
+}
+
 fn range_from_utf16(text: &Rope, range: lsp_types::Range) -> lsp_types::Range {
     lsp_types::Range { start: from_utf16(text, range.start), end: from_utf16(text, range.end) }
 }
@@ -476,5 +626,53 @@ mod tests {
         assert_eq!(to_utf16(&text, 6), Position::new(1, 2));
         assert_eq!(from_utf16(&text, Position::new(1, 2)), Position::new(1, 1));
         assert_eq!(from_utf16(&text, Position::new(1, 99)), Position::new(1, 2));
+    }
+
+    fn edit(line: u32, from: u32, to: u32, new: &str) -> TextEdit {
+        TextEdit::new(lsp_types::Range::new(Position::new(line, from), Position::new(line, to)), new.into())
+    }
+
+    #[test]
+    fn edits_apply_in_any_order() {
+        let text = "var 😀 = old;\nold.old();\n";
+        let rope = Rope::from_str(text);
+        // As the server may send them: unsorted, and twice for a shared file.
+        let edits = [edit(1, 4, 7, "newer"), edit(0, 9, 12, "newer"), edit(1, 0, 3, "newer"), edit(0, 9, 12, "newer")];
+        let found = changes(&rope, &edits).unwrap();
+        let after = "var 😀 = newer;\nnewer.newer();\n";
+        assert_eq!(apply(text, &found), after);
+        // The cursor stays in front of the same letter.
+        for mark in ["var", "= ", ";\n", "();"] {
+            assert_eq!(moved(&found, text.find(mark).unwrap()), after.find(mark).unwrap(), "{mark}");
+        }
+        assert_eq!(moved(&found, text.find("ld;").unwrap()), after.find("ewer;").unwrap());
+    }
+
+    #[test]
+    fn an_insertion_sent_twice_counts_once() {
+        // The server sends only what differs: `Color` to `Colors` adds an s.
+        let text = "Color a;";
+        let found = changes(&Rope::from_str(text), &[edit(0, 5, 5, "s"), edit(0, 5, 5, "s")]).unwrap();
+        assert_eq!(apply(text, &found), "Colors a;");
+    }
+
+    #[test]
+    fn edits_that_do_not_fit_are_refused() {
+        let text = Rope::from_str("one\ntwo");
+        assert!(changes(&text, &[edit(2, 0, 1, "x")]).is_err());
+        assert!(changes(&text, &[edit(0, 0, 2, "x"), edit(0, 1, 3, "y")]).is_err());
+        assert!(changes(&Rope::from_str("a\rb\n"), &[edit(0, 0, 1, "x")]).is_err());
+        assert!(changes(&Rope::from_str("a\r\nb"), &[edit(1, 0, 1, "x")]).is_ok());
+    }
+
+    #[test]
+    fn names_and_lines_around_a_place() {
+        let text = Rope::from_str("a\n\t😀 Greet(x);  \n");
+        let at = text.to_string().find("eet").unwrap();
+        assert_eq!(name_at(&text, at), "Greet");
+        assert_eq!(name_at(&text, at + 3), "Greet");
+        assert_eq!(name_at(&text, 2), "");
+        let (line, hit) = line_of(&text, edit(1, 4, 9, "").range);
+        assert_eq!((line.as_str(), &line[hit]), ("😀 Greet(x);", "Greet"));
     }
 }

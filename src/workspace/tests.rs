@@ -9,7 +9,10 @@ use futures::FutureExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AppContext as _, Entity, SharedString, TestAppContext, VisualTestContext};
 
-use super::Workspace;
+use serde_json::{Value, json};
+
+use super::{Panel, Workspace};
+use crate::lsp::{self, Client};
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
@@ -200,4 +203,155 @@ fn search_opens_the_file_you_choose(cx: &mut TestAppContext) {
     cx.simulate_input("x");
     assert_eq!(text(&this, cx), "xclass UserStore;\n");
     this.read_with(cx, |this, _| assert!(!this.documents[0].dirty));
+}
+
+/// The language server, played by the test.
+struct Server(Client, std::sync::mpsc::Receiver<Value>);
+
+impl Server {
+    fn connect(this: &Entity<Workspace>, cx: &mut VisualTestContext) -> Self {
+        let (client, sent) = Client::fake();
+        this.update(cx, |this, cx| {
+            this.server = Some(client.clone());
+            (0..this.documents.len()).for_each(|index| this.connect(index, cx));
+        });
+        Self(client, sent)
+    }
+
+    /// Answers the question that was just asked with `method`.
+    fn answer(&self, method: &str, result: Value, cx: &mut VisualTestContext) -> Value {
+        cx.run_until_parked();
+        let asked = self.1.try_iter().filter(|message| message["method"] == method).last();
+        let asked = asked.unwrap_or_else(|| panic!("nobody asked for {method}"));
+        self.0.answer(&asked["id"], result);
+        cx.run_until_parked();
+        asked["params"].clone()
+    }
+}
+
+fn range(line: u32, from: u32, to: u32) -> Value {
+    json!({ "start": { "line": line, "character": from }, "end": { "line": line, "character": to } })
+}
+
+fn status(this: &Entity<Workspace>, cx: &VisualTestContext) -> String {
+    this.read_with(cx, |this, _| this.status.to_string())
+}
+
+/// `one` is renamed to `first` in Program.cs, which is open, and `User` in
+/// User.cs, which is not.
+fn rename_answer(sample: &Sample) -> Value {
+    let change = |name, range, new| {
+        json!({ "textDocument": { "uri": lsp::uri(&sample.path(name)).unwrap() },
+            "edits": [{ "range": range, "newText": new }] })
+    };
+    json!({ "documentChanges": [
+        change("App/Program.cs", range(0, 0, 3), "first"),
+        change("App/Models/User.cs", range(1, 6, 10), "first"),
+    ] })
+}
+
+#[gpui_kit::test]
+fn renaming_changes_open_and_closed_files(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Models/User.cs", "\r\nclass User;\r\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+
+    cx.simulate_keystrokes("f2");
+    server.answer("textDocument/prepareRename", range(0, 0, 3), cx);
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    // The old name is selected, so typing replaces it.
+    cx.simulate_input("first");
+    cx.simulate_keystrokes("enter");
+    let asked = server.answer("textDocument/rename", rename_answer(&sample), cx);
+
+    assert_eq!(asked["newName"], "first");
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(status(&this, cx), "Renamed one to first in 2 files");
+    assert_eq!(text(&this, cx), "first\ntwo\nthree\n");
+    assert!(!dirty(&this, cx));
+    assert_eq!(sample.read("App/Program.cs"), "first\ntwo\nthree\n");
+    assert_eq!(sample.read("App/Models/User.cs"), "\r\nclass first;\r\n");
+
+    cx.simulate_keystrokes("secondary-z");
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
+    assert!(dirty(&this, cx));
+}
+
+#[gpui_kit::test]
+fn renaming_leaves_unsaved_text_unsaved(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    cx.simulate_keystrokes("ctrl-end");
+    cx.simulate_input("mine");
+    cx.simulate_keystrokes("ctrl-home f2");
+    server.answer("textDocument/prepareRename", range(0, 0, 3), cx);
+    cx.simulate_input("first");
+    cx.simulate_keystrokes("enter");
+    server.answer("textDocument/rename", rename_answer(&sample), cx);
+
+    assert_eq!(text(&this, cx), "first\ntwo\nthree\nmine");
+    assert!(dirty(&this, cx));
+    assert_eq!(sample.read("App/Program.cs"), "one\ntwo\nthree\n");
+}
+
+#[gpui_kit::test]
+fn renaming_stops_if_a_file_changes_meanwhile(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    cx.simulate_keystrokes("f2");
+    server.answer("textDocument/prepareRename", range(0, 0, 3), cx);
+    cx.simulate_input("first");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("x");
+    server.answer("textDocument/rename", rename_answer(&sample), cx);
+
+    assert_eq!(status(&this, cx), "Nothing was renamed: a file changed in the meantime");
+    assert_eq!(text(&this, cx), "xone\ntwo\nthree\n");
+    assert_eq!(sample.read("App/Models/User.cs"), "class User;\n");
+}
+
+#[gpui_kit::test]
+fn usages_are_listed_with_their_lines(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    cx.simulate_input("  ");
+    cx.simulate_keystrokes("shift-f12");
+    let place = |name, range| json!({ "uri": lsp::uri(&sample.path(name)).unwrap(), "range": range });
+    let user = place("App/Models/User.cs", range(0, 6, 10));
+    let found = json!([place("App/Program.cs", range(0, 2, 5)), user, user]);
+    server.answer("textDocument/references", found, cx);
+
+    assert_eq!(status(&this, cx), "2 usages of one");
+    this.read_with(cx, |this, _| {
+        assert!(this.panel == Some(Panel::Usages));
+        let list = &this.usages.as_ref().unwrap().list;
+        let shown: Vec<_> = list.iter().map(|u| (&*u.line, &u.line[u.hit.clone()])).collect();
+        assert_eq!(shown, [("class User;", "User"), ("one", "one")]);
+    });
+}
+
+#[gpui_kit::test]
+fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    cx.simulate_keystrokes("ctrl-k ctrl-d");
+    let edits = json!([
+        { "range": range(0, 0, 0), "newText": "    " },
+        { "range": range(1, 3, 3), "newText": "\r\n" },
+    ]);
+    server.answer("textDocument/formatting", edits, cx);
+    assert_eq!(text(&this, cx), "    one\ntwo\n\nthree\n");
+    assert!(dirty(&this, cx));
+    cx.simulate_keystrokes("secondary-z");
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
 }
