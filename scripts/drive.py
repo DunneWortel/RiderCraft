@@ -5,7 +5,8 @@
 """Drives a running RiderCraft window without touching the real mouse.
 
 uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
-    | dclick X Y | rclick X Y | key NAME | key ctrl+shift+f | wait SECONDS
+    | dclick X Y | rclick X Y | wheel X Y NOTCHES | wheel X Y ctrl+NOTCHES
+    | key NAME | key ctrl+shift+f | wait SECONDS
     | size W H | window TITLE | menu ITEM | dialog BUTTON
     | activate | close   (chainable)
 `window` picks another program, such as Rider's window for a comparison.
@@ -14,7 +15,7 @@ uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
 Coordinates are pixels in the screenshot; key names are those in KEYS.
 """
 
-import ctypes, sys, time
+import contextlib, ctypes, sys, time
 from ctypes import wintypes as w
 
 from PIL import Image
@@ -40,7 +41,7 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 title = "RiderCraft"
 KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28,
-        "break": 0x03, **{f"f{n}": 0x6F + n for n in range(1, 13)}, "space": 0x20, "\\": 0xDC}
+        "break": 0x03, **{f"f{n}": 0x6F + n for n in range(1, 13)}, "space": 0x20, "\\": 0xDC, "=": 0xBB, "-": 0xBD}
 MODIFIERS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12}
 
 
@@ -124,12 +125,31 @@ def mouse(hwnd, x, y, *messages):
 
 
 def chord(hwnd, keys):
-    """Presses `ctrl+x`. The modifiers are set for the window's thread alone."""
+    """Presses `ctrl+x`."""
     *held, key = keys.split("+")
     key = KEYS.get(key) or ord(key.upper())
-    held = [MODIFIERS[name] for name in held]
+    with holding(hwnd, held):
+        press(hwnd, key, "alt" in held and "ctrl" not in held)
+
+
+def wheel(hwnd, x, y, notches):
+    """Turns the wheel, away from the user if positive."""
+    *held, notches = notches.split("+")
+    at = w.POINT(x, y)
+    u.ClientToScreen(hwnd, ctypes.byref(at))
+    mouse(hwnd, x, y, (0x200, 0))
+    with holding(hwnd, held):
+        keys = (int(notches) * 120 & 0xFFFF) << 16 | (8 if held else 0)
+        u.PostMessageW(hwnd, 0x20A, keys, (at.y & 0xFFFF) << 16 | at.x & 0xFFFF)
+
+
+@contextlib.contextmanager
+def holding(hwnd, names):
+    """Holds modifiers, for the window's thread alone."""
+    held = [MODIFIERS[name] for name in names]
     if not held:
-        return press(hwnd, key)
+        yield
+        return
     us, them = ctypes.WinDLL("kernel32").GetCurrentThreadId(), u.GetWindowThreadProcessId(hwnd, None)
     if not u.AttachThreadInput(us, them, True):
         sys.exit("could not set the modifier keys")
@@ -138,8 +158,7 @@ def chord(hwnd, keys):
         for code in held:
             state[code] = 0x80
         u.SetKeyboardState(state)
-        system = 0x12 in held and 0x11 not in held
-        press(hwnd, key, system)
+        yield
         time.sleep(0.15)
     finally:
         u.SetKeyboardState((ctypes.c_ubyte * 256)())
@@ -184,6 +203,8 @@ for verb in args:
         menu(next(args))
     elif verb == "dialog":
         dialog(next(args))
+    elif verb == "wheel":
+        wheel(find(), int(next(args)), int(next(args)), next(args))
     elif verb == "move":
         mouse(find(), int(next(args)), int(next(args)), (0x200, 0))
     elif verb == "key":
