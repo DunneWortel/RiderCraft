@@ -960,7 +960,9 @@ impl DirectWriteState {
             )?;
         }
 
-        // The output buffer expects RGBA data, so pad the alpha channel with zeros.
+        // D3D11 samples the buffer as RGBA, the wgpu atlas takes BGRA like
+        // every other color tile. The alpha channel is padded with zeros.
+        let (red, blue) = if cfg!(feature = "vulkan") { (2, 0) } else { (0, 2) };
         for pixel_ix in (0..pixel_count).rev() {
             let src = pixel_ix * 3;
             let dst = pixel_ix * 4;
@@ -970,9 +972,9 @@ impl DirectWriteState {
                 bitmap_data[dst + 2],
                 bitmap_data[dst + 3],
             ) = (
-                bitmap_data[src],
+                bitmap_data[src + red],
                 bitmap_data[src + 1],
-                bitmap_data[src + 2],
+                bitmap_data[src + blue],
                 0,
             );
         }
