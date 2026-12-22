@@ -12,6 +12,7 @@ mod il;
 mod metadata;
 mod model;
 mod names;
+mod nearby;
 mod number;
 mod pdb;
 mod reload;
@@ -24,6 +25,7 @@ mod units;
 mod values;
 mod waiters;
 
+pub use nearby::names;
 use serde_json::Value;
 
 /// Everything the engine waits for comes through one queue.
@@ -47,4 +49,9 @@ pub fn serve() {
         log::warn!("{error:#}");
     }
     dap::serve();
+}
+
+/// Whether this can be a breakpoint's hit count: `5`, `>= 5`, `% 5`.
+pub fn is_hit_count(text: &str) -> bool {
+    engine::HitRule::parse(text).is_ok()
 }

@@ -13,13 +13,13 @@ use gpui_kit::component::input::{InputEdit, LineDecoration, LineDecorationProvid
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::look;
+use crate::{debug::Rule, look};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Breakpoint {
     /// 0-based.
     pub row: usize,
-    pub condition: Option<String>,
+    pub rule: Rule,
     /// What the debugger calls it, and whether it found code there.
     pub id: i64,
     pub bound: bool,
@@ -42,21 +42,21 @@ impl Marks {
         let points = self.files.entry(path.to_path_buf()).or_default();
         match points.iter().position(|point| point.row == row) {
             Some(index) => drop(points.remove(index)),
-            None => self.set(path, row, None),
+            None => self.set(path, row, Rule::default()),
         }
         self.files.retain(|_, points| !points.is_empty());
     }
 
-    /// Puts a breakpoint there, or changes its condition.
-    pub fn set(&mut self, path: &Path, row: usize, condition: Option<String>) {
+    /// Puts a breakpoint there, or changes what it does.
+    pub fn set(&mut self, path: &Path, row: usize, rule: Rule) {
         let points = self.files.entry(path.to_path_buf()).or_default();
         points.retain(|point| point.row != row);
-        points.push(Breakpoint { row, condition, ..Breakpoint::default() });
+        points.push(Breakpoint { row, rule, ..Breakpoint::default() });
         points.sort_by_key(|point| point.row);
     }
 
-    pub fn condition(&self, path: &Path, row: usize) -> Option<&str> {
-        self.files.get(path)?.iter().find(|point| point.row == row)?.condition.as_deref()
+    pub fn rule(&self, path: &Path, row: usize) -> Option<&Rule> {
+        Some(&self.files.get(path)?.iter().find(|point| point.row == row)?.rule)
     }
 
     /// Moves a file's breakpoints along with an edit. `text` is what it led to.
@@ -83,7 +83,10 @@ impl Marks {
     }
 
     pub fn save(&self) -> Value {
-        let point = |point: &Breakpoint| json!({ "row": point.row, "condition": point.condition });
+        let point = |point: &Breakpoint| {
+            let Rule { condition, hits, log, off } = &point.rule;
+            json!({ "row": point.row, "condition": condition, "hits": hits, "log": log, "off": off })
+        };
         let file = |(path, points): (&PathBuf, &Vec<Breakpoint>)| {
             json!({ "path": path, "points": points.iter().map(point).collect::<Vec<_>>() })
         };
@@ -96,7 +99,10 @@ impl Marks {
             let Some(path) = file["path"].as_str() else { continue };
             for point in file["points"].as_array().into_iter().flatten() {
                 let Some(row) = point["row"].as_u64() else { continue };
-                self.set(Path::new(path), row as usize, point["condition"].as_str().map(Into::into));
+                let text = |name: &str| point[name].as_str().map(Into::into);
+                let off = point["off"] == true;
+                let rule = Rule { condition: text("condition"), hits: text("hits"), log: text("log"), off };
+                self.set(Path::new(path), row as usize, rule);
             }
         }
     }
@@ -142,13 +148,18 @@ impl LineDecorationProvider for Gutter {
             if !rows.contains(&point.row) {
                 continue;
             }
+            let rule = &point.rule;
             let icon = match () {
-                () if marks.live && !point.bound => look::BREAKPOINT_UNBOUND,
-                () if point.condition.is_some() => look::BREAKPOINT_CONDITION,
+                () if rule.off || marks.live && !point.bound => look::BREAKPOINT_UNBOUND,
+                () if *rule != Rule::default() => look::BREAKPOINT_CONDITION,
                 () => look::BREAKPOINT,
             };
-            let mut line = LineDecoration::new(point.row).with_gutter_icon(icon, rgb(look::STOP).into());
-            if at.is_none_or(|(_, row, _)| *row != point.row) {
+            // One that only prints does not stop.
+            let color = if rule.log.is_some() { look::AT } else { look::STOP };
+            let mut line = LineDecoration::new(point.row).with_gutter_icon(icon, rgb(color).into());
+            if !rule.off
+                && rule.log.is_none()
+                && at.is_none_or(|(_, row, _)| *row != point.row) {
                 line = line.with_background(rgb(look::STOP_LINE).into());
             }
             found.push(line);
@@ -177,7 +188,7 @@ mod tests {
 
     use gpui_kit::component::input::{InputEdit, Point, Rope};
 
-    use super::{Marks, moved};
+    use super::{Marks, Rule, moved};
 
     /// Replaces a range of `text` and says where its lines went.
     fn after(text: &str, range: Range<usize>, new: &str) -> Vec<Option<usize>> {
@@ -226,11 +237,12 @@ mod tests {
         marks.toggle(a, 2);
         marks.toggle(b, 1);
         marks.toggle(b, 1);
-        marks.set(a, 4, Some("x > 1".into()));
+        let rule = Rule { condition: Some("x > 1".into()), hits: Some("% 2".into()), log: None, off: true };
+        marks.set(a, 4, rule.clone());
         let mut again = Marks::default();
         again.load(&marks.save());
         assert_eq!(again.files, marks.files);
         assert_eq!(again.files.len(), 1);
-        assert_eq!((again.condition(a, 4), again.condition(a, 2)), (Some("x > 1"), None));
+        assert_eq!((again.rule(a, 4), again.rule(a, 2)), (Some(&rule), Some(&Rule::default())));
     }
 }

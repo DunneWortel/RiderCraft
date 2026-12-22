@@ -973,7 +973,11 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
         this.toggle_at(1, cx);
         this.toggle_at(2, cx);
         this.toggle_at(2, cx);
-        this.debugger.marks.borrow_mut().set(&program, 0, Some("a".into()));
+        this.debugger.marks.borrow_mut().set(
+            &program,
+            0,
+            debug::Rule { condition: Some("a".into()), ..Default::default() },
+        );
     });
     // They follow an edit, in the editor itself too.
     this.update_in(cx, |this, window, cx| {
@@ -1035,6 +1039,24 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     send(stop("step"));
     serve(&client, &sent, &program, cx);
     assert_eq!(values(&this, cx).len(), 4);
+    // To the cursor, where the program stops only once.
+    this.update_in(cx, |this, window, cx| {
+        let editor = this.documents[0].editor.clone();
+        editor.update(cx, |editor, cx| editor.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), window, cx));
+    });
+    cx.simulate_keystrokes("ctrl-f10");
+    assert_eq!(serve(&client, &sent, &program, cx), ["setBreakpoints 2a 3 1", "continue"]);
+    send(stop("breakpoint"));
+    assert!(serve(&client, &sent, &program, cx).contains(&"setBreakpoints 2a 3".into()));
+    cx.simulate_keystrokes("ctrl-shift-f10");
+    assert_eq!(serve(&client, &sent, &program, cx), ["gotoTargets", "goto"]);
+    this.update(cx, |this, cx| {
+        let mut off = this.debugger.marks.borrow().rule(&program, 1).unwrap().clone();
+        off.off = true;
+        this.debugger.marks.borrow_mut().set(&program, 1, off);
+        this.breakpoints_changed(&program, cx);
+    });
+    assert_eq!(serve(&client, &sent, &program, cx), ["setBreakpoints 3"]);
     cx.simulate_keystrokes("f5");
     assert_eq!(serve(&client, &sent, &program, cx), ["continue"]);
     cx.executor().advance_clock(std::time::Duration::from_secs(1));

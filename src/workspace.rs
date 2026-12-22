@@ -53,7 +53,7 @@ use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
 };
 pub(crate) use debug::Paused;
-use debug::{Debugger, StepInto, StepOut, StepOver, ToggleBreakpoint};
+use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use testing::{TestRun, Tests};
 
@@ -64,7 +64,7 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 17] = [
+    let keys: [(&str, Box<dyn Action>); 20] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
@@ -78,6 +78,9 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-f5", Box::new(Run)),
         ("f9", Box::new(ToggleBreakpoint)),
         ("f10", Box::new(StepOver)),
+        ("secondary-f10", Box::new(RunToCursor)),
+        ("secondary-shift-f10", Box::new(JumpToCursor)),
+        ("alt-f10", Box::new(ApplyChanges)),
         ("f11", Box::new(StepInto)),
         ("shift-f11", Box::new(StepOut)),
         ("secondary-shift-t", Box::new(Test)),
@@ -881,6 +884,9 @@ impl Workspace {
         if !self.save_dirty(window, cx) {
             return;
         }
+        if task == Task::Debug {
+            self.debugger.since = Some(std::time::SystemTime::now());
+        }
         let (job, mut events) = match Job::start(&args, &target, &dir) {
             Ok(started) => started,
             Err(error) => return self.set_status(format!("{error:#}"), cx),
@@ -1209,6 +1215,7 @@ impl Workspace {
                         self.with_hint(div(), &document.editor, cx)
                             .flex_1()
                             .min_h_0()
+                            .relative()
                             .capture_any_mouse_down(cx.listener(Self::click_gutter))
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(
@@ -1225,7 +1232,8 @@ impl Workspace {
                                             code::menu(menu, &state, readonly, cx)
                                         })
                                     }),
-                            ),
+                            )
+                            .children(self.render_beside(document, cx)),
                     ),
                 None => area
                     .items_center()
@@ -1461,6 +1469,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Run, w, cx| this.start(Task::Run, w, cx)))
             .on_action(cx.listener(Self::debug))
             .on_action(cx.listener(Self::pause))
+            .on_action(cx.listener(Self::run_to_cursor))
+            .on_action(cx.listener(Self::jump_to_cursor))
+            .on_action(cx.listener(Self::apply_changes))
             .on_action(cx.listener(Self::toggle_breakpoint))
             .on_action(cx.listener(|this, _: &StepOver, _, cx| this.go("next", cx)))
             .on_action(cx.listener(|this, _: &StepInto, _, cx| this.go("stepIn", cx)))

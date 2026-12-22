@@ -13,6 +13,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::SystemTime,
     time::Duration,
 };
 
@@ -44,8 +45,21 @@ pub enum Event {
     Breakpoint { id: i64, verified: bool },
     /// The program ended.
     Exited(i64),
+    /// The program changed where it stands: its frames are to be asked again.
+    Changed,
     /// The debugger itself is gone.
     Ended,
+}
+
+/// What a breakpoint does besides stopping there each time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rule {
+    pub condition: Option<String>,
+    /// Which times it counts: `5`, `>= 5`, `% 5`.
+    pub hits: Option<String>,
+    /// What to print instead of stopping, with C# in braces.
+    pub log: Option<String>,
+    pub off: bool,
 }
 
 /// What to run.
@@ -55,6 +69,8 @@ pub struct Launch {
     pub args: Vec<String>,
     pub dir: PathBuf,
     pub env: Vec<(String, String)>,
+    /// What it was built for: `net10.0`.
+    pub framework: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,7 +144,8 @@ impl Client {
         command.arg(SERVE).env(debugger::SHIM, shim);
         // The program inherits these.
         command.envs(launch.env.iter().map(|(name, value)| (name, value)));
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stderr(if cfg!(debug_assertions) { Stdio::inherit() } else { Stdio::null() });
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -202,18 +219,25 @@ impl Client {
         Ok(())
     }
 
-    /// Replaces a file's breakpoints: 0-based rows and their conditions.
+    /// Replaces a file's breakpoints: 0-based rows and what they do.
     /// Answers with each one's id and whether it is bound to code yet.
     pub fn set_breakpoints(
         &self,
         path: &Path,
-        marks: &[(usize, Option<String>)],
+        marks: &[(usize, Rule)],
     ) -> impl Future<Output = Result<Vec<(i64, bool)>>> + use<> {
         let marks: Vec<Value> = marks
             .iter()
-            .map(|(row, condition)| match condition {
-                Some(condition) => json!({ "line": row + 1, "condition": condition }),
-                None => json!({ "line": row + 1 }),
+            .map(|(row, rule)| {
+                let mut mark = json!({ "line": row + 1 });
+                let parts =
+                    [("condition", &rule.condition), ("hitCondition", &rule.hits), ("logMessage", &rule.log)];
+                for (name, text) in parts {
+                    if let Some(text) = text {
+                        mark[name] = text.as_str().into();
+                    }
+                }
+                mark
             })
             .collect();
         let answer =
@@ -226,10 +250,31 @@ impl Client {
     }
 
     /// Lets the program run once its breakpoints are sent.
-    pub fn begin(&self) {
-        // Exceptions that the program catches are its own business.
-        drop(self.request("setExceptionBreakpoints", json!({ "filters": ["user-unhandled"] })));
+    pub fn begin(&self, all_exceptions: bool) {
+        self.stop_at_exceptions(all_exceptions);
         drop(self.request("configurationDone", json!({})));
+    }
+
+    /// Exceptions that the program catches are its own business, unless `all` count.
+    pub fn stop_at_exceptions(&self, all: bool) {
+        let filters: &[&str] = if all { &["all", "user-unhandled"] } else { &["user-unhandled"] };
+        drop(self.request("setExceptionBreakpoints", json!({ "filters": filters })));
+    }
+
+    /// Makes a stopped thread go on from another line of the same method.
+    pub async fn jump(&self, thread: i64, path: &Path, row: usize) -> Result<()> {
+        let place = json!({ "source": { "path": path }, "line": row + 1 });
+        let found = self.request("gotoTargets", place).await?;
+        let id = number(&found["targets"][0]["id"]);
+        self.request("goto", json!({ "threadId": thread, "targetId": id })).await?;
+        Ok(())
+    }
+
+    /// Gives the running program new code. Answers with how many methods
+    /// changed and how many are new.
+    pub async fn hot_reload(&self, assemblies: &[PathBuf]) -> Result<(i64, i64)> {
+        let answer = self.request("hotReload", json!({ "assemblies": assemblies })).await?;
+        Ok((number(&answer["changed"]), number(&answer["added"])))
     }
 
     /// `continue`, `next`, `stepIn`, `stepOut` or `pause`.
@@ -391,13 +436,15 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
             text: string(&body["text"]),
         },
         "output" => match body["category"].as_str() {
-            Some("stdout" | "stderr") => Event::Output(string(&body["output"])),
+            // The debugger's own are what breakpoints print.
+            Some("stdout" | "stderr" | "console") => Event::Output(string(&body["output"])),
             _ => return log::debug!("debugger: {}", string(&body["output"]).trim_end()),
         },
         "breakpoint" => Event::Breakpoint {
             id: number(&body["breakpoint"]["id"]),
             verified: body["breakpoint"]["verified"] == true,
         },
+        "invalidated" => Event::Changed,
         "exited" => Event::Exited(number(&body["exitCode"])),
         _ => return,
     };
@@ -477,7 +524,7 @@ fn read_target(found: &Value, settings: &Value, project: &Path) -> Result<Launch
     } else {
         command
     };
-    let mut launch = Launch { program, args, dir: project.parent().unwrap_or(project).into(), env: Vec::new() };
+    let mut launch = Launch { program, args, dir: project.parent().unwrap_or(project).into(), env: Vec::new(), framework: string(&found["TargetFramework"]) };
     let dir = string(&found["RunWorkingDirectory"]);
     if !dir.is_empty() {
         launch.dir = launch.dir.join(dir);
@@ -515,6 +562,103 @@ fn split(line: &str) -> Vec<String> {
     }
     args.extend(arg);
     args
+}
+
+// Changing a running program
+
+/// The projects with C# that was saved since then, each after those it uses.
+pub fn edited(projects: &[PathBuf], since: SystemTime) -> Vec<PathBuf> {
+    fn visit(dir: &Path, since: SystemTime, homes: &[&Path]) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+            let (path, name) = (entry.path(), entry.file_name());
+            let Ok(kind) = entry.file_type() else { return false };
+            if kind.is_dir() {
+                let skip = ["bin", "obj", "node_modules"].iter().any(|skip| name == *skip);
+                return !skip && !homes.contains(&&*path) && visit(&path, since, homes);
+            }
+            let code = path.extension().is_some_and(|kind| ["cs", "razor", "cshtml"].iter().any(|k| kind == *k));
+            code && entry.metadata().and_then(|data| data.modified()).is_ok_and(|time| time >= since)
+        })
+    }
+    fn order(project: &PathBuf, projects: &[PathBuf], done: &mut Vec<PathBuf>) {
+        if done.contains(project) {
+            return;
+        }
+        // In its place already, should projects use each other in a circle.
+        done.push(project.clone());
+        let text = std::fs::read_to_string(project).unwrap_or_default();
+        let uses = |other: &&PathBuf| {
+            let name = other.file_name().unwrap_or_default().to_string_lossy();
+            let mut includes = text.split("<ProjectReference").skip(1).filter_map(|rest| rest.split('>').next());
+            *other != project && includes.any(|include| include.contains(&*name))
+        };
+        for used in projects.iter().filter(uses) {
+            if !done.contains(used) {
+                let at = done.iter().position(|one| one == project).unwrap_or(0);
+                let after = done.split_off(at);
+                order(used, projects, done);
+                done.extend(after);
+            }
+        }
+    }
+    let homes: Vec<&Path> = projects.iter().filter_map(|project| project.parent()).collect();
+    let mut ordered = Vec::new();
+    projects.iter().for_each(|project| order(project, projects, &mut ordered));
+    ordered.retain(|project| project.parent().is_some_and(|dir| visit(dir, since, &homes)));
+    ordered
+}
+
+/// Compiles a project into a folder of its own, because the running program
+/// holds on to its files. `fresh` is what was compiled so before.
+/// Fails with what the compiler printed.
+pub fn compile(project: &Path, framework: &str, fresh: &[PathBuf], into: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(into)?;
+    // What a project uses is taken from where the last build left it, which
+    // is not as new as `fresh`.
+    let mut swap = String::from("<Project><Target Name=\"RiderCraftFresh\" BeforeTargets=\"CoreCompile\"><ItemGroup>");
+    for file in fresh {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy().replace('&', "&amp;");
+        let file = file.to_string_lossy().replace('&', "&amp;");
+        swap += &format!(
+            "<ReferencePathWithRefAssemblies Remove=\"@(ReferencePathWithRefAssemblies)\" \
+             Condition=\"'%(Filename)' == '{name}'\" /><ReferencePathWithRefAssemblies Include=\"{file}\" />"
+        );
+    }
+    swap += "</ItemGroup></Target></Project>";
+    let targets = into.join("fresh.targets");
+    std::fs::write(&targets, swap)?;
+
+    let mut command = Command::new("dotnet");
+    command
+        .arg("msbuild")
+        .arg(project)
+        .args(["-t:Compile", "-v:q", "-nologo", "-p:Configuration=Debug", "-p:BuildProjectReferences=false"])
+        .arg("-p:CompileUsingReferenceAssemblies=false")
+        .arg(format!("-p:IntermediateOutputPath={}/", into.to_string_lossy().replace('\\', "/")))
+        .arg(format!("-p:CustomAfterMicrosoftCommonTargets={}", targets.display()))
+        .env("DOTNET_CLI_UI_LANGUAGE", "en")
+        .stdin(Stdio::null());
+    if !std::fs::read_to_string(project).is_ok_and(|text| text.contains("<TargetFramework>")) {
+        let found = properties(project, None)?;
+        if found["TargetFramework"] == "" {
+            let several = string(&found["TargetFrameworks"]);
+            command.args(nearest(&several, framework).map(|name| format!("-p:TargetFramework={name}")));
+        }
+    }
+    let done = dotnet::hidden(&mut command).output().context("starting dotnet")?;
+    ensure!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+    let files = std::fs::read_dir(into)?.flatten().map(|entry| entry.path());
+    let mut files = files.filter(|path| path.extension().is_some_and(|kind| kind == "dll" || kind == "exe"));
+    files.next().context("the compiler made nothing")
+}
+
+/// The one of a library's frameworks that a program for `wanted` uses.
+fn nearest<'a>(several: &'a str, wanted: &str) -> Option<&'a str> {
+    let version = |name: &str| name.strip_prefix("net")?.split('-').next()?.parse::<f32>().ok().filter(|v| *v < 100.);
+    let all = || several.split(';').map(str::trim).filter(|name| !name.is_empty());
+    let fits = all().filter(|name| version(name) <= version(wanted) && version(name).is_some());
+    let best = fits.max_by(|a, b| version(a).partial_cmp(&version(b)).unwrap_or(std::cmp::Ordering::Equal));
+    all().find(|name| *name == wanted).or(best).or_else(|| all().next())
 }
 
 // The debugger's files
@@ -746,9 +890,9 @@ throw new InvalidOperationException("done for");
             };
             client.launch(&launch).await.unwrap();
             assert_eq!(next(&mut output).await, Event::Ready);
-            let set = client.set_breakpoints(&program, &[(9, Some("i == 3".into()))]).await.unwrap();
+            let set = client.set_breakpoints(&program, &[(9, Rule { condition: Some("i == 3".into()), ..Default::default() })]).await.unwrap();
             assert_eq!(set.len(), 1);
-            client.begin();
+            client.begin(false);
 
             let Event::Stopped { thread, reason, .. } = next(&mut output).await else { panic!("no stop") };
             assert_eq!(reason, "breakpoint");
@@ -784,5 +928,109 @@ throw new InvalidOperationException("done for");
         assert!(output.contains("sum 107"), "{output}");
         drop(client);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Changes a program and the library it uses while it stands still.
+    /// Needs the .NET SDK, and the network when the debugger is not installed.
+    #[test]
+    #[ignore]
+    fn a_running_program_takes_new_code() {
+        let dir = std::env::temp_dir().join(format!("ridercraft changes {}", std::process::id()));
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let lib = write(
+            "Lib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>\
+             <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks></PropertyGroup></Project>",
+        );
+        let app = write(
+            "App/App.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType>\
+             <TargetFramework>net11.0</TargetFramework></PropertyGroup><ItemGroup>\
+             <ProjectReference Include=\"../Lib/Lib.csproj\" /></ItemGroup></Project>",
+        );
+        write("Lib/Tools.cs", "public static class Tools { public static int Twice(int x) => x * 2; }\n");
+        write("App/Work.cs", "static class Work { public static int Do(int x) => Tools.Twice(x); }\n");
+        let program = write(
+            "App/Program.cs",
+            "using System;\nfor (var i = 1; i <= 6; i++)\n{\n    var done = Work.Do(i);\n    Console.WriteLine($\"did {done}\");\n}\nConsole.WriteLine(\"skipped\");\nConsole.WriteLine(\"end\");\n",
+        );
+        let built = Command::new("dotnet").arg("build").arg(&app).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stdout));
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["build", "-q", "-p", "ridercraft-debugger"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+        assert!(cargo.status().unwrap().success());
+
+        let since = SystemTime::now();
+        let projects = [app.clone(), lib.clone()];
+        assert!(edited(&projects, since).is_empty());
+        let shim = installed().map_or_else(install, Ok).unwrap();
+        let launch = target(&app).unwrap();
+        assert_eq!(launch.framework, "net11.0");
+        let (client, mut events) = Client::start(&shim, &launch).unwrap();
+        let mut output = String::new();
+        block_on(async {
+            let mut next = async |output: &mut String| loop {
+                match events.next().await.expect("an event") {
+                    Event::Output(text) => output.push_str(&text),
+                    Event::Breakpoint { .. } | Event::Changed => {}
+                    event => return event,
+                }
+            };
+            client.launch(&launch).await.unwrap();
+            assert_eq!(next(&mut output).await, Event::Ready);
+            let rules = [
+                (3, Rule { log: Some("at {i}".into()), ..Default::default() }),
+                (4, Rule { hits: Some("% 3".into()), ..Default::default() }),
+                (6, Rule::default()),
+            ];
+            client.set_breakpoints(&program, &rules).await.unwrap();
+            client.begin(false);
+            let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
+            let frame = client.frames(thread).await.unwrap()[0].id;
+            assert_eq!(client.evaluate(frame, "i").await.unwrap().value, "3");
+
+            write("Lib/Tools.cs", "public static class Tools\n{\n    public static int Twice(int x) => x * 2;\n    public static int Tenfold(int x) => x * 10;\n}\n");
+            write("App/Work.cs", "static class Work { public static int Do(int x) => Tools.Tenfold(x) + ; }\n");
+            // The library first, although it is listed last.
+            assert_eq!(edited(&projects, since), [lib.clone(), app.clone()]);
+            let made = compile(&lib, &launch.framework, &[], &dir.join("new/0")).unwrap();
+            let error = compile(&app, &launch.framework, std::slice::from_ref(&made), &dir.join("new/1")).unwrap_err().to_string();
+            let problems: Vec<_> = error.lines().filter_map(dotnet::parse_problem).collect();
+            assert!(!problems.is_empty(), "{error}");
+            write("App/Work.cs", "static class Work { public static int Do(int x) => Tools.Tenfold(x); }\n");
+            let app = compile(&app, &launch.framework, std::slice::from_ref(&made), &dir.join("new/2")).unwrap();
+            assert_eq!(client.hot_reload(&[made, app]).await.unwrap(), (1, 1));
+
+            client.go("continue", thread).await.unwrap();
+            let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
+            client.go("continue", thread).await.unwrap();
+            let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
+            client.jump(thread, &program, 7).await.unwrap();
+            assert!(matches!(next(&mut output).await, Event::Stopped { reason, .. } if reason == "goto"));
+            assert_eq!(client.frames(thread).await.unwrap()[0].row, 7);
+            client.go("continue", thread).await.unwrap();
+            assert!(matches!(next(&mut output).await, Event::Exited(0)));
+            client.stop();
+            while next(&mut output).await != Event::Ended {}
+        });
+        for text in ["at 1", "did 4", "did 6", "did 40", "did 60", "end"] {
+            assert!(output.contains(text), "{text}: {output}");
+        }
+        assert!(!output.contains("skipped"), "{output}");
+        drop(client);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_library_is_built_for_what_the_program_uses() {
+        assert_eq!(nearest("netstandard2.0;net8.0;net10.0", "net11.0"), Some("net10.0"));
+        assert_eq!(nearest("net8.0;net11.0", "net11.0"), Some("net11.0"));
+        assert_eq!(nearest("netstandard2.0", "net11.0"), Some("netstandard2.0"));
+        assert_eq!(nearest("net472;net8.0-windows", "net10.0-windows"), Some("net8.0-windows"));
     }
 }

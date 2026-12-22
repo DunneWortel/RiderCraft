@@ -24,7 +24,10 @@ use lsp_types::{CodeAction, TextEdit};
 use ropey::Rope;
 use serde_json::Value;
 
-use super::{Panel, Workspace};
+use super::{
+    Panel, Workspace,
+    debug::{JumpToCursor, RunToCursor},
+};
 use crate::{
     csharp::{self, Buffer, Change, Edits},
     document,
@@ -576,6 +579,9 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile))
+        .separator()
+        .menu("Run to Cursor", Box::new(RunToCursor))
+        .menu("Jump to Cursor", Box::new(JumpToCursor))
         .separator()
         .menu_with_disabled("Cut", readonly || !can.is_copyable(), Box::new(Cut))
         .menu_with_disabled("Copy", !can.is_copyable(), Box::new(Copy))
