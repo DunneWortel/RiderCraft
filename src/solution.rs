@@ -1,6 +1,9 @@
 //! Reads .sln, .slnx and SDK-style .csproj files into the explorer's tree.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result};
 
@@ -8,6 +11,8 @@ use anyhow::{Context as _, Result};
 pub struct Project {
     pub name: String,
     pub path: PathBuf,
+    /// The solution folders around it, outermost first.
+    pub folders: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +45,10 @@ impl Project {
 
 const PROJECT_EXTENSIONS: [&str; 3] = ["csproj", "fsproj", "vbproj"];
 
+pub fn is_project(path: &Path) -> bool {
+    has_extension(path, &PROJECT_EXTENSIONS)
+}
+
 fn has_extension(path: &Path, wanted: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -55,7 +64,7 @@ impl Solution {
     pub fn open(path: &Path) -> Result<Self> {
         let path = if path.is_dir() { find_in(path)? } else { path.to_path_buf() };
         let projects = if has_extension(&path, &PROJECT_EXTENSIONS) {
-            vec![Project { name: stem(&path), path: path.clone() }]
+            vec![Project { name: stem(&path), path: path.clone(), folders: Vec::new() }]
         } else {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -99,30 +108,73 @@ fn resolve(base: &Path, relative: &str) -> PathBuf {
 }
 
 fn parse_sln(text: &str, base: &Path) -> Vec<Project> {
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("Project("))
-        .filter_map(|line| {
+    let (mut projects, mut names, mut parents) = (Vec::new(), HashMap::new(), HashMap::new());
+    let mut nesting = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("Project(") {
             // Project("{type}") = "Name", "path\to.csproj", "{id}"
             let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
-            let path = resolve(base, quoted.get(2)?);
-            has_extension(&path, &PROJECT_EXTENSIONS)
-                .then(|| Project { name: quoted[1].to_string(), path })
+            let [_, name, path, id, ..] = quoted[..] else { continue };
+            let id = id.to_uppercase();
+            names.insert(id.clone(), name.to_string());
+            let path = resolve(base, path);
+            if is_project(&path) {
+                projects.push((id, Project { name: name.to_string(), path, folders: Vec::new() }));
+            }
+        } else if line.starts_with("GlobalSection(") {
+            nesting = line.contains("NestedProjects");
+        } else if line == "EndGlobalSection" {
+            nesting = false;
+        } else if nesting && let Some((child, parent)) = line.split_once('=') {
+            parents.insert(child.trim().to_uppercase(), parent.trim().to_uppercase());
+        }
+    }
+    projects
+        .into_iter()
+        .map(|(id, mut project)| {
+            // The limit ends a broken file whose folders hold each other.
+            project.folders = std::iter::successors(parents.get(&id), |id| parents.get(*id))
+                .take(32)
+                .filter_map(|id| names.get(id).cloned())
+                .collect();
+            project.folders.reverse();
+            project
         })
         .collect()
 }
 
 fn parse_slnx(text: &str, base: &Path) -> Vec<Project> {
-    text.split("<Project")
-        .skip(1)
-        .filter_map(|rest| {
-            let tag = &rest[..rest.find('>')?];
-            let value = tag.split_once("Path=")?.1;
-            let quote = value.chars().next()?;
-            let path = resolve(base, value[1..].split(quote).next()?);
-            has_extension(&path, &PROJECT_EXTENSIONS)
-                .then(|| Project { name: stem(&path), path })
-        })
-        .collect()
+    let (mut projects, mut folders) = (Vec::new(), Vec::new());
+    for rest in text.split('<').skip(1) {
+        let tag = rest.split('>').next().unwrap_or_default();
+        match tag.split([' ', '\t', '\r', '\n']).next() {
+            Some("Folder") if !tag.ends_with('/') => {
+                folders = attribute(tag, "Name")
+                    .unwrap_or_default()
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            Some("/Folder") => folders.clear(),
+            Some("Project") => {
+                let Some(path) = attribute(tag, "Path").map(|p| resolve(base, p)) else { continue };
+                if is_project(&path) {
+                    projects.push(Project { name: stem(&path), path, folders: folders.clone() });
+                }
+            }
+            _ => {}
+        }
+    }
+    projects
+}
+
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (at, _) = tag.match_indices(name).find(|(at, _)| {
+        tag[..*at].ends_with(char::is_whitespace) && tag[at + name.len()..].starts_with('=')
+    })?;
+    let value = &tag[at + name.len() + 1..];
+    value[1..].split(value.chars().next()?).next()
 }
 
 /// The files under a project, folders first, without build output. A nested
@@ -166,16 +218,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sln_skips_solution_folders() {
+    fn sln_reads_solution_folders() {
         let text = r#"
-Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "App", "src\App\App.csproj", "{1}"
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "App", "src\App\App.csproj", "{a1}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "docs", "docs", "{2}"
-EndProject"#;
+EndProject
+Global
+	GlobalSection(NestedProjects) = preSolution
+		{A1} = {2}
+	EndGlobalSection
+EndGlobal"#;
         let base = Path::new("root");
         assert_eq!(
             parse_sln(text, base),
-            [Project { name: "App".into(), path: base.join("src").join("App").join("App.csproj") }]
+            [Project {
+                name: "App".into(),
+                path: base.join("src").join("App").join("App.csproj"),
+                folders: vec!["docs".into()],
+            }]
         );
     }
 
@@ -183,13 +244,22 @@ EndProject"#;
     fn slnx_reads_nested_projects() {
         let text = r#"<Solution><Folder Name="/src/">
             <Project Path="src/App/App.csproj" />
-            <Project Type="x" Path='../Lib/Lib.fsproj'></Project></Folder></Solution>"#;
+            </Folder>
+            <Project Type="x" Path='../Lib/Lib.fsproj'></Project></Solution>"#;
         let base = Path::new("a").join("b");
         assert_eq!(
             parse_slnx(text, &base),
             [
-                Project { name: "App".into(), path: base.join("src").join("App").join("App.csproj") },
-                Project { name: "Lib".into(), path: Path::new("a").join("Lib").join("Lib.fsproj") },
+                Project {
+                    name: "App".into(),
+                    path: base.join("src").join("App").join("App.csproj"),
+                    folders: vec!["src".into()],
+                },
+                Project {
+                    name: "Lib".into(),
+                    path: Path::new("a").join("Lib").join("Lib.fsproj"),
+                    folders: vec![],
+                },
             ]
         );
     }

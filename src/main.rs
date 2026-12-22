@@ -2,12 +2,13 @@
 
 mod document;
 mod dotnet;
+mod look;
 mod solution;
 mod workspace;
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use workspace::Workspace;
@@ -20,7 +21,7 @@ fn main() {
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        look::apply(cx);
         workspace::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),

@@ -1,7 +1,7 @@
 //! The main window: solution explorer, editor tabs, and the build panel.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -27,6 +27,7 @@ use gpui_kit::*;
 use crate::{
     document::{self, Format},
     dotnet::{self, Event, Job, Problem, Severity},
+    look,
     solution::{self, Node, Project, Solution},
 };
 
@@ -105,9 +106,12 @@ pub struct Workspace {
     runnable: Vec<Project>,
     startup: usize,
     tree: Entity<TreeState>,
+    /// Shown behind a tree row's name, by row id.
+    notes: Rc<HashMap<SharedString, SharedString>>,
+    explorer: bool,
     documents: Vec<Document>,
     active: usize,
-    panel: Panel,
+    panel: Option<Panel>,
     output: Rc<Vec<SharedString>>,
     output_scroll: UniformListScrollHandle,
     problems: Rc<Vec<Problem>>,
@@ -131,9 +135,11 @@ impl Workspace {
             runnable: Vec::new(),
             startup: 0,
             tree: cx.new(|cx| TreeState::new(cx)),
+            notes: Rc::default(),
+            explorer: true,
             documents: Vec::new(),
             active: 0,
-            panel: Panel::Output,
+            panel: Some(Panel::Output),
             output: Rc::default(),
             output_scroll: UniformListScrollHandle::new(),
             problems: Rc::default(),
@@ -164,25 +170,20 @@ impl Workspace {
             let result = scan.await;
             this.update(cx, |this, cx| match result {
                 Ok((solution, trees, runnable)) => {
-                    let projects = solution.projects.iter().zip(trees).map(|(project, nodes)| {
-                        TreeItem::new(id(&project.path), project.name.clone())
-                            .folder(true)
-                            .expanded(solution.projects.len() == 1)
-                            .children(nodes.into_iter().map(tree_item))
-                    });
+                    let mut notes = HashMap::new();
+                    let projects = solution.projects.iter().zip(trees).collect();
                     let root = TreeItem::new("solution", solution.name.clone())
                         .folder(true)
                         .expanded(true)
-                        .children(projects);
+                        .children(project_items(projects, "folder:", &mut notes));
+                    notes.insert("solution".into(), count_projects(solution.projects.len()));
+                    this.notes = Rc::new(notes);
                     this.tree.update(cx, |tree, cx| tree.set_items(vec![root], cx));
-                    let count = solution.projects.len();
+                    let count = count_projects(solution.projects.len());
                     this.runnable = runnable;
                     this.startup = 0;
                     this.solution = Some(solution);
-                    this.set_status(
-                        format!("{count} project{}", if count == 1 { "" } else { "s" }),
-                        cx,
-                    );
+                    this.set_status(format!("Loaded {count}"), cx);
                 }
                 Err(error) => this.set_status(format!("{error:#}"), cx),
             })
@@ -407,7 +408,7 @@ impl Workspace {
         self.output = Rc::new(vec![format!("> dotnet {} {}", args.join(" "), target.display()).into()]);
         self.problems = Rc::default();
         self.seen.clear();
-        self.panel = Panel::Output;
+        self.panel = Some(Panel::Output);
         self.job = Some((task, job));
         self.stopped = false;
         self.set_status(format!("{}…", task.label()), cx);
@@ -464,7 +465,7 @@ impl Workspace {
                 None => format!("{} was ended by a signal", task.label()),
             };
             if self.problems.iter().any(|p| p.severity == Severity::Error) {
-                self.panel = Panel::Problems;
+                self.panel = Some(Panel::Problems);
             }
             self.set_status(status, cx);
         }
@@ -535,6 +536,7 @@ impl Workspace {
                 )
                 .child(
                     button("run", IconName::Play, "Run")
+                        .when(idle && !self.runnable.is_empty(), |b| b.text_color(cx.theme().success))
                         .disabled(!idle || self.runnable.is_empty())
                         .on_click(cx.listener(|this, _, _, cx| this.start(Task::Run, cx))),
                 )
@@ -545,6 +547,7 @@ impl Workspace {
                 )
                 .child(
                     button("stop", IconName::Square, "Stop")
+                        .when(running, |b| b.text_color(cx.theme().danger))
                         .disabled(!running)
                         .on_click(cx.listener(|this, _, _, _| this.stop_job())),
                 ),
@@ -553,11 +556,8 @@ impl Workspace {
 
     fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().sidebar)
+        let notes = self.notes.clone();
+        card(cx)
             .child(heading("Solution", cx))
             .child(div().flex_1().min_h_0().child(Tree::new(
                 &self.tree,
@@ -567,12 +567,18 @@ impl Workspace {
                     let is_file = !entry.is_folder();
                     let icon = match (entry.depth(), is_file) {
                         (0, _) => IconName::Layers,
-                        (1, false) => IconName::Box,
+                        (_, false) if solution::is_project(&path) => IconName::Box,
+                        (_, false) if item.id.starts_with("folder:") => IconName::Folders,
                         (_, false) if entry.is_expanded() => IconName::FolderOpen,
                         (_, false) => IconName::Folder,
-                        _ if path.extension().is_some_and(|e| e == "cs") => IconName::FileCode,
-                        _ => IconName::File,
+                        _ => file_icon(&path),
                     };
+                    let arrow = if entry.is_expanded() {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    let quiet = cx.theme().muted_foreground;
                     let this = this.clone();
                     ListItem::new(ix)
                         .selected(selected)
@@ -582,12 +588,19 @@ impl Workspace {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .text_sm()
-                                .child(
-                                    Icon::new(icon).small().text_color(cx.theme().muted_foreground),
-                                )
-                                .child(item.label.clone()),
+                                .whitespace_nowrap()
+                                .child(div().w(px(12.)).flex_none().when(!is_file, |slot| {
+                                    slot.child(Icon::new(arrow).xsmall().text_color(quiet))
+                                }))
+                                .child(Icon::new(icon).small().text_color(quiet))
+                                .child(item.label.clone())
+                                .children(
+                                    notes
+                                        .get(&item.id)
+                                        .map(|note| div().text_color(quiet).child(note.clone())),
+                                ),
                         )
                         .when(is_file, |row| {
                             row.on_click(move |_, window, cx| {
@@ -600,9 +613,15 @@ impl Workspace {
 
     fn render_editors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let quiet = cx.theme().muted_foreground;
         let tabs = self.documents.iter().enumerate().map(|(index, document)| {
             let this = this.clone();
             Tab::new()
+                .prefix(
+                    div()
+                        .pl_2()
+                        .child(Icon::new(file_icon(&document.path)).small().text_color(quiet)),
+                )
                 .label(if document.dirty {
                     format!("{} •", document.name())
                 } else {
@@ -619,11 +638,7 @@ impl Workspace {
                         }),
                 )
         });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
+        card(cx)
             .map(|area| match self.documents.get(self.active) {
                 Some(document) => area
                     .child(
@@ -642,24 +657,20 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.solution.is_some() {
-                        "Pick a file in the explorer"
-                    } else {
-                        "Open a solution to start"
-                    }),
+                    .child(shortcuts(self.solution.is_some(), cx)),
             })
     }
 
-    fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
-            Button::new(id).ghost().small().label(label).selected(self.panel == panel).on_click(
+            Button::new(id).ghost().small().label(label).selected(shown == panel).on_click(
                 cx.listener(move |this, _, _, cx| {
-                    this.panel = panel;
+                    this.panel = Some(panel);
                     cx.notify();
                 }),
             )
         };
-        let list = match self.panel {
+        let list = match shown {
             Panel::Output => {
                 let lines = self.output.clone();
                 uniform_list("output", lines.len(), move |range, _, _| {
@@ -708,11 +719,7 @@ impl Workspace {
                 })
             }
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
+        card(cx)
             .child(
                 div()
                     .flex()
@@ -734,7 +741,68 @@ impl Workspace {
             let ending = if document.format.crlf { "CRLF" } else { "LF" };
             format!("Ln {}, Col {}   {ending}   UTF-8", at.line + 1, at.character + 1)
         });
-        StatusBar::new().left(self.status.clone()).right(place.unwrap_or_default())
+        StatusBar::new()
+            .left(self.breadcrumb())
+            .child(self.status.clone())
+            .right(place.unwrap_or_default())
+    }
+
+    /// Where the open file sits: solution, folders, project, path.
+    fn breadcrumb(&self) -> String {
+        let Some(solution) = &self.solution else {
+            return String::new();
+        };
+        let mut parts = vec![solution.name.clone()];
+        if let Some(document) = self.documents.get(self.active) {
+            let owner = solution
+                .projects
+                .iter()
+                .filter(|project| document.path.starts_with(project.dir()))
+                .max_by_key(|project| project.dir().components().count());
+            match owner {
+                Some(project) => {
+                    parts.extend(project.folders.iter().cloned());
+                    parts.push(project.name.clone());
+                    let inside = document.path.strip_prefix(project.dir()).unwrap_or(&document.path);
+                    parts.extend(
+                        inside.iter().map(|part| part.to_string_lossy().into_owned()),
+                    );
+                }
+                None => parts = vec![document.path.display().to_string()],
+            }
+        }
+        parts.join("  ›  ")
+    }
+
+    /// The buttons at the left edge that show and hide each panel.
+    fn render_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let toggle = |id, icon, tooltip, panel| {
+            button(id, icon, tooltip).selected(self.panel == Some(panel)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.panel = if this.panel == Some(panel) { None } else { Some(panel) };
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex_none()
+            .w(px(38.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .child(
+                button("toggle-explorer", IconName::FolderTree, "Solution")
+                    .selected(self.explorer)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.explorer = !this.explorer;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(toggle("toggle-output", IconName::SquareTerminal, "Output", Panel::Output))
+            .child(toggle("toggle-problems", IconName::CircleAlert, "Problems", Panel::Problems))
     }
 }
 
@@ -754,29 +822,35 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .text_color(cx.theme().foreground)
-            .bg(cx.theme().background)
+            .bg(rgb(look::FRAME))
             .child(self.render_title_bar(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("columns")
-                        .child(
-                            resizable_panel()
-                                .size(px(280.))
-                                .size_range(px(160.)..px(600.))
-                                .child(self.render_explorer(cx)),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                v_resizable("rows")
-                                    .child(resizable_panel().child(self.render_editors(cx)))
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(220.))
-                                            .size_range(px(80.)..px(600.))
-                                            .child(self.render_panel(cx)),
-                                    ),
+                div().flex_1().min_h_0().flex().pr_1().child(self.render_strip(cx)).child(
+                    div().flex_1().min_w_0().child(
+                        h_resizable("columns")
+                            .child(
+                                resizable_panel()
+                                    .visible(self.explorer)
+                                    .size(px(280.))
+                                    .size_range(px(160.)..px(600.))
+                                    .child(self.render_explorer(cx)),
+                            )
+                            .child(
+                                resizable_panel().child(
+                                    v_resizable("rows")
+                                        .child(resizable_panel().child(self.render_editors(cx)))
+                                        .child(
+                                            resizable_panel()
+                                                .visible(self.panel.is_some())
+                                                .size(px(240.))
+                                                .size_range(px(80.)..px(600.))
+                                                .children(
+                                                    self.panel.map(|p| self.render_panel(p, cx)),
+                                                ),
+                                        ),
+                                ),
                             ),
-                        ),
+                    ),
                 ),
             )
             .child(self.render_status_bar(cx))
@@ -785,6 +859,82 @@ impl Render for Workspace {
 
 fn button(id: &'static str, icon: IconName, tooltip: &'static str) -> Button {
     Button::new(id).ghost().small().icon(Icon::new(icon)).tooltip(tooltip)
+}
+
+/// A rounded panel that sits on the window's frame.
+fn card(cx: &App) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border_2()
+        .border_color(rgb(look::FRAME))
+        .bg(cx.theme().background)
+}
+
+/// What the empty editor area offers.
+fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
+    let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let mut rows = vec![("Open solution", format!("{ctrl}+Shift+O"))];
+    if loaded {
+        rows.extend([
+            ("Build", format!("{ctrl}+Shift+B")),
+            ("Run", "F5".into()),
+            ("Test", format!("{ctrl}+Shift+T")),
+        ]);
+    }
+    let keys = cx.theme().foreground;
+    div().flex().flex_col().gap_3().children(rows.into_iter().map(move |(name, key)| {
+        div()
+            .flex()
+            .gap_4()
+            .child(div().w(px(120.)).child(name))
+            .child(div().text_color(keys).child(key))
+    }))
+}
+
+fn file_icon(path: &Path) -> IconName {
+    if path.extension().is_some_and(|e| e == "cs") { IconName::FileCode } else { IconName::File }
+}
+
+fn count_projects(count: usize) -> SharedString {
+    format!("{count} project{}", if count == 1 { "" } else { "s" }).into()
+}
+
+/// Rows for projects, grouped by their solution folders. `prefix` is the id
+/// of the folder they are in.
+fn project_items(
+    projects: Vec<(&Project, Vec<Node>)>,
+    prefix: &str,
+    notes: &mut HashMap<SharedString, SharedString>,
+) -> Vec<TreeItem> {
+    let depth = prefix.matches('/').count();
+    let (mut folders, mut here) = (BTreeMap::<&str, Vec<_>>::new(), Vec::new());
+    for (project, nodes) in projects {
+        match project.folders.get(depth) {
+            Some(folder) => folders.entry(folder).or_default().push((project, nodes)),
+            None => here.push(
+                TreeItem::new(id(&project.path), project.name.clone())
+                    .folder(true)
+                    .children(nodes.into_iter().map(tree_item)),
+            ),
+        }
+    }
+    let mut items: Vec<TreeItem> = folders
+        .into_iter()
+        .map(|(name, inside)| {
+            let id = format!("{prefix}{name}/");
+            notes.insert(id.clone().into(), count_projects(inside.len()));
+            TreeItem::new(id.clone(), name.to_string())
+                .folder(true)
+                .expanded(true)
+                .children(project_items(inside, &id, notes))
+        })
+        .collect();
+    items.extend(here);
+    items
 }
 
 fn heading(label: &'static str, cx: &App) -> impl IntoElement {
