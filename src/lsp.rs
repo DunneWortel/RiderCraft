@@ -1,0 +1,316 @@
+//! Talks to Microsoft's C# language server: finds or installs it, starts it,
+//! and carries JSON-RPC over its pipes.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicI64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use futures::channel::{
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    oneshot,
+};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::dotnet;
+
+const PACKAGE: &str = "roslyn-language-server";
+const VERSION: &str = "5.13.0-1.26514.10";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The solution's projects are loaded; answers are complete from here on.
+    Loaded,
+    /// Earlier diagnostics and colors may be out of date.
+    Refresh,
+    Exited,
+}
+
+type Reply = oneshot::Sender<Result<Value>>;
+
+/// A running server. It exits when the last clone is dropped, and when this
+/// process ends however it ends, because its input closes.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+struct Inner {
+    out: mpsc::Sender<Value>,
+    /// `None` once the server is gone.
+    waiting: Mutex<Option<HashMap<i64, Reply>>>,
+    next: AtomicI64,
+    capabilities: OnceLock<Value>,
+}
+
+impl Client {
+    /// Starts the server and has it load a solution or project file.
+    pub async fn start(server: &Path, target: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let mut command = Command::new(server);
+        command
+            .arg("--stdio")
+            .args(["--logLevel", "Warning"])
+            .env("DOTNET_CLI_UI_LANGUAGE", "en")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = dotnet::hidden(&mut command).spawn().context("starting the C# server")?;
+        let mut input = child.stdin.take().context("no stdin")?;
+        let output = child.stdout.take().context("no stdout")?;
+
+        // Writes happen on a thread so a full pipe never blocks the window.
+        let (out, messages) = mpsc::channel::<Value>();
+        thread::spawn(move || {
+            for message in messages {
+                let body = message.to_string();
+                let sent = write!(input, "Content-Length: {}\r\n\r\n{body}", body.len())
+                    .and_then(|()| input.flush());
+                if sent.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = Self(Arc::new(Inner {
+            out,
+            waiting: Mutex::new(Some(HashMap::new())),
+            next: AtomicI64::new(1),
+            capabilities: OnceLock::new(),
+        }));
+        let (events, received) = unbounded();
+        let inner = Arc::downgrade(&client.0);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            while let Ok(Some(message)) = read_message(&mut reader) {
+                receive(message, &inner, &events);
+            }
+            if let Some(inner) = inner.upgrade() {
+                inner.waiting.lock().unwrap().take();
+            }
+            let _ = events.unbounded_send(Event::Exited);
+            let _ = child.wait();
+        });
+
+        let folder = uri(target.parent().unwrap_or(target))?;
+        let hello = client
+            .request(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "locale": "en",
+                    "rootUri": folder,
+                    "capabilities": {
+                        "general": { "positionEncodings": ["utf-16"] },
+                        "textDocument": {
+                            "completion": {
+                                "completionItem": {
+                                    "labelDetailsSupport": true,
+                                    "resolveSupport": { "properties": ["textEdit", "additionalTextEdits"] },
+                                },
+                                "completionList": { "itemDefaults": ["editRange", "data"] },
+                            },
+                            "hover": { "contentFormat": ["markdown"] },
+                            "diagnostic": {},
+                            "semanticTokens": {
+                                "requests": { "range": true },
+                                "tokenTypes": [],
+                                "tokenModifiers": [],
+                                "formats": ["relative"],
+                            },
+                        },
+                        "workspace": {
+                            "configuration": true,
+                            "workspaceFolders": true,
+                            "diagnostics": { "refreshSupport": true },
+                            "semanticTokens": { "refreshSupport": true },
+                        },
+                    },
+                }),
+            )
+            .await?;
+        let _ = client.0.capabilities.set(hello["capabilities"].clone());
+        client.notify("initialized", json!({}));
+        // Not part of LSP: Roslyn's own way to say what to load.
+        if target.extension().is_some_and(|e| e == "sln" || e == "slnx") {
+            client.notify("solution/open", json!({ "solution": uri(target)? }));
+        } else {
+            client.notify("project/open", json!({ "projects": [uri(target)?] }));
+        }
+        Ok((client, received))
+    }
+
+    /// Sends right away; the answer comes through the returned future.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = oneshot::channel();
+        // Without a table to wait in, `reply` drops and the answer is an error.
+        if let Some(waiting) = self.0.waiting.lock().unwrap().as_mut() {
+            waiting.insert(id, reply);
+        }
+        self.send(json!({ "id": id, "method": method, "params": params }));
+        async move { answer.await.map_err(|_| anyhow!("the C# server is not running"))? }
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        self.send(json!({ "method": method, "params": params }));
+    }
+
+    /// The names behind the numbers in semantic tokens.
+    pub fn token_types(&self) -> Vec<String> {
+        let types = self.0.capabilities.get().map(|c| &c["semanticTokensProvider"]["legend"]["tokenTypes"]);
+        let names = types.and_then(Value::as_array).into_iter().flatten();
+        names.map(|name| name.as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    fn send(&self, mut message: Value) {
+        message["jsonrpc"] = "2.0".into();
+        let _ = self.0.out.send(message);
+    }
+}
+
+fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>) {
+    let Some(inner) = inner.upgrade() else { return };
+    let Some(method) = message["method"].as_str() else {
+        let reply = message["id"]
+            .as_i64()
+            .and_then(|id| inner.waiting.lock().unwrap().as_mut()?.remove(&id));
+        if let Some(reply) = reply {
+            let _ = reply.send(match message.get("error") {
+                Some(error) => Err(anyhow!("{}", error["message"].as_str().unwrap_or("unknown error"))),
+                None => Ok(message["result"].clone()),
+            });
+        }
+        return;
+    };
+    match method {
+        "workspace/projectInitializationComplete" => {
+            let _ = events.unbounded_send(Event::Loaded);
+        }
+        "workspace/diagnostic/refresh" | "workspace/semanticTokens/refresh" => {
+            let _ = events.unbounded_send(Event::Refresh);
+        }
+        "window/logMessage" => log::debug!("C# server: {}", message["params"]["message"]),
+        _ => {}
+    }
+    if let Some(id) = message.get("id") {
+        // The only question with a required answer is about settings; null
+        // means "use your default", one per setting asked for.
+        let result = match message["params"]["items"].as_array() {
+            Some(items) if method == "workspace/configuration" => vec![Value::Null; items.len()].into(),
+            _ => Value::Null,
+        };
+        Client(inner).send(json!({ "id": id, "result": result }));
+    }
+}
+
+/// `None` at the end of the stream.
+fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        match line.trim_end().split_once(':') {
+            Some((name, value)) if name.eq_ignore_ascii_case("content-length") => {
+                length = Some(value.trim().parse()?);
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let mut body = vec![0; length.context("a message without a length")?];
+    reader.read_exact(&mut body)?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+pub fn uri(path: &Path) -> Result<String> {
+    Ok(Url::from_file_path(path).map_err(|()| anyhow!("{} is not absolute", path.display()))?.into())
+}
+
+/// The file behind a URI, spelled as the rest of the app spells paths.
+pub fn path(uri: &str) -> Option<PathBuf> {
+    let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+    // Roslyn answers with a lower-case drive letter.
+    let text = path.to_str()?;
+    match text.as_bytes() {
+        [drive, b':', ..] => Some(format!("{}{}", drive.to_ascii_uppercase() as char, &text[1..]).into()),
+        _ => Some(path),
+    }
+}
+
+/// Where the server is, if this version of it is installed.
+pub fn installed() -> Option<PathBuf> {
+    if let Some(server) = std::env::var_os("RIDERCRAFT_CSHARP_SERVER") {
+        return Some(server.into());
+    }
+    let name = format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX);
+    find(&home()?.join(".store"), &name)
+}
+
+/// Downloads the server from NuGet with `dotnet tool`. Takes a while.
+pub fn install() -> Result<PathBuf> {
+    let home = home().context("no folder for application data")?;
+    std::fs::create_dir_all(&home)?;
+    let mut command = Command::new("dotnet");
+    command
+        .args(["tool", "install", PACKAGE, "--version", VERSION, "--tool-path"])
+        .arg(&home)
+        .current_dir(&home)
+        .env("DOTNET_CLI_UI_LANGUAGE", "en")
+        .stdin(Stdio::null());
+    let done = dotnet::hidden(&mut command).output().context("starting dotnet")?;
+    if !done.status.success() {
+        let text = [done.stderr, done.stdout].concat();
+        let text = String::from_utf8_lossy(&text);
+        bail!("{}", text.lines().find(|l| !l.trim().is_empty()).unwrap_or("dotnet tool failed"));
+    }
+    let server = installed();
+    ensure!(server.is_some(), "the installed package holds no server for this system");
+    Ok(server.unwrap())
+}
+
+fn home() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("RiderCraft").join(PACKAGE).join(VERSION))
+}
+
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    let here = entries.iter().find(|p| p.is_file() && p.file_name().is_some_and(|n| n == name));
+    here.cloned().or_else(|| entries.iter().filter(|p| p.is_dir()).find_map(|p| find(p, name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_messages_until_the_end() {
+        let mut stream: &[u8] =
+            b"Content-Length: 8\r\nContent-Type: x\r\n\r\n{\"id\":1}Content-Length: 2\r\n\r\n{}";
+        assert_eq!(read_message(&mut stream).unwrap(), Some(json!({ "id": 1 })));
+        assert_eq!(read_message(&mut stream).unwrap(), Some(json!({})));
+        assert_eq!(read_message(&mut stream).unwrap(), None);
+    }
+
+    #[test]
+    fn paths_survive_the_servers_spelling() {
+        #[cfg(windows)]
+        let (file, theirs) = (r"C:\a b\ö.cs", "file:///c%3A/a%20b/%C3%B6.cs");
+        #[cfg(unix)]
+        let (file, theirs) = ("/a b/ö.cs", "file:///a%20b/%C3%B6.cs");
+        assert_eq!(path(theirs).unwrap(), Path::new(file));
+        assert_eq!(path(&uri(Path::new(file)).unwrap()).unwrap(), Path::new(file));
+    }
+}

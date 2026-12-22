@@ -4,15 +4,18 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 
-use futures::StreamExt as _;
+use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_resizable,
-    input::{Editor, EditorState, InputEvent, Position},
+    input::{
+        Editor, EditorState, GoToDefinition, InputEvent, Position, ShowCompletions, ShowHover,
+    },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable_panel,
@@ -25,15 +28,19 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::{
+    csharp::{self, Buffer},
     document::{self, Format},
     dotnet::{self, Event, Job, Problem, Severity},
     look,
+    lsp::{self, Client},
     solution::{self, Node, Project, Solution},
 };
 
 actions!([OpenSolution, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
+/// How long typing has to pause before a file is checked.
+const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
     let keys: [(&str, Box<dyn Action>); 8] = [
@@ -54,6 +61,12 @@ pub fn bind_keys(cx: &mut App) {
         })
         .collect();
     cx.bind_keys(bindings);
+    let editor = Some("Input && mode == editor");
+    cx.bind_keys([
+        KeyBinding::new("f12", GoToDefinition, editor),
+        KeyBinding::new("ctrl-space", ShowCompletions, editor),
+        KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
+    ]);
 }
 
 struct Document {
@@ -61,6 +74,9 @@ struct Document {
     format: Format,
     editor: Entity<EditorState>,
     dirty: bool,
+    /// The language server's side of a C# file.
+    buffer: Option<Rc<Buffer>>,
+    _check: gpui_kit::Task<()>,
     _changes: Subscription,
 }
 
@@ -69,10 +85,18 @@ impl Document {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    /// Framework code that the language server decompiled into a temporary file.
+    fn generated(&self) -> bool {
+        self.path.iter().any(|part| part == "MetadataAsSource")
+    }
+
     fn save(&mut self, cx: &App) -> std::io::Result<()> {
         let text = self.editor.read(cx).value();
         std::fs::write(&self.path, document::encode(&text, self.format))?;
         self.dirty = false;
+        if let Some(buffer) = &self.buffer {
+            buffer.saved(self.editor.read(cx).text());
+        }
         Ok(())
     }
 }
@@ -114,11 +138,17 @@ pub struct Workspace {
     panel: Option<Panel>,
     output: Rc<Vec<SharedString>>,
     output_scroll: UniformListScrollHandle,
+    /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
+    built: Vec<Problem>,
+    checked: BTreeMap<PathBuf, Vec<Problem>>,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     job: Option<(Task, Job)>,
     stopped: bool,
     status: SharedString,
+    server: Option<Client>,
+    server_status: SharedString,
+    _server: gpui_kit::Task<()>,
 }
 
 impl Workspace {
@@ -143,10 +173,15 @@ impl Workspace {
             output: Rc::default(),
             output_scroll: UniformListScrollHandle::new(),
             problems: Rc::default(),
+            built: Vec::new(),
+            checked: BTreeMap::new(),
             seen: HashSet::new(),
             job: None,
             stopped: false,
             status: "Ready".into(),
+            server: None,
+            server_status: SharedString::default(),
+            _server: gpui_kit::Task::ready(()),
         };
         if let Some(target) = target {
             this.load(target, cx);
@@ -182,6 +217,7 @@ impl Workspace {
                     let count = count_projects(solution.projects.len());
                     this.runnable = runnable;
                     this.startup = 0;
+                    this.start_server(solution.path.clone(), cx);
                     this.solution = Some(solution);
                     this.set_status(format!("Loaded {count}"), cx);
                 }
@@ -209,8 +245,149 @@ impl Workspace {
         .detach();
     }
 
+    // C# language server
+
+    /// Starts the server for a solution, in place of the one before it.
+    fn start_server(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        self.server = None;
+        self.checked.clear();
+        for document in &mut self.documents {
+            document.buffer = None;
+        }
+        self._server = cx.spawn(async move |this, cx| {
+            let say = |text: String, cx: &mut AsyncApp| {
+                this.update(cx, |this, cx| {
+                    this.server_status = text.into();
+                    cx.notify();
+                })
+                .ok();
+            };
+            let mut server = cx.background_spawn(async { lsp::installed() }).await;
+            if server.is_none() {
+                say("Downloading C# support (once, about 280 MB)…".into(), cx);
+                match cx.background_spawn(async { lsp::install() }).await {
+                    Ok(installed) => server = Some(installed),
+                    Err(error) => return say(format!("No C# support: {error:#}"), cx),
+                }
+            }
+            let Some(server) = server else { return };
+            say("C#: loading projects…".into(), cx);
+            let started = cx.background_spawn(async move { Client::start(&server, &target).await });
+            match started.await {
+                Ok((client, events)) => {
+                    this.update(cx, |this, cx| {
+                        this.server = Some(client);
+                        for index in 0..this.documents.len() {
+                            this.connect(index, cx);
+                        }
+                    })
+                    .ok();
+                    Self::listen(this, events, cx).await;
+                }
+                Err(error) => say(format!("No C# support: {error:#}"), cx),
+            }
+        });
+    }
+
+    async fn listen(
+        this: WeakEntity<Self>,
+        mut events: UnboundedReceiver<lsp::Event>,
+        cx: &mut AsyncApp,
+    ) {
+        while let Some(event) = events.next().await {
+            let updated = this.update(cx, |this, cx| {
+                match event {
+                    lsp::Event::Loaded => this.server_status = "C#: ready".into(),
+                    lsp::Event::Refresh => {}
+                    lsp::Event::Exited => {
+                        this.server = None;
+                        this.server_status = "C# support stopped; open the solution again to restart it".into();
+                    }
+                }
+                for index in 0..this.documents.len() {
+                    if this.documents[index].buffer.is_some() {
+                        // Has the editor ask for its colors again.
+                        this.documents[index].editor.update(cx, |editor, cx| editor.refresh(cx));
+                    }
+                    this.check(index, CHECK_DELAY, cx);
+                }
+                cx.notify();
+            });
+            if updated.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Hands an open C# file to the server.
+    fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(client), Some(document)) = (&self.server, self.documents.get_mut(index)) else {
+            return;
+        };
+        if document::language(&document.path) != "csharp" {
+            return;
+        }
+        let Ok(uri) = lsp::uri(&document.path) else { return };
+        let this = cx.entity().downgrade();
+        let client = client.clone();
+        document.buffer = Some(document.editor.update(cx, |editor, cx| {
+            let buffer = Buffer::open(client, uri, editor.text());
+            buffer.attach(editor);
+            editor.lsp_mut().show_document = Some(Rc::new(move |target, window, cx| {
+                let Some(path) = lsp::path(target.uri.as_str()) else { return false };
+                let at = target.selection.map(|range| range.start);
+                let this = this.clone();
+                // The editor that asks is still being updated.
+                window.defer(cx, move |window, cx| {
+                    this.update(cx, |this, cx| this.open_file(&path, at, window, cx)).ok();
+                });
+                true
+            }));
+            editor.refresh(cx);
+            buffer
+        }));
+        if !document.generated() {
+            self.check(index, Duration::ZERO, cx);
+        }
+    }
+
+    /// Asks what is wrong with a file, unless it changes again before `delay`.
+    fn check(&mut self, index: usize, delay: Duration, cx: &mut Context<Self>) {
+        let Some(document) = self.documents.get_mut(index) else { return };
+        let Some(buffer) = document.buffer.clone() else { return };
+        let (editor, path) = (document.editor.clone(), document.path.clone());
+        document._check = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let text = editor.read_with(cx, |editor, _| editor.text().clone());
+            let found = match buffer.diagnostics(&text).await {
+                Ok(found) => found,
+                Err(error) => return log::warn!("checking {}: {error:#}", path.display()),
+            };
+            this.update(cx, |this, cx| {
+                let problems = found.iter().filter_map(|d| Problem::from_diagnostic(&path, d)).collect();
+                this.checked.insert(path, problems);
+                this.list_problems();
+                editor.update(cx, |editor, cx| {
+                    if let Some(shown) = editor.diagnostics_mut() {
+                        shown.reset(&text);
+                        shown.extend(found.into_iter().map(csharp::visible));
+                    }
+                    cx.notify();
+                });
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn list_problems(&mut self) {
+        let elsewhere = self.built.iter().filter(|p| !self.checked.contains_key(&p.path));
+        self.problems = Rc::new(self.checked.values().flatten().chain(elsewhere).cloned().collect());
+    }
+
     // Documents
 
+    /// `at` counts columns in UTF-16 units, as compilers do.
     fn open_file(
         &mut self,
         path: &Path,
@@ -242,6 +419,8 @@ impl Workspace {
                     {
                         document.dirty = true;
                         cx.notify();
+                        let index = this.documents.iter().position(|d| d.editor == editor);
+                        this.check(index.unwrap_or_default(), CHECK_DELAY, cx);
                     }
                 });
                 self.documents.push(Document {
@@ -249,8 +428,11 @@ impl Workspace {
                     format,
                     editor,
                     dirty: false,
+                    buffer: None,
+                    _check: gpui_kit::Task::ready(()),
                     _changes: changes,
                 });
+                self.connect(self.documents.len() - 1, cx);
                 self.documents.len() - 1
             }
         };
@@ -258,7 +440,10 @@ impl Workspace {
         if let Some(at) = at {
             self.documents[index]
                 .editor
-                .update(cx, |editor, cx| editor.set_cursor_position(at, window, cx));
+                .update(cx, |editor, cx| {
+                    let at = csharp::from_utf16(editor.text(), at);
+                    editor.set_cursor_position(at, window, cx);
+                });
         }
     }
 
@@ -341,7 +526,15 @@ impl Workspace {
     }
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.documents.remove(index);
+        let document = self.documents.remove(index);
+        if let Some(buffer) = &document.buffer {
+            buffer.close();
+        }
+        if document.dirty {
+            // They were about text that is gone now.
+            self.checked.remove(&document.path);
+            self.list_problems();
+        }
         let active = if index < self.active { self.active - 1 } else { self.active };
         self.activate(active.min(self.documents.len().saturating_sub(1)), window, cx);
     }
@@ -406,8 +599,11 @@ impl Workspace {
             Err(error) => return self.set_status(format!("{error:#}"), cx),
         };
         self.output = Rc::new(vec![format!("> dotnet {} {}", args.join(" "), target.display()).into()]);
-        self.problems = Rc::default();
+        self.built.clear();
         self.seen.clear();
+        let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
+        self.checked.retain(|path, _| open.contains(path));
+        self.list_problems();
         self.panel = Some(Panel::Output);
         self.job = Some((task, job));
         self.stopped = false;
@@ -444,7 +640,7 @@ impl Workspace {
                             problem.code.clone(),
                         );
                         if self.seen.insert(key) {
-                            Rc::make_mut(&mut self.problems).push(problem);
+                            self.built.push(problem);
                         }
                     }
                     output.push(line.into());
@@ -452,6 +648,8 @@ impl Workspace {
                 Event::Exited(code) => exited = Some(code),
             }
         }
+        self.list_problems();
+        let output = Rc::make_mut(&mut self.output);
         if output.len() > MAX_OUTPUT_LINES {
             output.drain(..output.len() - MAX_OUTPUT_LINES);
         }
@@ -651,7 +849,12 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .child(Editor::new(&document.editor).h_full().bordered(false)),
+                            .child(
+                                Editor::new(&document.editor)
+                                    .h_full()
+                                    .bordered(false)
+                                    .readonly(document.generated()),
+                            ),
                     ),
                 None => area
                     .items_center()
@@ -744,7 +947,7 @@ impl Workspace {
         StatusBar::new()
             .left(self.breadcrumb())
             .child(self.status.clone())
-            .right(place.unwrap_or_default())
+            .right(format!("{}   {}", self.server_status, place.unwrap_or_default()))
     }
 
     /// Where the open file sits: solution, folders, project, path.

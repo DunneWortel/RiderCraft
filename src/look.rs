@@ -35,6 +35,8 @@ pub fn apply(cx: &mut App) {
         ] {
             *color = hsla(PANEL);
         }
+        colors.popover = hsla(FRAME);
+        colors.popover_foreground = hsla(TEXT);
         colors.tab_active = hsla(LINE);
         colors.border = hsla(LINE);
         colors.foreground = hsla(TEXT);

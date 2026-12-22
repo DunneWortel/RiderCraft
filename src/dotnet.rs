@@ -53,17 +53,12 @@ impl Job {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
         }
-        let mut child = command.spawn().context("starting dotnet; is the .NET SDK installed?")?;
+        let mut child = hidden(&mut command).spawn().context("starting dotnet; is the .NET SDK installed?")?;
         let (tx, rx) = unbounded();
         let out = pump(child.stdout.take().context("no stdout")?, tx.clone());
         let err = pump(child.stderr.take().context("no stderr")?, tx.clone());
@@ -97,19 +92,23 @@ impl Job {
         }
         let id = child.id();
         #[cfg(windows)]
-        let ended = {
-            use std::os::windows::process::CommandExt as _;
-            Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &id.to_string()])
-                .creation_flags(0x0800_0000)
-                .output()
-        };
+        let ended = hidden(Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()])).output();
         #[cfg(unix)]
         let ended = Command::new("kill").args(["-TERM", "--", &format!("-{id}")]).output();
         if !ended.is_ok_and(|o| o.status.success()) {
             let _ = child.kill();
         }
     }
+}
+
+/// Keeps Windows from opening a console window for a command.
+pub fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
 }
 
 fn pump(stream: impl Read + Send + 'static, tx: UnboundedSender<Event>) -> thread::JoinHandle<()> {
@@ -124,6 +123,28 @@ fn pump(stream: impl Read + Send + 'static, tx: UnboundedSender<Event>) -> threa
             }
         }
     })
+}
+
+impl Problem {
+    /// Errors and warnings only: the rest are hints, for the editor alone.
+    pub fn from_diagnostic(path: &Path, found: &lsp_types::Diagnostic) -> Option<Self> {
+        Some(Self {
+            severity: match found.severity? {
+                lsp_types::DiagnosticSeverity::ERROR => Severity::Error,
+                lsp_types::DiagnosticSeverity::WARNING => Severity::Warning,
+                _ => return None,
+            },
+            path: path.to_path_buf(),
+            line: found.range.start.line + 1,
+            column: found.range.start.character + 1,
+            code: match &found.code {
+                Some(lsp_types::NumberOrString::String(code)) => code.clone(),
+                Some(lsp_types::NumberOrString::Number(code)) => code.to_string(),
+                None => String::new(),
+            },
+            message: found.message.clone(),
+        })
+    }
 }
 
 /// Parses `path(line,col): error CS0103: message [project]`.

@@ -13,6 +13,11 @@ Needs a Rust toolchain, the .NET SDK, and a graphics driver with Vulkan support.
 cargo run -- path/to/App.sln
 ```
 
+Completion, hover, go to definition (F12) and live errors in C# come from Microsoft's
+[Roslyn language server](https://www.nuget.org/packages/roslyn-language-server). It is downloaded
+with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
+your own copy.
+
 `cargo run --example gpu` opens a small window that shows which GPU and driver are in use.
 
 | Platform | State |

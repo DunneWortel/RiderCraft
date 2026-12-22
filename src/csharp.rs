@@ -1,0 +1,480 @@
+//! C# in the editor: completion, hover, definitions, colors and diagnostics,
+//! answered by the language server.
+//!
+//! The server counts columns in UTF-16 units and the editor in characters, so
+//! every position is converted on its way in and out.
+
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
+
+use anyhow::{Result, ensure};
+use futures::future::join_all;
+use gpui_kit::component::input::{
+    CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
+    HoverProvider, RopeExt as _,
+};
+use gpui_kit::{App, Task, Window, px};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
+    CompletionTriggerKind, Diagnostic, Hover, Location, LocationLink, Position, SemanticTokenType,
+    SemanticTokens, SemanticTokensLegend, TextEdit,
+};
+use ropey::Rope;
+use serde_json::{Value, json};
+
+use crate::lsp::Client;
+
+const MAX_COMPLETIONS: usize = 100;
+
+/// An open file as the server sees it.
+pub struct Buffer {
+    client: Client,
+    uri: String,
+    open: Cell<bool>,
+    version: Cell<i32>,
+    sent: RefCell<Rope>,
+    completions: Rc<RefCell<Option<Completions>>>,
+}
+
+impl Buffer {
+    pub fn open(client: Client, uri: String, text: &Rope) -> Rc<Self> {
+        client.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": uri, "languageId": "csharp", "version": 1, "text": text.to_string(),
+            }}),
+        );
+        Rc::new(Self {
+            client,
+            uri,
+            open: Cell::new(true),
+            version: Cell::new(1),
+            sent: RefCell::new(text.clone()),
+            completions: Rc::default(),
+        })
+    }
+
+    /// Makes this the source of the editor's language features.
+    pub fn attach(self: &Rc<Self>, editor: &mut EditorState) {
+        let lsp = editor.lsp_mut();
+        lsp.completion_provider = Some(self.clone());
+        lsp.hover_provider = Some(self.clone());
+        lsp.definition_provider = Some(self.clone());
+        lsp.semantic_tokens_provider = Some(self.clone());
+        lsp.completion_menu.max_width = px(480.);
+        lsp.set_completion_highlighter(Rc::new(|query, item| {
+            // After `list.`, the menu's query still starts with the dot.
+            let typed = query.trim_start_matches(|c| !is_word(c));
+            matched(typed, &item.label).map(|(_, ranges)| ranges).unwrap_or_default()
+        }));
+    }
+
+    pub fn close(&self) {
+        if self.open.replace(false) {
+            self.client.notify("textDocument/didClose", json!({ "textDocument": { "uri": self.uri } }));
+        }
+    }
+
+    pub fn saved(&self, text: &Rope) {
+        self.sync(text);
+        self.client.notify("textDocument/didSave", json!({ "textDocument": { "uri": self.uri } }));
+    }
+
+    pub fn diagnostics(&self, text: &Rope) -> impl Future<Output = Result<Vec<Diagnostic>>> + use<> {
+        let answer = self.ask("textDocument/diagnostic", text, json!({}));
+        let text = text.clone();
+        async move {
+            let answer = answer.await?;
+            let mut found: Vec<Diagnostic> = serde_json::from_value(answer["items"].clone())?;
+            for diagnostic in &mut found {
+                diagnostic.range = range_from_utf16(&text, diagnostic.range);
+            }
+            Ok(found)
+        }
+    }
+
+    /// Every request sends the text it is about first: the editor asks before
+    /// it announces a change.
+    fn sync(&self, text: &Rope) {
+        if !self.open.get() || *self.sent.borrow() == *text {
+            return;
+        }
+        self.version.set(self.version.get() + 1);
+        self.client.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": self.uri, "version": self.version.get() },
+                "contentChanges": [{ "text": text.to_string() }],
+            }),
+        );
+        self.sent.replace(text.clone());
+    }
+
+    fn ask(
+        &self,
+        method: &str,
+        text: &Rope,
+        mut params: Value,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        self.sync(text);
+        params["textDocument"] = json!({ "uri": self.uri });
+        let answer = self.open.get().then(|| self.client.request(method, params));
+        async move {
+            ensure!(answer.is_some(), "the file is closed");
+            answer.unwrap().await
+        }
+    }
+
+    fn ask_at(
+        &self,
+        method: &str,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        self.ask(method, text, json!({ "position": to_utf16(text, offset) }))
+    }
+}
+
+impl CompletionProvider for Buffer {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: CompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let word: usize =
+            text.slice(..offset).chars_at(offset).reversed().take_while(|c| is_word(*c)).map(char::len_utf8).sum();
+        let start = offset - word;
+        let typed = text.slice(start..offset).to_string();
+        if typed.starts_with(|c: char| c.is_ascii_digit()) {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
+        let asked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
+        if !asked
+            && let Some(known) = &*self.completions.borrow()
+            && known.covers(text, start, &typed)
+        {
+            return Task::ready(Ok(CompletionResponse::Array(known.menu(text, offset))));
+        }
+        let context = match text.slice(..start).chars_at(start).reversed().next() {
+            Some('.') if typed.is_empty() && !asked => json!({ "triggerKind": 2, "triggerCharacter": "." }),
+            _ => json!({ "triggerKind": 1 }),
+        };
+        let params = json!({ "position": to_utf16(text, offset), "context": context });
+        let answer = self.ask("textDocument/completion", text, params);
+        let (client, store, text) = (self.client.clone(), self.completions.clone(), text.clone());
+        cx.spawn(async move |_| {
+            let list = answer.await?;
+            let mut found = Completions {
+                before: text.slice(..start).into(),
+                typed,
+                complete: list["isIncomplete"] == false,
+                edit_start: match serde_json::from_value(list["itemDefaults"]["editRange"]["start"].clone()) {
+                    Ok(at) => text.position_to_offset(&from_utf16(&text, at)),
+                    Err(_) => start,
+                },
+                items: Vec::new(),
+            };
+            let data = &list["itemDefaults"]["data"];
+            let items = list["items"].as_array().or(list.as_array()).cloned().unwrap_or_default();
+            // An empty text means the edit has to be asked for, as with
+            // `override`. Those lists are short.
+            let (unfinished, ready): (Vec<_>, Vec<_>) =
+                items.into_iter().partition(|item| item["textEditText"] == "");
+            found.items.extend(ready.iter().filter_map(Completion::read));
+            let edits = unfinished.into_iter().take(MAX_COMPLETIONS).map(|mut item| {
+                if item["data"].is_null() {
+                    item["data"] = data.clone();
+                }
+                client.request("completionItem/resolve", item)
+            });
+            for item in join_all(edits).await.into_iter().flatten() {
+                found.items.extend(Completion::read_resolved(&item, &text));
+            }
+            let menu = found.menu(&text, offset);
+            store.replace(Some(found));
+            Ok(CompletionResponse::Array(menu))
+        })
+    }
+
+    fn is_completion_trigger(&self, _: usize, typed: &str, _: &mut App) -> bool {
+        let mut typed = typed.chars();
+        matches!((typed.next(), typed.next()), (Some(c), None) if c == '.' || is_word(c))
+    }
+}
+
+/// The server's list for one word, kept so that typing on filters it here.
+struct Completions {
+    before: Rope,
+    typed: String,
+    complete: bool,
+    edit_start: usize,
+    items: Vec<Completion>,
+}
+
+struct Completion {
+    label: String,
+    /// What typing is matched against.
+    name: String,
+    text: String,
+    /// Where the edit starts, when that is not at the word.
+    start: Option<usize>,
+    detail: Option<String>,
+}
+
+impl Completions {
+    fn covers(&self, text: &Rope, start: usize, typed: &str) -> bool {
+        self.complete
+            && typed.starts_with(&self.typed)
+            && self.before.len() == start
+            && text.slice(..start) == self.before
+    }
+
+    fn menu(&self, text: &Rope, offset: usize) -> Vec<CompletionItem> {
+        let typed = text.slice(self.edit_start.min(offset)..offset).to_string();
+        let mut found: Vec<_> =
+            self.items.iter().filter_map(|item| Some((matched(&typed, &item.name)?.0, item))).collect();
+        // Stable, so the server's order holds among equals.
+        found.sort_by_key(|(rank, _)| *rank);
+        found.truncate(MAX_COMPLETIONS);
+        let end = text.offset_to_position(offset);
+        found
+            .into_iter()
+            .map(|(_, item)| CompletionItem {
+                label: item.label.clone(),
+                detail: item.detail.clone(),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: lsp_types::Range {
+                        start: text.offset_to_position(item.start.unwrap_or(self.edit_start)),
+                        end,
+                    },
+                    new_text: item.text.clone(),
+                })),
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
+impl Completion {
+    fn read(item: &Value) -> Option<Self> {
+        let string = |value: &Value| value.as_str().map(str::to_string);
+        let label = string(&item["label"])?;
+        Some(Self {
+            name: string(&item["filterText"]).unwrap_or_else(|| label.clone()),
+            text: string(&item["textEdit"]["newText"])
+                .or_else(|| string(&item["textEditText"]))
+                .or_else(|| string(&item["insertText"]))
+                .unwrap_or_else(|| label.clone()),
+            start: None,
+            detail: string(&item["labelDetails"]["description"]).or_else(|| string(&item["detail"])),
+            label,
+        })
+    }
+
+    /// Roslyn puts larger edits into a command for the client to carry out.
+    fn read_resolved(item: &Value, text: &Rope) -> Option<Self> {
+        let edit = &item["command"]["arguments"][1];
+        let edit: TextEdit = serde_json::from_value(edit.clone()).ok()?;
+        Some(Self {
+            text: edit.new_text.replace("\r\n", "\n").trim_end_matches('\r').to_string(),
+            start: Some(text.position_to_offset(&from_utf16(text, edit.range.start))),
+            ..Self::read(item)?
+        })
+    }
+}
+
+impl HoverProvider for Buffer {
+    fn hover(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
+        let answer = self.ask_at("textDocument/hover", text, offset);
+        let text = text.clone();
+        cx.spawn(async move |_| {
+            let mut answer = answer.await?;
+            if let Some(value) = answer["contents"]["value"].as_str() {
+                answer["contents"]["value"] = value.replace("\r\n", "\n").trim().into();
+            }
+            let mut hover: Option<Hover> = serde_json::from_value(answer)?;
+            if let Some(range) = hover.as_mut().and_then(|hover| hover.range.as_mut()) {
+                *range = range_from_utf16(&text, *range);
+            }
+            Ok(hover)
+        })
+    }
+}
+
+impl DefinitionProvider for Buffer {
+    /// The target's range stays in UTF-16 columns: its file may not be open.
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<LocationLink>>> {
+        let answer = self.ask_at("textDocument/definition", text, offset);
+        cx.spawn(async move |_| {
+            let found: Option<Vec<Location>> = serde_json::from_value(answer.await?)?;
+            let link = |to: Location| LocationLink {
+                origin_selection_range: None,
+                target_uri: to.uri,
+                target_range: to.range,
+                target_selection_range: to.range,
+            };
+            Ok(found.into_iter().flatten().map(link).collect())
+        })
+    }
+}
+
+impl DocumentRangeSemanticTokensProvider for Buffer {
+    fn legend(&self) -> SemanticTokensLegend {
+        let names = self.client.token_types();
+        SemanticTokensLegend {
+            token_types: names.iter().map(|name| SemanticTokenType::new(style(name))).collect(),
+            token_modifiers: Vec::new(),
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let range = json!({ "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) });
+        let answer = self.ask("textDocument/semanticTokens/range", text, json!({ "range": range }));
+        cx.spawn(async move |_| Ok(serde_json::from_value(answer.await?)?))
+    }
+}
+
+/// The theme's name for a kind of token; empty leaves the color to the
+/// syntax highlighter, which already knows keywords, strings and comments.
+fn style(token: &str) -> &'static str {
+    match token {
+        "class" | "struct" | "interface" | "enum" | "delegate" | "recordClass" | "recordStruct"
+        | "typeParameter" | "type" => "type",
+        "method" | "function" | "extensionMethod" => "function",
+        "field" | "property" | "event" => "property",
+        "constant" | "enumMember" => "constant",
+        "parameter" | "variable" | "namespace" => "variable",
+        _ => "",
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// How well `typed` fits `name`, best first, and the bytes of `name` it hit:
+/// exact, prefix, prefix in another case, word starts (`wl` for `WriteLine`),
+/// then anywhere inside.
+fn matched(typed: &str, name: &str) -> Option<(u8, Vec<Range<usize>>)> {
+    if typed.is_empty() {
+        return Some((1, Vec::new()));
+    }
+    if name.starts_with(typed) {
+        return Some((u8::from(name != typed), vec![0..typed.len()]));
+    }
+    let letters: Vec<(usize, char)> = name.char_indices().collect();
+    let typed: Vec<char> = typed.chars().collect();
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let run = |at: usize| {
+        letters.len() - at >= typed.len() && letters[at..].iter().zip(&typed).all(|(l, t)| same(l.1, *t))
+    };
+    let bytes = |hits: Vec<usize>| {
+        hits.into_iter().map(|i| letters[i].0..letters[i].0 + letters[i].1.len_utf8()).collect()
+    };
+    if run(0) {
+        return Some((2, bytes((0..typed.len()).collect())));
+    }
+    let starts_word = |i: usize| {
+        i == 0
+            || !is_word(letters[i - 1].1)
+            || letters[i - 1].1 == '_'
+            || letters[i].1.is_uppercase() && !letters[i - 1].1.is_uppercase()
+    };
+    if let Some(hits) = words(&typed, letters.len(), &|i, c| same(letters[i].1, c), &starts_word, 0) {
+        return Some((3, bytes(hits)));
+    }
+    let at = (0..letters.len()).find(|at| run(*at))?;
+    Some((4, bytes((at..at + typed.len()).collect())))
+}
+
+/// Matches each character to the next letter, or to the start of a later word.
+fn words(
+    typed: &[char],
+    len: usize,
+    same: &impl Fn(usize, char) -> bool,
+    starts_word: &impl Fn(usize) -> bool,
+    from: usize,
+) -> Option<Vec<usize>> {
+    let Some((first, rest)) = typed.split_first() else {
+        return Some(Vec::new());
+    };
+    (from..len).filter(|i| (*i == from && from > 0 || starts_word(*i)) && same(*i, *first)).find_map(|i| {
+        let mut hits = words(rest, len, same, starts_word, i + 1)?;
+        hits.insert(0, i);
+        Some(hits)
+    })
+}
+
+fn to_utf16(text: &Rope, offset: usize) -> Position {
+    let at = text.offset_to_point(offset);
+    Position::new(at.row as u32, text.slice_line(at.row).byte_to_utf16_idx(at.column) as u32)
+}
+
+pub fn from_utf16(text: &Rope, at: Position) -> Position {
+    let line = text.slice_line(at.line as usize);
+    let column = line.utf16_to_byte_idx((at.character as usize).min(line.len_utf16()));
+    Position::new(at.line, line.slice(..column).chars().count() as u32)
+}
+
+/// Gives something like "; expected", which points between two characters, a
+/// character to underline.
+pub fn visible(mut diagnostic: Diagnostic) -> Diagnostic {
+    let range = &mut diagnostic.range;
+    if range.start == range.end {
+        match range.start.character.checked_sub(1) {
+            Some(before) => range.start.character = before,
+            None => range.end.character += 1,
+        }
+    }
+    diagnostic
+}
+
+fn range_from_utf16(text: &Rope, range: lsp_types::Range) -> lsp_types::Range {
+    lsp_types::Range { start: from_utf16(text, range.start), end: from_utf16(text, range.end) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_what_was_typed() {
+        let rank = |typed, name| matched(typed, name).map(|(rank, _)| rank);
+        assert_eq!(rank("Write", "Write"), Some(0));
+        assert_eq!(rank("Wri", "WriteLine"), Some(1));
+        assert_eq!(rank("wri", "WriteLine"), Some(2));
+        assert_eq!(rank("wl", "WriteLine"), Some(3));
+        assert_eq!(rank("wrli", "WriteLine"), Some(3));
+        assert_eq!(rank("line", "WriteLine"), Some(3));
+        assert_eq!(rank("rite", "WriteLine"), Some(4));
+        assert_eq!(rank("wx", "WriteLine"), None);
+        assert_eq!(matched("wl", "WriteLine").unwrap().1, [0..1, 5..6]);
+    }
+
+    #[test]
+    fn columns_convert_past_an_emoji() {
+        // The emoji is one character, two UTF-16 units and four bytes.
+        let text = Rope::from_str("a\n😀b");
+        assert_eq!(to_utf16(&text, 6), Position::new(1, 2));
+        assert_eq!(from_utf16(&text, Position::new(1, 2)), Position::new(1, 1));
+        assert_eq!(from_utf16(&text, Position::new(1, 99)), Position::new(1, 2));
+    }
+}
