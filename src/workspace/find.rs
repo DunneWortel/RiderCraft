@@ -392,6 +392,7 @@ pub(super) fn match_list(
             let line = StyledText::new(found.line.clone()).with_highlights([(found.hit.clone(), style)]);
             div()
                 .id(i)
+                .w_full()
                 .flex()
                 .items_center()
                 .gap_2()

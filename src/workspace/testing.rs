@@ -305,6 +305,7 @@ impl Workspace {
                 let arrow = if row.folded { IconName::ChevronRight } else { IconName::ChevronDown };
                 div()
                     .id(i)
+                    .w_full()
                     .debug_selector(|| format!("test-row-{i}"))
                     .flex()
                     .items_center()
@@ -345,7 +346,7 @@ impl Workspace {
                 let ((text, place), this) = (lines[i].clone(), this.clone());
                 // An empty line would have no height.
                 let text = if text.is_empty() { " ".into() } else { text };
-                let row = div().id(i).px_3().whitespace_nowrap().child(text);
+                let row = div().id(i).w_full().px_3().whitespace_nowrap().child(text);
                 match place {
                     Some(place) => row
                         .cursor_pointer()

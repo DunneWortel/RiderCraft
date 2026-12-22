@@ -23,7 +23,6 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable_panel,
     status_bar::StatusBar,
-    tab::{Tab, TabBar},
     tree::{Tree, TreeItem, TreeState},
     v_resizable,
 };
@@ -185,6 +184,7 @@ pub struct Workspace {
     panel: Option<Panel>,
     output: Rc<Vec<SharedString>>,
     output_scroll: UniformListScrollHandle,
+    tab_scroll: ScrollHandle,
     /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
@@ -226,6 +226,7 @@ impl Workspace {
             panel: Some(Panel::Output),
             output: Rc::default(),
             output_scroll: UniformListScrollHandle::new(),
+            tab_scroll: ScrollHandle::new(),
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
@@ -376,6 +377,9 @@ impl Workspace {
     fn show_search(&mut self, search: Entity<Search>, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
+        }
+        if let Some(document) = self.documents.get(self.active) {
+            document.editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
         }
         cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
             window.close_dialog(cx);
@@ -608,6 +612,7 @@ impl Workspace {
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        self.tab_scroll.scroll_to_item(index);
         match self.documents.get(index) {
             Some(document) => document.editor.update(cx, |editor, cx| editor.focus(window, cx)),
             None => self.focus.focus(window, cx),
@@ -954,7 +959,16 @@ impl Workspace {
         let projects: Vec<String> = runnable.iter().map(|p| p.name.clone()).collect();
         let selected = self.startup;
         let this = cx.entity();
-        TitleBar::new().child(
+        // Rider tints its title bar from the left.
+        let (edge, tint) = (rgb(look::FRAME), rgb(look::TINT));
+        let fade = |from, to| linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.));
+        let tint = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .child(div().w(px(200.)).h_full().bg(fade(edge, tint)))
+            .child(div().w(px(600.)).h_full().bg(fade(tint, edge)));
+        let bar = TitleBar::new().bg(transparent_black()).child(
             div()
                 .flex()
                 .flex_1()
@@ -1017,7 +1031,8 @@ impl Workspace {
                         .disabled(!running)
                         .on_click(cx.listener(|this, _, _, _| this.stop_job())),
                 ),
-        )
+        );
+        div().relative().flex_none().child(tint).child(bar)
     }
 
     fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1060,7 +1075,7 @@ impl Workspace {
                                 .child(div().w(px(12.)).flex_none().when(!is_file, |slot| {
                                     slot.child(Icon::new(arrow).xsmall().text_color(quiet))
                                 }))
-                                .child(Icon::new(icon).small().text_color(quiet))
+                                .child(Icon::new(icon).small().text_color(rgb(look::ICON)))
                                 .child(item.label.clone())
                                 .children(
                                     notes
@@ -1079,21 +1094,36 @@ impl Workspace {
 
     fn render_editors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let quiet = cx.theme().muted_foreground;
         let tabs = self.documents.iter().enumerate().map(|(index, document)| {
             let this = this.clone();
-            Tab::new()
-                .prefix(
-                    div()
-                        .pl_2()
-                        .child(Icon::new(file_icon(&document.path)).small().text_color(quiet)),
-                )
-                .label(if document.dirty {
+            let active = index == self.active;
+            let edge = if active { rgb(look::TAB_EDGE).into() } else { transparent_black() };
+            div()
+                .id(index)
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(28.))
+                .pl_2()
+                .pr_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(edge)
+                .text_sm()
+                .whitespace_nowrap()
+                .map(|tab| match active {
+                    true => tab.bg(rgb(look::TAB)),
+                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                })
+                .on_click(cx.listener(move |this, _, w, cx| this.activate(index, w, cx)))
+                .child(Icon::new(file_icon(&document.path)).small().text_color(rgb(look::ICON)))
+                .child(if document.dirty {
                     format!("{} •", document.name())
                 } else {
                     document.name()
                 })
-                .suffix(
+                .child(
                     Button::new(("close", index))
                         .ghost()
                         .xsmall()
@@ -1104,13 +1134,24 @@ impl Workspace {
                         }),
                 )
         });
+        let tabs: Vec<_> = tabs.collect();
         card(cx)
             .map(|area| match self.documents.get(self.active) {
                 Some(document) => area
                     .child(
-                        TabBar::new("documents").selected_index(self.active).children(tabs).on_click(
-                            cx.listener(|this, index: &usize, w, cx| this.activate(*index, w, cx)),
-                        ),
+                        div()
+                            .id("documents")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h(px(40.))
+                            .px_1()
+                            .border_b_1()
+                            .border_color(rgb(look::FRAME))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll)
+                            .children(tabs),
                     )
                     .child(
                         self.with_hint(div(), &document.editor, cx)
@@ -1141,12 +1182,24 @@ impl Workspace {
 
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
-            Button::new(id).ghost().small().label(label).selected(shown == panel).on_click(
-                cx.listener(move |this, _, _, cx| {
+            let on = shown == panel;
+            let edge = if on { rgb(look::EDGE).into() } else { transparent_black() };
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(edge)
+                .text_sm()
+                .cursor_pointer()
+                .when(on, |tab| tab.bg(rgb(look::FRAME)))
+                .hover(|tab| tab.bg(rgb(look::FRAME)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.panel = Some(panel);
                     cx.notify();
-                }),
-            )
+                }))
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
@@ -1189,6 +1242,7 @@ impl Workspace {
                             let place = format!("{file}:{}", problem.line);
                             div()
                                 .id(i)
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -1252,6 +1306,7 @@ impl Workspace {
             format!("Ln {}, Col {}   {ending}   UTF-8", at.line + 1, at.character + 1)
         });
         StatusBar::new()
+            .text_color(rgb(look::STATUS))
             .left(self.breadcrumb())
             .child(self.status.clone())
             .right(format!("{}   {}", self.server_status, place.unwrap_or_default()))
