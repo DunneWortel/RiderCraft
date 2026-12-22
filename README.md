@@ -41,4 +41,6 @@ language server, which has to be installed.
 | Linux | Vulkan; being brought up |
 | macOS | Not supported yet |
 
+[docs/parity.md](docs/parity.md) compares it with Rider, job by job.
+
 Vulkan on Windows comes from patched gpui crates: see [vendor/README.md](vendor/README.md).
