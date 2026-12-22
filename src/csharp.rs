@@ -616,13 +616,15 @@ impl DocumentRangeSemanticTokensProvider for Buffer {
 }
 
 /// The theme's name for a kind of token; empty leaves the color to the
-/// syntax highlighter, which already knows keywords, strings and comments.
+/// syntax highlighter, which already knows strings and comments. It takes
+/// `int` for a type like any other, so keywords are named here.
 fn style(token: &str) -> &'static str {
     match token {
         "class" | "struct" | "interface" | "enum" | "delegate" | "recordClass" | "recordStruct"
         | "typeParameter" | "type" => "type",
         "method" | "function" | "extensionMethod" => "function",
         "field" | "property" | "event" => "property",
+        "keyword" | "controlKeyword" => "keyword",
         "constant" | "enumMember" => "constant",
         "parameter" | "variable" | "namespace" => "variable",
         _ => "",
