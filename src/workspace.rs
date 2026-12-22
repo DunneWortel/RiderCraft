@@ -113,6 +113,7 @@ pub struct Workspace {
     problems: Rc<Vec<Problem>>,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     job: Option<(Task, Job)>,
+    stopped: bool,
     status: SharedString,
 }
 
@@ -138,6 +139,7 @@ impl Workspace {
             problems: Rc::default(),
             seen: HashSet::new(),
             job: None,
+            stopped: false,
             status: "Ready".into(),
         };
         if let Some(target) = target {
@@ -407,6 +409,7 @@ impl Workspace {
         self.seen.clear();
         self.panel = Panel::Output;
         self.job = Some((task, job));
+        self.stopped = false;
         self.set_status(format!("{}…", task.label()), cx);
         cx.spawn(async move |this, cx| {
             while let Some(first) = events.next().await {
@@ -455,9 +458,10 @@ impl Workspace {
         if let Some(code) = exited {
             self.job = None;
             let status = match code {
+                _ if self.stopped => format!("{} stopped", task.label()),
                 Some(0) => format!("{} succeeded", task.label()),
                 Some(code) => format!("{} failed (exit code {code})", task.label()),
-                None => format!("{} stopped", task.label()),
+                None => format!("{} was ended by a signal", task.label()),
             };
             if self.problems.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Panel::Problems;
@@ -467,8 +471,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn stop_job(&self) {
+    fn stop_job(&mut self) {
         if let Some((_, job)) = &self.job {
+            self.stopped = true;
             job.stop();
         }
     }

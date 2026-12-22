@@ -4,7 +4,7 @@
 # ///
 """Drives a running Halyard window without touching the real mouse.
 
-uv run scripts/drive.py shot out.png | click X Y | wait SECONDS   (chainable)
+uv run scripts/drive.py shot out.png | click X Y | type TEXT | wait SECONDS   (chainable)
 Coordinates are pixels in the screenshot.
 """
 
@@ -27,8 +27,12 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 def find():
-    hwnd = u.FindWindowW(None, "Halyard")
-    return hwnd or sys.exit("no Halyard window")
+    # The first start of a new build is slow.
+    for _ in range(80):
+        if hwnd := u.FindWindowW(None, "Halyard"):
+            return hwnd
+        time.sleep(0.25)
+    sys.exit("no Halyard window")
 
 
 def shot(hwnd, path):
@@ -56,8 +60,20 @@ def click(hwnd, x, y):
 args = iter(sys.argv[1:])
 for verb in args:
     if verb == "wait":
+        find()
         time.sleep(float(next(args)))
     elif verb == "shot":
         shot(find(), next(args))
     elif verb == "click":
         click(find(), int(next(args)), int(next(args)))
+    elif verb == "type":
+        hwnd = find()
+        for char in next(args):
+            if char == "\n":
+                u.PostMessageW(hwnd, 0x100, 0x0D, 0x1C0001)
+                u.PostMessageW(hwnd, 0x101, 0x0D, 0x1C0001)
+            else:
+                u.PostMessageW(hwnd, 0x102, ord(char), 1)
+            time.sleep(0.02)
+    else:
+        sys.exit(f"unknown command {verb}")

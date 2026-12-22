@@ -18,7 +18,7 @@ fn main() {
     let target: Option<PathBuf> =
         std::env::args_os().nth(1).and_then(|a| std::path::absolute(a).ok());
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         workspace::bind_keys(cx);
