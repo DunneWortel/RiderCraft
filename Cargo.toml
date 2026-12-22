@@ -14,7 +14,9 @@ log = "0.4"
 futures = "0.3"
 anyhow = "1"
 dirs = "6"
+debugger = { package = "ridercraft-debugger", path = "debugger" }
 lsp-types = "0.97"
+miniz_oxide = "0.9"
 regex = "1"
 roxmltree = "0.21"
 ropey = { version = "2.0.0-beta.1", features = ["metric_utf16"] }

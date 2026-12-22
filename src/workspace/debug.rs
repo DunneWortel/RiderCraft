@@ -397,9 +397,9 @@ impl Workspace {
         };
         self.set_status(status, cx);
         let start = cx.background_spawn(async move {
-            let debugger = debug::installed().map_or_else(debug::install, Ok)?;
+            let shim = debug::installed().map_or_else(debug::install, Ok)?;
             let launch = debug::target(&project)?;
-            let (client, events) = Client::start(&debugger, &launch)?;
+            let (client, events) = Client::start(&shim, &launch)?;
             anyhow::Ok((client, events, launch))
         });
         let run = cx.spawn_in(window, async move |this, cx| {

@@ -18,8 +18,11 @@ Completion, hover, go to definition (F12) and live errors in C# come from Micros
 with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
 your own copy.
 
-Debugging uses [netcoredbg](https://github.com/Samsung/netcoredbg). It is downloaded from its
-GitHub releases, and checked against a known hash, the first time you debug; set `RIDERCRAFT_DEBUGGER` to use your own copy.
+The debugger is part of RiderCraft: the crate in `debugger/` drives .NET's own debugging interface,
+ICorDebug, and runs in a process of its own. It needs Microsoft's library
+[dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim) to find a program's runtime,
+which is downloaded from NuGet, and checked against a known hash, the first time you debug; set
+`RIDERCRAFT_DBGSHIM` to use your own copy.
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition. While the
 program is stopped, hover over code for its value; double-click a value in the Debug panel to

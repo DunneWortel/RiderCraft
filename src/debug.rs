@@ -1,5 +1,6 @@
-//! Talks to the debugger netcoredbg: finds or downloads it, starts it, and
-//! carries the Debug Adapter Protocol over its pipes.
+//! Talks to the debugger, which is this program in a process of its own, over
+//! the Debug Adapter Protocol. Finds or downloads Microsoft's library that it
+//! needs to get at a program's runtime.
 
 use std::{
     collections::HashMap,
@@ -7,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc,
     },
@@ -16,21 +17,20 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use futures::{
-    channel::{
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
-        oneshot,
-    },
-    future::join_all,
+use futures::channel::{
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    oneshot,
 };
-use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::{dotnet, lsp};
 
-const VERSION: &str = "3.2.0-1092";
-const RELEASES: &str = "https://github.com/Samsung/netcoredbg/releases/download";
+/// The argument that makes this program a debugger.
+pub const SERVE: &str = "--debugger";
+/// The version of the package `Microsoft.Diagnostics.DbgShim`.
+const VERSION: &str = "10.0.750501";
+const PACKAGES: &str = "https://api.nuget.org/v3-flatcontainer";
 /// How many children of a value are shown.
 pub const MAX_CHILDREN: i64 = 200;
 
@@ -81,10 +81,9 @@ pub struct Variable {
 }
 
 impl Variable {
-    /// Whether there is something in it. The debugger counts static members
-    /// of a `null` too.
+    /// Whether there is something in it.
     pub fn holds(&self) -> bool {
-        self.children != 0 && self.value != "null"
+        self.children != 0
     }
 
     /// The type without its namespaces: `List<Person>`.
@@ -123,10 +122,11 @@ struct Inner {
 }
 
 impl Client {
-    pub fn start(debugger: &Path, launch: &Launch) -> Result<(Self, UnboundedReceiver<Event>)> {
-        let mut command = adapter(debugger);
-        // The program inherits these. The protocol has a place for them too, but
-        // on Windows only ASCII survives that.
+    /// `shim` is what `installed` or `install` found.
+    pub fn start(shim: &Path, launch: &Launch) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let mut command = Command::new(debugger()?);
+        command.arg(SERVE).env(debugger::SHIM, shim);
+        // The program inherits these.
         command.envs(launch.env.iter().map(|(name, value)| (name, value)));
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(unix)]
@@ -250,7 +250,7 @@ impl Client {
         let frames = answer["stackFrames"].as_array().context("no frames")?;
         let frame = |frame: &Value| Frame {
             id: number(&frame["id"]),
-            name: frame_name(&string(&frame["name"])),
+            name: string(&frame["name"]),
             path: frame["source"]["path"].as_str().filter(|path| !path.is_empty()).map(Into::into),
             row: (number(&frame["line"]) - 1).max(0) as usize,
         };
@@ -272,33 +272,25 @@ impl Client {
         for scope in scopes["scopes"].as_array().into_iter().flatten() {
             found.extend(self.variables(number(&scope["variablesReference"]), 0, MAX_CHILDREN).await?);
         }
-        Ok(self.described(found).await)
+        Ok(found)
     }
 
     pub async fn evaluate(&self, frame: i64, expression: &str) -> Result<Variable> {
         let ask = json!({ "expression": expression, "frameId": frame, "context": "watch" });
         let answer = self.request("evaluate", ask).await?;
-        let found = Variable {
+        Ok(Variable {
             name: expression.into(),
             value: string(&answer["result"]),
             kind: string(&answer["type"]),
             expression: expression.into(),
             children: number(&answer["variablesReference"]),
             ..Variable::default()
-        };
-        Ok(self.described(vec![found]).await.remove(0))
+        })
     }
 
-    /// What is inside a value. Collections show what they hold, not how.
+    /// What is inside a value.
     pub async fn children(&self, of: &Variable) -> Result<Vec<Variable>> {
-        let found = match collection(&of.kind) {
-            Some(collection) => match self.items(of, collection).await? {
-                Some(items) => items,
-                None => self.variables(of.children, 0, MAX_CHILDREN).await?,
-            },
-            None => self.variables(of.children, 0, MAX_CHILDREN).await?,
-        };
-        Ok(self.described(found).await)
+        self.variables(of.children, 0, MAX_CHILDREN).await
     }
 
     pub async fn set(&self, variable: &Variable, value: &str) -> Result<()> {
@@ -325,68 +317,6 @@ impl Client {
             slot: string(&variable["name"]),
         };
         Ok(found.iter().map(variable).collect())
-    }
-
-    /// Adds how many items collections have, as C#'s own debugger views do.
-    async fn described(&self, found: Vec<Variable>) -> Vec<Variable> {
-        join_all(found.into_iter().map(|mut variable| async move {
-            if let Some(collection) = collection(&variable.kind)
-                && variable.children != 0
-                && let Ok(fields) = self.variables(variable.children, 0, MAX_CHILDREN).await
-                && let Some(count) = collection.count(&fields)
-            {
-                variable.value = format!("Count = {count}");
-            }
-            variable
-        }))
-        .await
-    }
-
-    async fn items(&self, of: &Variable, collection: Collection) -> Result<Option<Vec<Variable>>> {
-        let fields = self.variables(of.children, 0, MAX_CHILDREN).await?;
-        let (Some(count), Some(store)) = (collection.count(&fields), collection.store(&fields)) else {
-            return Ok(None);
-        };
-        let whole = |expression: &str| match expression.contains(' ') {
-            true => format!("({expression})"),
-            false => expression.to_string(),
-        };
-        let of = whole(&of.expression);
-        if let Collection::List = collection {
-            let mut items = self.variables(store.children, 0, count.min(MAX_CHILDREN)).await?;
-            items.truncate(count as usize);
-            for (index, item) in items.iter_mut().enumerate() {
-                item.expression = format!("{of}[{index}]");
-            }
-            return Ok(Some(items));
-        }
-        // Slots of removed entries lie between those in use.
-        let slots = self.variables(store.children, 0, MAX_CHILDREN).await?;
-        let slots = join_all(slots.iter().map(|slot| self.variables(slot.children, 0, MAX_CHILDREN))).await;
-        let mut items = Vec::new();
-        for parts in slots {
-            let parts = parts?;
-            let part = |name: &str| parts.iter().find(|p| p.name.eq_ignore_ascii_case(name));
-            let used = part("next").and_then(|next| next.value.parse::<i64>().ok()).is_some_and(|n| n >= -1);
-            let Some(value) = part("value").filter(|_| used) else { continue };
-            let mut item = value.clone();
-            item.expression = String::new();
-            item.name = match part("key") {
-                Some(key) => {
-                    // An object's text is its type, which finds nothing.
-                    if !key.value.starts_with('{') {
-                        item.expression = format!("{of}[{}]", key.value);
-                    }
-                    format!("[{}]", key.value)
-                }
-                None => format!("[{}]", items.len()),
-            };
-            items.push(item);
-            if items.len() as i64 == count {
-                break;
-            }
-        }
-        Ok(Some(items))
     }
 
     /// Ends the program and the debugger.
@@ -486,56 +416,6 @@ fn number(value: &Value) -> i64 {
 
 fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
-}
-
-#[derive(Clone, Copy)]
-enum Collection {
-    List,
-    Hashed,
-}
-
-/// Whether the type is a collection whose insides are known.
-fn collection(kind: &str) -> Option<Collection> {
-    let name = kind.strip_prefix("System.Collections.Generic.")?;
-    // `List<int>[]` and `List<int>.Enumerator` are something else.
-    let (name, _) = name.strip_suffix('>')?.split_once('<')?;
-    match name {
-        "List" => Some(Collection::List),
-        "Dictionary" | "HashSet" => Some(Collection::Hashed),
-        _ => None,
-    }
-}
-
-impl Collection {
-    fn count(self, fields: &[Variable]) -> Option<i64> {
-        let field = |name: &str| fields.iter().find(|f| f.name == name)?.value.parse::<i64>().ok();
-        match self {
-            Collection::List => field("_size"),
-            Collection::Hashed => Some(field("_count")? - field("_freeCount").unwrap_or(0)),
-        }
-    }
-
-    fn store(self, fields: &[Variable]) -> Option<&Variable> {
-        let name = match self {
-            Collection::List => "_items",
-            Collection::Hashed => "_entries",
-        };
-        fields.iter().find(|field| field.name == name)
-    }
-}
-
-/// Names methods as they are in the code, not as the compiler renames them.
-fn frame_name(name: &str) -> String {
-    static RULES: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
-        [
-            // async methods and iterators, local functions, lambdas
-            (r"<([^.()]+)>d__\d+(?:<[^()]*>)?\.MoveNext\(.*\)$", "$1()"),
-            (r"<[^.()]*>g__(\w+)\|[\d_]+", "$1"),
-            (r"(?:<>c(?:__DisplayClass[\d_]+)?(?:<[^.()]*>)?\.)?<([^.()]*)>b__[\d_]+", "$1.AnonymousMethod"),
-        ]
-        .map(|(rule, to)| (Regex::new(rule).expect("a pattern"), to))
-    });
-    RULES.iter().fold(name.to_string(), |name, (rule, to)| rule.replace(&name, *to).into_owned())
 }
 
 // What to run
@@ -639,93 +519,110 @@ fn split(line: &str) -> Vec<String> {
 
 // The debugger's files
 
-fn adapter(debugger: &Path) -> Command {
-    const HOW: &str = "--interpreter=vscode";
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // It hands on the program's output as it comes, in the console's
-        // encoding, so the console has to be set to UTF-8 first.
-        let mut command = Command::new("cmd.exe");
-        command.raw_arg(format!("/d /s /c \"chcp 65001 >nul & \"{}\" {HOW}\"", debugger.display()));
-        command
+/// The program that debugs.
+fn debugger() -> Result<PathBuf> {
+    // A test's own executable is no debugger, but its workspace has one.
+    if cfg!(test) {
+        let name = format!("ridercraft-debugger{}", std::env::consts::EXE_SUFFIX);
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug").join(name));
     }
-    #[cfg(not(windows))]
-    {
-        let mut command = Command::new(debugger);
-        command.arg(HOW);
-        command
-    }
+    std::env::current_exe().context("finding this program")
 }
 
-/// Where the debugger is, if this version of it is installed.
+/// Where the library is that finds a program's runtime, if this version of it
+/// is there.
 pub fn installed() -> Option<PathBuf> {
-    if let Some(debugger) = std::env::var_os("RIDERCRAFT_DEBUGGER") {
-        return Some(debugger.into());
+    if let Some(shim) = std::env::var_os(debugger::SHIM) {
+        return Some(shim.into());
     }
-    Some(inside(&home()?)).filter(|debugger| debugger.is_file())
+    Some(place()?).filter(|shim| shim.is_file())
 }
 
-fn home() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("RiderCraft").join("netcoredbg").join(VERSION))
+fn place() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("RiderCraft").join("dbgshim").join(VERSION).join(library()))
 }
 
-fn inside(home: &Path) -> PathBuf {
-    home.join("netcoredbg").join(format!("netcoredbg{}", std::env::consts::EXE_SUFFIX))
+fn library() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "dbgshim.dll",
+        "macos" => "libdbgshim.dylib",
+        _ => "libdbgshim.so",
+    }
 }
 
-/// The download for this system, and its SHA-256.
+/// The package for this system, and its SHA-256.
 fn package() -> Result<(&'static str, &'static str)> {
     Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => {
-            ("win64.zip", "3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a")
+        ("windows", "x86_64") => ("win-x64", "7441fb0c0a14ea705cdc208a4db19a5e238e736699228691712cb90cc4dbf069"),
+        ("windows", "aarch64") => ("win-arm64", "94b3d0a997bb0c0ddeb870901a7068a67e2d0974941a81ff7a726d62d031108b"),
+        ("linux", "x86_64") if cfg!(target_env = "musl") => {
+            ("linux-musl-x64", "987545daa10e1f22b29edf20a65ac248d10f1228e4d28a437ec8088916524ce6")
         }
-        ("linux", "x86_64") => {
-            ("linux-amd64.tar.gz", "080eb3b2d2152465f599d3b33d1ee6e747794e11cc0a3773ec689f5e5f2c5afa")
-        }
-        ("linux", "aarch64") => {
-            ("linux-arm64.tar.gz", "065ff49badec8a695dbea2de6ab6a330c774a191e426a217ab8cc05250627ccb")
-        }
-        ("macos", "aarch64") => {
-            ("osx-arm64.zip", "f4fa33b3ff874910cc184b4bb3b9c56d0abdf5c6521cee0b144d7c6e4a6e59ea")
-        }
+        ("linux", "x86_64") => ("linux-x64", "788a66a8404dfc649abc2ef8765e7285e11bad963cab1dd0c662c5127c39bb5b"),
+        ("linux", "aarch64") => ("linux-arm64", "659c9720619d0b14368cb17b13dd994236cbae2d57d3c29b6bb3bba3becf891b"),
+        ("macos", "x86_64") => ("osx-x64", "6020d952571c8343618a0225f43e106f79199591ba25d7f1ff972152cc193e70"),
+        ("macos", "aarch64") => ("osx-arm64", "296ee95409af7ee336b3ca2dc8f0d83820a127e59ed576c110ca03a65bfb0ad5"),
         (os, arch) => bail!("there is no debugger for {os} on {arch}"),
     })
 }
 
-/// Downloads the debugger from its GitHub release. A few MB.
+/// Downloads the library from NuGet. A few MB.
 pub fn install() -> Result<PathBuf> {
-    let (package, hash) = package()?;
-    let home = home().context("no folder for application data")?;
-    // Unpacked beside its place and then moved there, so it is whole or absent.
-    let work = home.with_file_name(format!("{VERSION}.{}", std::process::id()));
-    let done = download(package, hash, &work).and_then(|()| {
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::rename(&work, &home).context("moving the debugger into place")
-    });
-    let _ = std::fs::remove_dir_all(&work);
-    done?;
-    let debugger = inside(&home);
-    ensure!(debugger.is_file(), "the download holds no debugger");
-    Ok(debugger)
+    let (system, hash) = package()?;
+    let place = place().context("no folder for application data")?;
+    let home = place.parent().context("no folder")?;
+    std::fs::create_dir_all(home)?;
+    let name = format!("microsoft.diagnostics.dbgshim.{system}");
+    // Another one may be doing the same.
+    let archive = home.join(format!("{name}.{}", std::process::id()));
+    let done = download(&format!("{PACKAGES}/{name}/{VERSION}/{name}.{VERSION}.nupkg"), hash, &archive);
+    let _ = std::fs::remove_file(&archive);
+    let library = member(&done?, &format!("runtimes/{system}/native/{}", library()))?;
+    // Written beside its place and then moved there, so it is whole or absent.
+    std::fs::write(&archive, library)?;
+    std::fs::rename(&archive, &place).context("moving the debugger's library into place")?;
+    Ok(place)
 }
 
-fn download(package: &str, hash: &str, work: &Path) -> Result<()> {
-    std::fs::create_dir_all(work)?;
-    let archive = work.join(package);
-    let url = format!("{RELEASES}/{VERSION}/netcoredbg-{package}");
+fn download(url: &str, hash: &str, to: &Path) -> Result<Vec<u8>> {
     let from = ["-fsSL", "--proto", "=https", "--retry", "2", "--connect-timeout", "20", "-o"];
-    run(tool("curl").args(from).arg(&archive).arg(url))?;
-    let found = Sha256::digest(std::fs::read(&archive)?);
-    let found: String = found.iter().map(|byte| format!("{byte:02x}")).collect();
+    run(tool("curl").args(from).arg(to).arg(url))?;
+    let data = std::fs::read(to)?;
+    let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
     ensure!(found == hash, "the download is not the expected file");
-    run(tool("tar").arg("-xf").arg(package).current_dir(work))?;
-    std::fs::remove_file(&archive)?;
-    Ok(())
+    Ok(data)
 }
 
-/// The system's own: on Windows another `tar` may come first in the path, one
-/// that cannot read zip files.
+/// A file in a zip file.
+fn member(zip: &[u8], name: &str) -> Result<Vec<u8>> {
+    let number = |at: usize, size: usize| {
+        let bytes = zip.get(at..at + size).context("the zip file is cut off")?;
+        anyhow::Ok(bytes.iter().rev().fold(0, |number, byte| number << 8 | *byte as usize))
+    };
+    let end = zip.windows(4).rposition(|bytes| bytes == b"PK\x05\x06").context("not a zip file")?;
+    let mut at = number(end + 16, 4)?;
+    for _ in 0..number(end + 10, 2)? {
+        let length = number(at + 28, 2)?;
+        if zip.get(at + 46..at + 46 + length) == Some(name.as_bytes()) {
+            let (how, packed, size, header) =
+                (number(at + 10, 2)?, number(at + 20, 4)?, number(at + 24, 4)?, number(at + 42, 4)?);
+            let start = header + 30 + number(header + 26, 2)? + number(header + 28, 2)?;
+            let data = zip.get(start..start + packed).context("the zip file is cut off")?;
+            let data = match how {
+                0 => data.to_vec(),
+                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, size)
+                    .map_err(|error| anyhow!("unpacking {name}: {error}"))?,
+                _ => bail!("{name} is packed in an unknown way"),
+            };
+            ensure!(data.len() == size, "{name} is not whole");
+            return Ok(data);
+        }
+        at += 46 + length + number(at + 30, 2)? + number(at + 32, 2)?;
+    }
+    bail!("the download holds no {name}")
+}
+
+/// The system's own.
 fn tool(name: &str) -> Command {
     match std::env::var_os("SystemRoot") {
         Some(root) if cfg!(windows) => {
@@ -762,31 +659,6 @@ mod tests {
         assert_eq!(split(r#"exec "C:\a b\App.dll"  --name "x y" "" "#), ["exec", r"C:\a b\App.dll", "--name", "x y", ""]);
         assert_eq!(split(r#"--json {\"a\":1}"#), ["--json", r#"{"a":1}"#]);
         assert!(split("  ").is_empty());
-    }
-
-    #[test]
-    fn frames_are_named_as_in_the_code() {
-        for (name, plain) in [
-            ("Program.<<Main>$>d__0.MoveNext()", "Program.<Main>$()"),
-            ("App.Shop.<Load>d__3.MoveNext()", "App.Shop.Load()"),
-            ("Program.<<Main>$>g__Fail|0_2()", "Program.Fail()"),
-            ("App.Shop.<>c__DisplayClass1_0.<Load>b__0(int x)", "App.Shop.Load.AnonymousMethod(int x)"),
-            ("App.Shop.Load()", "App.Shop.Load()"),
-        ] {
-            assert_eq!(frame_name(name), plain);
-        }
-    }
-
-    #[test]
-    fn only_whole_collections_count_as_collections() {
-        assert!(matches!(collection("System.Collections.Generic.List<int>"), Some(Collection::List)));
-        assert!(matches!(
-            collection("System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<int>>"),
-            Some(Collection::Hashed)
-        ));
-        assert!(collection("System.Collections.Generic.List<int>[]").is_none());
-        assert!(collection("System.Collections.Generic.List<int>.Enumerator").is_none());
-        assert!(collection("App.List<int>").is_none());
     }
 
     #[test]
@@ -856,10 +728,13 @@ throw new InvalidOperationException("done for");
         .unwrap();
         let built = Command::new("dotnet").arg("build").arg(&project).output().unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stdout));
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["build", "-q", "-p", "ridercraft-debugger"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+        assert!(cargo.status().unwrap().success());
 
-        let debugger = installed().map_or_else(install, Ok).unwrap();
+        let shim = installed().map_or_else(install, Ok).unwrap();
         let launch = target(&project).unwrap();
-        let (client, mut events) = Client::start(&debugger, &launch).unwrap();
+        let (client, mut events) = Client::start(&shim, &launch).unwrap();
         let mut output = String::new();
         block_on(async {
             let mut next = async |output: &mut String| loop {
@@ -884,10 +759,10 @@ throw new InvalidOperationException("done for");
             assert_eq!((local("i").value.as_str(), local("sum").value.as_str()), ("3", "3"));
             assert_eq!((local("names").value.as_str(), local("ages").value.as_str()), ("Count = 2", "Count = 1"));
             let items = client.children(local("names")).await.unwrap();
-            let items: Vec<_> = items.iter().map(|v| (v.name.as_str(), v.value.as_str())).collect();
+            let items: Vec<_> = items.iter().take(2).map(|v| (v.name.as_str(), v.value.as_str())).collect();
             assert_eq!(items, [("[0]", "\"ann\""), ("[1]", "\"bob\"")]);
             let ages = client.children(local("ages")).await.unwrap();
-            assert_eq!(ages.len(), 1);
+            assert_eq!((ages.len(), ages[1].name.as_str()), (2, "Raw View"));
             assert_eq!((ages[0].name.as_str(), ages[0].value.as_str()), ("[\"bob\"]", "4"));
             assert_eq!(client.evaluate(frames[0].id, &ages[0].expression).await.unwrap().value, "4");
             assert_eq!(client.evaluate(frames[0].id, "sum * 2").await.unwrap().value, "6");
