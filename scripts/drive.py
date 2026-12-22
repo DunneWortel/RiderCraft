@@ -39,8 +39,8 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 title = "RiderCraft"
-KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28, "f12": 0x7B,
-        "f2": 0x71, "space": 0x20, "\\": 0xDC}
+KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28,
+        "break": 0x03, **{f"f{n}": 0x6F + n for n in range(1, 13)}, "space": 0x20, "\\": 0xDC}
 MODIFIERS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12}
 
 
