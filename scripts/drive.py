@@ -4,10 +4,10 @@
 # ///
 """Drives a running RiderCraft window without touching the real mouse.
 
-uv run scripts/drive.py shot out.png | click X Y | type TEXT | wait SECONDS
-    | size W H | window TITLE   (chainable)
+uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
+    | key NAME | wait SECONDS | size W H | window TITLE   (chainable)
 `window` picks another program, such as Rider's window for a comparison.
-Coordinates are pixels in the screenshot.
+Coordinates are pixels in the screenshot; key names are those in KEYS.
 """
 
 import ctypes, sys, time
@@ -29,6 +29,7 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 title = "RiderCraft"
+KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28, "f12": 0x7B}
 
 
 def find():
@@ -55,11 +56,20 @@ def shot(hwnd, path):
     print(path, r.right, r.bottom)
 
 
-def click(hwnd, x, y):
+def mouse(hwnd, x, y, *messages):
     at = y << 16 | x
-    for message, buttons in ((0x200, 0), (0x201, 1), (0x202, 0)):
+    for message, buttons in messages:
         u.PostMessageW(hwnd, message, buttons, at)
         time.sleep(0.05)
+
+
+def press(hwnd, key):
+    scan = u.MapVirtualKeyW(key, 0) << 16 | 1
+    if key in range(0x23, 0x29):
+        scan |= 1 << 24  # an extended key, not the number pad's
+    u.PostMessageW(hwnd, 0x100, key, scan)
+    u.PostMessageW(hwnd, 0x101, key, scan)
+    time.sleep(0.05)
 
 
 args = iter(sys.argv[1:])
@@ -74,13 +84,16 @@ for verb in args:
     elif verb == "shot":
         shot(find(), next(args))
     elif verb == "click":
-        click(find(), int(next(args)), int(next(args)))
+        mouse(find(), int(next(args)), int(next(args)), (0x200, 0), (0x201, 1), (0x202, 0))
+    elif verb == "move":
+        mouse(find(), int(next(args)), int(next(args)), (0x200, 0))
+    elif verb == "key":
+        press(find(), KEYS[next(args)])
     elif verb == "type":
         hwnd = find()
         for char in next(args):
             if char == "\n":
-                u.PostMessageW(hwnd, 0x100, 0x0D, 0x1C0001)
-                u.PostMessageW(hwnd, 0x101, 0x0D, 0x1C0001)
+                press(hwnd, KEYS["enter"])
             else:
                 u.PostMessageW(hwnd, 0x102, ord(char), 1)
             time.sleep(0.02)
