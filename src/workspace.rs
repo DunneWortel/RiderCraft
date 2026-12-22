@@ -46,6 +46,7 @@ mod debug;
 mod find;
 mod hint;
 mod testing;
+mod heap;
 mod views;
 #[cfg(test)]
 mod tests;

@@ -28,7 +28,7 @@ Click beside a line number for a breakpoint, or right-click there to give it a c
 hit count, to have it print something instead of stopping, to let it wait until another breakpoint
 was hit, or to remove it after its first stop. While the program is stopped, hover over code for its
 value; double-click a value in the Debug panel to change it. The panel also shows the stacks of all
-threads together, memory (by address or C#; double-click a byte to change it), modules and tasks.
+threads together, memory (the objects on the heap by class, what was added since the last look, and each object), bytes (by address or C#; double-click one to change it), modules and tasks.
 
 Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
 that RiderCraft attached to lets it run on.

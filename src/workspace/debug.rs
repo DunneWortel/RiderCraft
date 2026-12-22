@@ -28,6 +28,7 @@ use super::{
     Debug, MAX_OUTPUT_LINES, Panel, Task, Workspace,
     breakpoints::{Gutter, SharedMarks},
     button,
+    heap::Heap,
     views::{Found, View, thread_name},
 };
 use crate::{
@@ -73,6 +74,10 @@ pub(super) struct Debugger {
     pub pages: i64,
     pub memory_scroll: UniformListScrollHandle,
     _place: Subscription,
+    /// Which classes or modules to list.
+    pub class_filter: Entity<InputState>,
+    pub module_filter: Entity<InputState>,
+    _filters: [Subscription; 2],
     input: Entity<InputState>,
     frame_scroll: UniformListScrollHandle,
     _input: Subscription,
@@ -87,7 +92,8 @@ pub(super) struct Session {
     /// The frame to show next, and its method.
     aim: Option<(usize, String)>,
     pub found: Found,
-    threads: Vec<(i64, String)>,
+    pub heap: Heap,
+    pub threads: Vec<(i64, String)>,
     pub frames: Rc<Vec<Frame>>,
     pub frame: usize,
     pub rows: Rc<Vec<Row>>,
@@ -122,7 +128,7 @@ pub(super) struct Session {
 #[derive(Clone, Debug)]
 pub(super) struct Row {
     /// The names that lead to it.
-    path: String,
+    pub path: String,
     depth: usize,
     pub variable: Variable,
     open: bool,
@@ -131,8 +137,14 @@ pub(super) struct Row {
     failed: bool,
 }
 
-#[cfg(test)]
 impl Row {
+    /// One that is inside of what is at `path`.
+    pub fn new(path: &str, depth: usize, variable: Variable) -> Self {
+        let path = format!("{path}\n{}", variable.name);
+        Self { path, depth, variable, open: false, watch: None, failed: false }
+    }
+
+    #[cfg(test)]
     pub fn text(&self) -> String {
         format!("{}{} = {}", "  ".repeat(self.depth), self.variable.name, self.variable.value)
     }
@@ -141,6 +153,15 @@ impl Row {
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Expression to watch (Enter)"));
+        let mut filter = || cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let (class_filter, module_filter) = (filter(), filter());
+        let filters = [&class_filter, &module_filter].map(|filter| {
+            cx.subscribe(filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+        });
         let place = cx.new(|cx| InputState::new(window, cx).placeholder("Address or expression (Enter)"));
         Self {
             marks: SharedMarks::default(),
@@ -161,6 +182,9 @@ impl Debugger {
                 }
             }),
             place,
+            _filters: filters,
+            class_filter,
+            module_filter,
             _input: cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_string();
@@ -188,19 +212,20 @@ async fn list(client: &Client, frame: i64, watches: &[String], open: &HashSet<St
         let path = format!("watch\n{watch}");
         stack.push(Row { path, depth: 0, variable, open: false, watch: Some(index), failed });
     }
-    let row = |path: &str, depth, variable: Variable| {
-        let path = format!("{path}\n{}", variable.name);
-        Row { path, depth, variable, open: false, watch: None, failed: false }
-    };
     match client.locals(frame).await {
-        Ok(locals) => stack.extend(locals.into_iter().map(|variable| row("", 0, variable))),
+        Ok(locals) => stack.extend(locals.into_iter().map(|variable| Row::new("", 0, variable))),
         Err(error) => {
             let value = format!("{error:#}");
-            let mut row = row("", 0, Variable { name: "Locals".into(), value, ..Variable::default() });
+            let mut row = Row::new("", 0, Variable { name: "Locals".into(), value, ..Variable::default() });
             row.failed = true;
             stack.push(row);
         }
     }
+    unfolded(client, stack, open).await
+}
+
+/// The rows, each with what is unfolded in it.
+pub(super) async fn unfolded(client: &Client, mut stack: Vec<Row>, open: &HashSet<String>) -> Vec<Row> {
     stack.reverse();
     let mut rows = Vec::new();
     while let Some(mut next) = stack.pop() {
@@ -210,11 +235,57 @@ async fn list(client: &Client, frame: i64, watches: &[String], open: &HashSet<St
         {
             next.open = true;
             let children = children.into_iter().rev();
-            stack.extend(children.map(|child| row(&next.path, next.depth + 1, child)));
+            stack.extend(children.map(|child| Row::new(&next.path, next.depth + 1, child)));
         }
         rows.push(next);
     }
     rows
+}
+
+/// A name and its value, as in lists of them.
+pub(super) fn value_line(id: usize, row: &Row, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let quiet = theme.muted_foreground;
+    let variable = &row.variable;
+    let arrow = if row.open { IconName::ChevronDown } else { IconName::ChevronRight };
+    let color = match variable.value.chars().next() {
+        _ if row.failed => theme.danger,
+        Some('"' | '\'') => rgb(look::STRING).into(),
+        Some('0'..='9' | '-') => rgb(look::NUMBER).into(),
+        _ => theme.foreground,
+    };
+    // One line each, and no longer than anyone reads.
+    let value: String = variable.value.chars().take(400).collect();
+    let value = value.replace(['\r', '\n'], " ");
+    div()
+        .id(id)
+        .group("value")
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .pl(px(8. + 16. * row.depth as f32))
+        .pr_2()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .hover(|line| line.bg(theme.list_hover))
+        .child(
+            div()
+                .flex_none()
+                .w(px(14.))
+                .when(variable.holds(), |slot| slot.child(Icon::new(arrow).xsmall().text_color(quiet))),
+        )
+        .when(row.watch.is_some(), |line| line.child(Icon::new(IconName::Eye).xsmall().text_color(quiet)))
+        .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
+        .child(div().flex_none().text_color(quiet).child("="))
+        .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
+            let kind = format!("{{{}}}", variable.short_kind());
+            line.child(div().min_w_0().truncate().text_color(quiet).child(kind))
+        })
+        .child(match value.len() {
+            0..20 => div().flex_none().text_color(color).child(value),
+            _ => div().min_w(px(140.)).truncate().text_color(color).child(value),
+        })
 }
 
 /// Where breakpoints are kept between runs, by solution.
@@ -854,6 +925,7 @@ impl Workspace {
         session.stopped = false;
         session.turn += 1;
         (session._look, session._values) = (None, None);
+        session.heap.go();
         *self.debugger.paused.borrow_mut() = None;
         let (turn, name) = (session.turn, session.name.clone());
         self.set_status(format!("Debugging {name}"), cx);
@@ -1355,51 +1427,12 @@ impl Workspace {
         let rows = session.map(|session| session.rows.clone()).unwrap_or_default();
         let this = cx.entity();
         let list = uniform_list("values", rows.len(), move |range, _, cx| {
-            let theme = cx.theme();
-            let quiet = theme.muted_foreground;
             let row = |i: usize| {
                 let (row, this) = (&rows[i], this.clone());
                 let variable = row.variable.clone();
                 let holds = variable.holds();
-                let arrow = if row.open { IconName::ChevronDown } else { IconName::ChevronRight };
-                let color = match variable.value.chars().next() {
-                    _ if row.failed => theme.danger,
-                    Some('"' | '\'') => rgb(look::STRING).into(),
-                    Some('0'..='9' | '-') => rgb(look::NUMBER).into(),
-                    _ => theme.foreground,
-                };
-                // One line each, and no longer than anyone reads.
-                let value: String = variable.value.chars().take(400).collect();
-                let value = value.replace(['\r', '\n'], " ");
                 let remove = this.clone();
-                div()
-                    .id(i)
-                    .group("value")
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8. + 16. * row.depth as f32))
-                    .pr_2()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .hover(|line| line.bg(theme.list_hover))
-                    .child(div().flex_none().w(px(14.)).when(holds, |slot| {
-                        slot.child(Icon::new(arrow).xsmall().text_color(quiet))
-                    }))
-                    .when(row.watch.is_some(), |line| {
-                        line.child(Icon::new(IconName::Eye).xsmall().text_color(quiet))
-                    })
-                    .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
-                    .child(div().flex_none().text_color(quiet).child("="))
-                    .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
-                        let kind = format!("{{{}}}", variable.short_kind());
-                        line.child(div().min_w_0().truncate().text_color(quiet).child(kind))
-                    })
-                    .child(match value.len() {
-                        0..20 => div().flex_none().text_color(color).child(value),
-                        _ => div().min_w(px(140.)).truncate().text_color(color).child(value),
-                    })
+                value_line(i, row, cx)
                     .children(row.watch.map(|index| {
                         div().flex_1().flex().justify_end().child(
                             button("unwatch", IconName::X, "Remove").xsmall().on_click(

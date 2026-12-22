@@ -108,6 +108,16 @@ pub struct Module {
     pub symbols: String,
 }
 
+/// A class with objects on the heap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Class {
+    pub id: String,
+    pub name: String,
+    pub count: u64,
+    /// The size of all its objects.
+    pub bytes: u64,
+}
+
 /// A `Task` of the program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
@@ -397,6 +407,24 @@ impl Client {
         Ok(answer["tasks"].as_array().context("no tasks")?.iter().map(job).collect())
     }
 
+    /// The classes that have objects.
+    pub async fn classes(&self) -> Result<Vec<Class>> {
+        let answer = self.request("heapClasses", json!({})).await?;
+        let class = |class: &Value| Class {
+            id: string(&class["id"]),
+            name: string(&class["name"]),
+            count: class["count"].as_u64().unwrap_or(0),
+            bytes: class["bytes"].as_u64().unwrap_or(0),
+        };
+        Ok(answer["classes"].as_array().context("no classes")?.iter().map(class).collect())
+    }
+
+    /// Some of a class's objects.
+    pub async fn objects(&self, class: &str, start: u64, count: u64) -> Result<Vec<Variable>> {
+        let answer = self.request("heapObjects", json!({ "class": class, "start": start, "count": count })).await?;
+        variables_in(&answer, 0)
+    }
+
     /// Where an expression's value is: an object, or what a pointer points at.
     pub async fn address(&self, frame: i64, expression: &str) -> Result<u64> {
         let ask = json!({ "expression": expression, "frameId": frame, "context": "watch" });
@@ -468,17 +496,7 @@ impl Client {
         }
         let ask = json!({ "variablesReference": owner, "start": start, "count": count });
         let answer = self.request("variables", ask).await?;
-        let found = answer["variables"].as_array().context("no variables")?;
-        let variable = |variable: &Value| Variable {
-            name: string(&variable["name"]),
-            value: string(&variable["value"]),
-            kind: string(&variable["type"]),
-            expression: string(&variable["evaluateName"]),
-            children: number(&variable["variablesReference"]),
-            owner,
-            slot: string(&variable["name"]),
-        };
-        Ok(found.iter().map(variable).collect())
+        variables_in(&answer, owner)
     }
 
     /// Ends the debugger, and the program too or lets go of it.
@@ -584,6 +602,19 @@ pub fn hex(text: &str) -> Option<u64> {
 
 fn number(value: &Value) -> i64 {
     value.as_i64().unwrap_or(0)
+}
+
+fn variables_in(answer: &Value, owner: i64) -> Result<Vec<Variable>> {
+    let variable = |variable: &Value| Variable {
+        name: string(&variable["name"]),
+        value: string(&variable["value"]),
+        kind: string(&variable["type"]),
+        expression: string(&variable["evaluateName"]),
+        children: number(&variable["variablesReference"]),
+        owner,
+        slot: string(&variable["name"]),
+    };
+    Ok(answer["variables"].as_array().context("no variables")?.iter().map(variable).collect())
 }
 
 fn string(value: &Value) -> String {

@@ -946,6 +946,11 @@ fn serve(
                 "threads" => json!({ "threads": [{ "id": 7, "name": "Main" }, { "id": 8, "name": "Pool" }] }),
                 "modules" => json!({ "modules": [{ "id": 1, "name": "App.dll", "path": "App.dll", "isUserCode": true, "symbolStatus": "Symbols loaded" }] }),
                 "tasks" => json!({ "tasks": [{ "id": 4, "address": "0x10", "status": "Running", "threadId": 8, "type": "Task", "name": "Work()", "line": 0 }] }),
+                "heapClasses" => json!({ "classes": [
+                    { "id": "1:0", "name": "Point", "count": 1, "bytes": 24 },
+                    { "id": "2:0", "name": "string", "count": 9, "bytes": 400 },
+                ] }),
+                "heapObjects" => json!({ "variables": [variable("@0x10", "{Point}", 11)] }),
                 "readMemory" => json!({ "address": arguments["memoryReference"], "data": "AQID" }),
                 "scopes" => json!({ "scopes": [{ "name": "Locals", "variablesReference": 10 }] }),
                 "variables" if arguments["variablesReference"] == 10 => {
@@ -1046,7 +1051,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     assert_eq!(show(View::Stacks, cx), ["threads", "stackTrace", "stackTrace"]);
     let place = this.read_with(cx, |this, _| this.debugger.place.clone());
     place.update_in(cx, |place, window, cx| place.set_value("point", window, cx));
-    assert_eq!(show(View::Memory, cx), ["evaluate", "readMemory"]);
+    assert_eq!(show(View::Bytes, cx), ["evaluate", "readMemory"]);
     this.update(cx, |this, cx| this.turn_pages(Some(1), cx));
     assert_eq!(serve(&client, &sent, &program, cx), ["evaluate", "readMemory"]);
     this.read_with(cx, |this, _| {
@@ -1056,6 +1061,19 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
         // Both threads stand at the same place.
         assert_eq!((found.stacks.len(), found.stacks[0].threads.len(), found.stacks[0].frames.len()), (1, 2, 2));
         assert_eq!((found.memory.start, &*found.memory.bytes), (0x3000, &[1, 2, 3][..]));
+    });
+    // Objects are only counted on demand.
+    assert!(show(View::Memory, cx).is_empty());
+    this.update(cx, |this, cx| this.load_classes(cx));
+    assert_eq!(serve(&client, &sent, &program, cx), ["heapClasses"]);
+    this.update(cx, |this, cx| this.open_class_named("Point", cx));
+    assert_eq!(serve(&client, &sent, &program, cx), ["heapObjects"]);
+    this.update(cx, |this, cx| this.unfold_object(0, cx));
+    assert_eq!(serve(&client, &sent, &program, cx), ["variables"]);
+    this.read_with(cx, |this, _| {
+        let heap = &this.debugger.session.as_ref().unwrap().heap;
+        assert_eq!(heap.text(), "string 9 +0, Point 1 +0");
+        assert_eq!(heap.objects(), ["@0x10 = {Point}", "  X = 5"]);
     });
     this.update(cx, |this, cx| this.write_bytes(0x2000, "0f 10", cx));
     assert_eq!(serve(&client, &sent, &program, cx)[0], "writeMemory");
@@ -1073,6 +1091,11 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("f10");
     assert_eq!(serve(&client, &sent, &program, cx), ["next"]);
     assert_eq!(values(&this, cx).len(), 4);
+    // What was counted is from before, though.
+    this.read_with(cx, |this, _| {
+        let heap = &this.debugger.session.as_ref().unwrap().heap;
+        assert!(heap.text().is_empty() && heap.objects().is_empty());
+    });
     send(stop("step"));
     serve(&client, &sent, &program, cx);
     assert_eq!(values(&this, cx).len(), 4);

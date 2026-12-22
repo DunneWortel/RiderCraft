@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Workspace, button};
+use super::{Workspace, button, debug::Session};
 use crate::{
     debug::{self, Client, Frame, Job, Module},
     look,
@@ -28,7 +28,9 @@ pub(super) enum View {
     #[default]
     Frames,
     Stacks,
+    /// The classes on the heap.
     Memory,
+    Bytes,
     Modules,
     Tasks,
 }
@@ -150,7 +152,7 @@ enum Answer {
 
 async fn ask(client: Client, view: View, place: Place) -> anyhow::Result<Answer> {
     Ok(match view {
-        View::Frames => Answer::Nothing,
+        View::Frames | View::Memory => Answer::Nothing,
         View::Modules => Answer::Modules(client.modules().await?),
         View::Tasks => Answer::Tasks(client.tasks().await?),
         View::Stacks => {
@@ -164,7 +166,7 @@ async fn ask(client: Client, view: View, place: Place) -> anyhow::Result<Answer>
             });
             Answer::Stacks(merge(&threads.collect::<Vec<_>>(), 0))
         }
-        View::Memory => {
+        View::Bytes => {
             let start = match (debug::hex(&place.text), place.frame) {
                 _ if place.text.is_empty() => return Ok(Answer::Nothing),
                 (Some(address), _) => address,
@@ -195,6 +197,10 @@ impl Workspace {
     /// Asks again for what the view shows.
     pub(super) fn load_view(&mut self, cx: &mut Context<Self>) {
         let view = self.debugger.view;
+        // Counting objects takes long in a big program, so it waits to be asked.
+        if view == View::Memory {
+            return;
+        }
         let place = Place {
             text: self.debugger.place.read(cx).value().trim().to_string(),
             pages: self.debugger.pages,
@@ -271,6 +277,7 @@ impl Workspace {
             ("Threads", View::Frames),
             ("Parallel Stacks", View::Stacks),
             ("Memory", View::Memory),
+            ("Bytes", View::Bytes),
             ("Modules", View::Modules),
             ("Tasks", View::Tasks),
         ];
@@ -304,8 +311,11 @@ impl Workspace {
         };
         let Some(session) = session else { return say("Nothing is being debugged".into()) };
         let (view, found) = (self.debugger.view, &session.found);
+        if view == View::Memory {
+            return self.render_heap(cx);
+        }
         let empty = match view {
-            View::Frames | View::Memory => false,
+            View::Frames | View::Memory | View::Bytes => false,
             View::Stacks => found.stacks.is_empty(),
             View::Modules => found.modules.is_empty(),
             View::Tasks => found.tasks.is_empty(),
@@ -319,14 +329,16 @@ impl Workspace {
             (None, View::Stacks) if empty => say("No threads with frames".into()),
             (None, View::Stacks) => self.render_stacks(found.stacks.clone(), session.thread, cx),
             (None, View::Modules) => self.render_modules(found.modules.clone(), cx),
-            (None, View::Tasks) => self.render_tasks(found.tasks.clone(), session.thread, cx),
+            (None, View::Tasks) => self.render_tasks(found.tasks.clone(), session, cx),
             (None, _) => match found.memory.start {
                 0 if !stopped => say("The program is running".into()),
                 0 => say("Type an address like 0x1f00, or an expression".into()),
                 _ => self.render_memory(found.memory.clone(), stopped, cx),
             },
         };
-        let bar = (view == View::Memory).then(|| {
+        let search = (view == View::Modules)
+            .then(|| div().flex_none().px_2().pb_1().child(Input::new(&self.debugger.module_filter).small()));
+        let bar = (view == View::Bytes).then(|| {
             let ready = stopped && found.memory.start != 0;
             let page = |id, icon, tooltip, pages| {
                 button(id, icon, tooltip)
@@ -345,7 +357,7 @@ impl Workspace {
                 .child(page("memory-after", IconName::ChevronDown, "Higher addresses", 1))
         });
         let body = div().flex_1().min_h_0().w_full().flex().flex_col().child(body);
-        div().size_full().min_w_0().flex().flex_col().children(bar).child(body).into_any_element()
+        div().size_full().min_w_0().flex().flex_col().children(search).children(bar).child(body).into_any_element()
     }
 
     fn render_stacks(&self, stacks: Rc<Vec<Stack>>, current: i64, cx: &Context<Self>) -> AnyElement {
@@ -484,10 +496,13 @@ impl Workspace {
     }
 
     fn render_modules(&self, modules: Rc<Vec<Module>>, cx: &Context<Self>) -> AnyElement {
-        let list = uniform_list("modules", modules.len(), move |range, _, cx| {
+        let filter = self.debugger.module_filter.read(cx).value().trim().to_lowercase();
+        let shown: Vec<usize> =
+            (0..modules.len()).filter(|i| modules[*i].name.to_lowercase().contains(&filter)).collect();
+        let list = uniform_list("modules", shown.len(), move |range, _, cx| {
             let quiet = cx.theme().muted_foreground;
             let row = |i: usize| {
-                let module = &modules[i];
+                let module = &modules[shown[i]];
                 line(cx)
                     .id(i)
                     .hover(|row| row.bg(cx.theme().list_hover))
@@ -502,8 +517,9 @@ impl Workspace {
         table(&[("Name", 300.), ("User Code", 80.), ("Symbols", 130.), ("Path", 0.)], list, cx)
     }
 
-    fn render_tasks(&self, tasks: Rc<Vec<Job>>, current: i64, cx: &Context<Self>) -> AnyElement {
+    fn render_tasks(&self, tasks: Rc<Vec<Job>>, session: &Session, cx: &Context<Self>) -> AnyElement {
         let this = cx.entity();
+        let (current, threads) = (session.thread, session.threads.clone());
         let list = uniform_list("tasks", tasks.len(), move |range, _, cx| {
             let quiet = cx.theme().muted_foreground;
             let row = |i: usize| {
@@ -513,7 +529,7 @@ impl Workspace {
                     format!("{}:{}", path.file_name().unwrap_or_default().to_string_lossy(), task.row + 1)
                 });
                 let id = task.id.map_or_else(|| task.address.clone(), |id| id.to_string());
-                let thread = if task.thread == 0 { String::new() } else { task.thread.to_string() };
+                let thread = threads.iter().find(|(id, _)| *id == task.thread).map(|(id, name)| thread_name(*id, name));
                 line(cx)
                     .id(i)
                     .cursor_pointer()
@@ -523,7 +539,7 @@ impl Workspace {
                     }))
                     .child(cell(130.).text_color(quiet).child(id))
                     .child(cell(150.).child(task.status.clone()))
-                    .child(cell(80.).text_color(quiet).child(thread))
+                    .child(cell(150.).text_color(quiet).children(thread))
                     .child(cell(360.).child(task.name.clone()))
                     .child(cell(170.).text_color(quiet).children(place))
                     .child(div().min_w_0().truncate().text_color(quiet).child(task.kind.clone()))
@@ -541,16 +557,16 @@ impl Workspace {
             range.map(row).collect()
         });
         let columns =
-            [("", 16.), ("Id", 130.), ("Status", 150.), ("Thread", 80.), ("Task", 360.), ("Location", 170.), ("Type", 0.)];
+            [("", 16.), ("Id", 130.), ("Status", 150.), ("Thread", 150.), ("Task", 360.), ("Location", 170.), ("Type", 0.)];
         table(&columns, list, cx)
     }
 }
 
-fn line(_: &App) -> Div {
+pub(super) fn line(_: &App) -> Div {
     div().w_full().flex().items_center().gap_2().px_3().whitespace_nowrap().overflow_hidden()
 }
 
-fn cell(width: f32) -> Div {
+pub(super) fn cell(width: f32) -> Div {
     div().flex_none().w(px(width)).truncate()
 }
 
