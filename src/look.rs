@@ -7,6 +7,8 @@ use gpui_kit::*;
 pub const FRAME: u32 = 0x26282c;
 /// Around tabs that are on, and popups.
 pub const EDGE: u32 = 0x3f4248;
+/// What is chosen in a row of plain tabs, or among boxes.
+pub const CHOSEN: u32 = 0x3574f0;
 /// The open file's tab, and its edge.
 pub const TAB: u32 = 0x233558;
 pub const TAB_EDGE: u32 = 0x2e4d89;

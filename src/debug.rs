@@ -47,6 +47,8 @@ pub enum Event {
     Removed(i64),
     /// The program ended.
     Exited(i64),
+    /// It loaded or unloaded code.
+    Modules,
     /// The program changed where it stands: its frames are to be asked again.
     Changed,
     /// The debugger itself is gone.
@@ -556,6 +558,7 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
             verified: body["breakpoint"]["verified"] == true,
         },
         "invalidated" => Event::Changed,
+        "module" => Event::Modules,
         "exited" => Event::Exited(number(&body["exitCode"])),
         _ => return,
     };
@@ -1005,7 +1008,7 @@ throw new InvalidOperationException("done for");
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
                     Event::Output(text) => output.push_str(&text),
-                    Event::Breakpoint { .. } => {}
+                    Event::Breakpoint { .. } | Event::Modules => {}
                     event => return event,
                 }
             };
@@ -1034,7 +1037,29 @@ throw new InvalidOperationException("done for");
             let error = client.evaluate(frames[0].id, "nothing").await.unwrap_err().to_string();
             assert!(error.contains("nothing") && !error.contains('\n'), "{error}");
 
+            // What the panel's other views ask for.
+            let modules = client.modules().await.unwrap();
+            assert!(modules.iter().any(|module| module.own && module.symbols == "Symbols loaded"), "{modules:?}");
+            client.tasks().await.unwrap();
+            assert!(!client.frames(thread, false).await.unwrap().is_empty());
+            let address = client.address(frames[0].id, "names").await.unwrap();
+            let bytes = client.read(address, 64).await.unwrap();
+            assert_eq!(bytes.len(), 64);
+            client.write(address, &bytes).await.unwrap();
+            assert_eq!(client.read(address, 64).await.unwrap(), bytes);
+
             client.set(local("sum"), "100").await.unwrap();
+            // One that waits for another, which goes away once hit.
+            let after = After { path: program.clone(), row: 11, again: false };
+            let rules = [
+                (9, Rule { after: Some(after), ..Default::default() }),
+                (11, Rule { once: true, ..Default::default() }),
+            ];
+            let set = client.set_breakpoints(&program, &rules).await.unwrap();
+            client.go("continue", thread).await.unwrap();
+            assert_eq!(next(&mut output).await, Event::Removed(set[1].0));
+            let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
+            assert_eq!(client.frames(thread, true).await.unwrap()[0].row, 11);
             client.set_breakpoints(&program, &[]).await.unwrap();
             client.go("next", thread).await.unwrap();
             assert!(matches!(next(&mut output).await, Event::Stopped { reason, .. } if reason == "step"));

@@ -1,5 +1,6 @@
 //! The workspace in gpui's test platform, which has no real window.
 
+use crate::workspace::View;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
@@ -942,13 +943,16 @@ fn serve(
                     { "id": 1, "name": "Lib.Hidden()", "line": 0 },
                     { "id": 2, "name": "Main()", "line": 2, "source": { "path": program } },
                 ] }),
-                "threads" => json!({ "threads": [{ "id": 7, "name": "Main" }] }),
+                "threads" => json!({ "threads": [{ "id": 7, "name": "Main" }, { "id": 8, "name": "Pool" }] }),
+                "modules" => json!({ "modules": [{ "id": 1, "name": "App.dll", "path": "App.dll", "isUserCode": true, "symbolStatus": "Symbols loaded" }] }),
+                "tasks" => json!({ "tasks": [{ "id": 4, "address": "0x10", "status": "Running", "threadId": 8, "type": "Task", "name": "Work()", "line": 0 }] }),
+                "readMemory" => json!({ "address": arguments["memoryReference"], "data": "AQID" }),
                 "scopes" => json!({ "scopes": [{ "name": "Locals", "variablesReference": 10 }] }),
                 "variables" if arguments["variablesReference"] == 10 => {
                     json!({ "variables": [variable("point", "{Point}", 11), variable("sum", "3", 0)] })
                 }
                 "variables" => json!({ "variables": [variable("X", "5", 0)] }),
-                "evaluate" => json!({ "result": "6", "type": "int", "variablesReference": 0 }),
+                "evaluate" => json!({ "result": "6", "type": "int", "variablesReference": 0, "memoryReference": "0x2000" }),
                 _ => json!({}),
             };
             let arguments = match &arguments["breakpoints"] {
@@ -1032,6 +1036,39 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     serve(&client, &sent, &program, cx);
     assert_eq!(values(&this, cx), ["sum * 2 = 6", "point = {Point}", "  X = 5", "sum = 3"]);
 
+    // The other views ask for what they show, each time the program stops.
+    let show = |view, cx: &mut VisualTestContext| {
+        this.update(cx, |this, cx| this.show_view(view, cx));
+        serve(&client, &sent, &program, cx)
+    };
+    assert_eq!(show(View::Modules, cx), ["modules"]);
+    assert_eq!(show(View::Tasks, cx), ["tasks"]);
+    assert_eq!(show(View::Stacks, cx), ["threads", "stackTrace", "stackTrace"]);
+    let place = this.read_with(cx, |this, _| this.debugger.place.clone());
+    place.update_in(cx, |place, window, cx| place.set_value("point", window, cx));
+    assert_eq!(show(View::Memory, cx), ["evaluate", "readMemory"]);
+    this.update(cx, |this, cx| this.turn_pages(Some(1), cx));
+    assert_eq!(serve(&client, &sent, &program, cx), ["evaluate", "readMemory"]);
+    this.read_with(cx, |this, _| {
+        let session = this.debugger.session.as_ref().unwrap();
+        let found = &session.found;
+        assert_eq!((found.modules[0].name.as_str(), found.tasks[0].thread), ("App.dll", 8));
+        // Both threads stand at the same place.
+        assert_eq!((found.stacks.len(), found.stacks[0].threads.len(), found.stacks[0].frames.len()), (1, 2, 2));
+        assert_eq!((found.memory.start, &*found.memory.bytes), (0x3000, &[1, 2, 3][..]));
+    });
+    this.update(cx, |this, cx| this.write_bytes(0x2000, "0f 10", cx));
+    assert_eq!(serve(&client, &sent, &program, cx)[0], "writeMemory");
+    this.update_in(cx, |this, window, cx| this.look_at_frame(8, (0, "Lib.Hidden()".into()), window, cx));
+    serve(&client, &sent, &program, cx);
+    this.read_with(cx, |this, _| {
+        let session = this.debugger.session.as_ref().unwrap();
+        assert_eq!((session.thread, session.frame), (8, 0));
+    });
+    this.update_in(cx, |this, window, cx| this.look_at_thread(7, window, cx));
+    serve(&client, &sent, &program, cx);
+    show(View::Frames, cx);
+
     // What was unfolded stays so after a step, and nothing flickers in between.
     cx.simulate_keystrokes("f10");
     assert_eq!(serve(&client, &sent, &program, cx), ["next"]);
@@ -1073,4 +1110,61 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
         assert!(this.status.ends_with("exited with code 3"), "{}", this.status);
         assert_eq!(this.output.last().unwrap(), "last");
     });
+}
+
+#[gpui_kit::test]
+fn an_attached_program_is_let_go_and_a_test_host_is_not(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let program = sample.path("App/Program.cs");
+    for (greets, asks, leaves) in [(false, json!(false), "which runs on"), (true, json!(true), "")] {
+        let (client, sent) = debug::Client::fake();
+        let (events, received) = futures::channel::mpsc::unbounded();
+        this.update_in(cx, |this, window, cx| {
+            this.debugger.session = Some(Default::default());
+            this.converse(client.clone(), received, debug::Target::Process { id: 5, greets }, window, cx);
+        });
+        assert!(serve(&client, &sent, &program, cx).contains(&"attach".into()));
+        events.unbounded_send(debug::Event::Ready).unwrap();
+        serve(&client, &sent, &program, cx);
+        this.update(cx, |this, cx| this.stop_debugging(cx));
+        cx.run_until_parked();
+        let last = sent.try_iter().last().unwrap();
+        assert_eq!((&last["command"], &last["arguments"]["terminateDebuggee"]), (&json!("disconnect"), &asks));
+        client.answer(&last, json!({}));
+        events.unbounded_send(debug::Event::Ended).unwrap();
+        cx.run_until_parked();
+        this.read_with(cx, |this, _| {
+            assert!(this.debugger.session.is_none());
+            assert!(this.status.contains(leaves), "{}", this.status);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn running_programs_are_listed_and_narrowed(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let process = |id, name: &str, command: &str| crate::processes::Process {
+        id,
+        name: name.into(),
+        command: command.into(),
+        runtime: "10.0.1".into(),
+    };
+    let programs = this.update_in(cx, |_, window, cx| {
+        cx.new(|cx| super::attach::Programs::new(None, window, cx))
+    });
+    let shown = |cx: &mut VisualTestContext| -> Vec<u32> {
+        programs.read_with(cx, |programs, _| programs.shown.iter().map(|process| process.id).collect())
+    };
+    programs.update(cx, |programs, cx| {
+        let found = vec![process(1, "Other", "Other.exe"), process(2, "MSBuild", "MSBuild.dll"), process(3, "App", "C:\\Work\\App.exe --slow")];
+        programs.take(found, Some(std::path::Path::new("c:/work")), cx);
+    });
+    // The solution's own come first, and tools are left out.
+    assert_eq!(shown(cx), [3, 1]);
+    programs.update(cx, |programs, cx| programs.narrow("app slow", cx));
+    assert_eq!(shown(cx), [3]);
+    programs.update(cx, |programs, cx| programs.narrow("1", cx));
+    assert_eq!(shown(cx), [1]);
 }

@@ -28,6 +28,7 @@ use super::{
     Debug, MAX_OUTPUT_LINES, Panel, Task, Workspace,
     breakpoints::{Gutter, SharedMarks},
     button,
+    views::{Found, View, thread_name},
 };
 use crate::{
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
@@ -65,6 +66,13 @@ pub(super) struct Debugger {
     pub watches: Vec<String>,
     /// Values that are unfolded, by path. Outlives steps.
     open: HashSet<String>,
+    /// What the panel shows.
+    pub view: View,
+    /// Where to read memory, and how many pages after that.
+    pub place: Entity<InputState>,
+    pub pages: i64,
+    pub memory_scroll: UniformListScrollHandle,
+    _place: Subscription,
     input: Entity<InputState>,
     frame_scroll: UniformListScrollHandle,
     _input: Subscription,
@@ -75,7 +83,10 @@ pub(super) struct Session {
     pub client: Option<Client>,
     name: String,
     /// The thread that stopped last, even while running again.
-    thread: i64,
+    pub thread: i64,
+    /// The frame to show next, and its method.
+    aim: Option<(usize, String)>,
+    pub found: Found,
     threads: Vec<(i64, String)>,
     pub frames: Rc<Vec<Frame>>,
     pub frame: usize,
@@ -91,7 +102,7 @@ pub(super) struct Session {
     /// Whether to list the frames outside the user's code one by one.
     all_frames: bool,
     /// Counts stops and goes, to tell what an answer is about.
-    turn: usize,
+    pub turn: usize,
     /// Breakpoints the debugger reported before their ids were known.
     bound: HashMap<i64, bool>,
     ending: bool,
@@ -130,6 +141,7 @@ impl Row {
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Expression to watch (Enter)"));
+        let place = cx.new(|cx| InputState::new(window, cx).placeholder("Address or expression (Enter)"));
         Self {
             marks: SharedMarks::default(),
             paused: Paused::default(),
@@ -140,6 +152,15 @@ impl Debugger {
             all_exceptions: false,
             watches: Vec::new(),
             open: HashSet::new(),
+            view: View::default(),
+            pages: 0,
+            memory_scroll: UniformListScrollHandle::new(),
+            _place: cx.subscribe_in(&place, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.turn_pages(None, cx);
+                }
+            }),
+            place,
             _input: cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_string();
@@ -692,6 +713,11 @@ impl Workspace {
                 let error = (reason == "exception").then_some(text);
                 self.look_at(thread, error, true, window, cx);
             }
+            Event::Modules => {
+                if self.debugger.view == View::Modules {
+                    self.load_view(cx);
+                }
+            }
             Event::Changed => {
                 if session.stopped {
                     let thread = session.thread;
@@ -846,6 +872,7 @@ impl Workspace {
                     (session.frames, session.rows) = Default::default();
                     session.beside = Rc::default();
                     session.error = None;
+                    session.found.go();
                     this.debugger.marks.borrow_mut().at = None;
                     this.redraw(cx);
                 }
@@ -1010,15 +1037,33 @@ impl Workspace {
                 };
                 // The program may stand in code that has no source here.
                 let own = |frame: &Frame| frame.path.as_ref().is_some_and(|path| path.is_file());
-                let first = frames.iter().position(own).unwrap_or(0);
+                let aim = session.aim.take().and_then(|(index, name)| {
+                    let there = frames.get(index).is_some_and(|frame| frame.name == name);
+                    if there { Some(index) } else { frames.iter().position(|frame| frame.name == name) }
+                });
+                let first = aim.or_else(|| frames.iter().position(own)).unwrap_or(0);
                 (session.frames, session.threads) = (Rc::new(frames), threads);
                 if error.is_some() {
                     session.error = error.map(Into::into);
+                }
+                if session.frames.is_empty() {
+                    this.load_view(cx);
                 }
                 this.enter_frame(first, open, window, cx);
             })
             .ok();
         }));
+    }
+
+    pub(super) fn look_at_thread(&mut self, thread: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.look_at(thread, None, true, window, cx);
+    }
+
+    /// Goes to a frame of any thread, by its number and method.
+    pub(super) fn look_at_frame(&mut self, thread: i64, aim: (usize, String), window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.debugger.session.as_mut().filter(|session| session.stopped) else { return };
+        session.aim = Some(aim);
+        self.look_at(thread, None, true, window, cx);
     }
 
     pub(super) fn show_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1053,7 +1098,8 @@ impl Workspace {
     }
 
     /// Asks for all values again: others may have changed with one of them.
-    fn list_values(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn list_values(&mut self, cx: &mut Context<Self>) {
+        self.load_view(cx);
         let Some((client, frame)) = self.debugger.paused.borrow().clone() else { return };
         let (watches, open) = (self.debugger.watches.clone(), self.debugger.open.clone());
         let Some(session) = &mut self.debugger.session else { return };
@@ -1186,10 +1232,7 @@ impl Workspace {
         };
         let threads = session.map(|session| session.threads.clone()).unwrap_or_default();
         let thread = session.map_or(0, |session| session.thread);
-        let name = |(id, name): &(i64, String)| match name.starts_with("Thread ") {
-            true => name.clone(),
-            false => format!("{name} ({id})"),
-        };
+        let name = |(id, name): &(i64, String)| thread_name(*id, name);
         let current = threads.iter().find(|(id, _)| *id == thread).map(name);
         let this = cx.entity();
         div()
@@ -1198,6 +1241,8 @@ impl Workspace {
             .gap_1()
             .px_2()
             .pb_1()
+            .child(self.render_views(cx))
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
             .child(
                 step("resume", IconName::StepForward, "Resume (F5)", "continue")
                     .when(stopped, |button| button.text_color(cx.theme().success)),

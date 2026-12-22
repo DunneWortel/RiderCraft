@@ -46,6 +46,7 @@ mod debug;
 mod find;
 mod hint;
 mod testing;
+mod views;
 #[cfg(test)]
 mod tests;
 
@@ -58,6 +59,7 @@ pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use testing::{TestRun, Tests};
+use views::View;
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop]);
 
@@ -1387,8 +1389,13 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(list)
-                    .when(shown == Panel::Debug, |row| row.child(self.render_values(cx)))
+                    .map(|row| match shown == Panel::Debug && self.debugger.view != View::Frames {
+                        true => row.child(self.render_view(cx)),
+                        false => row.child(list),
+                    })
+                    .when(shown == Panel::Debug && self.debugger.view == View::Frames, |row| {
+                        row.child(self.render_values(cx))
+                    })
                     .when(shown == Panel::Tests, |row| row.child(self.render_details(cx))),
             )
     }

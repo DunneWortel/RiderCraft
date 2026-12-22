@@ -32,7 +32,7 @@ impl EventEmitter<Picked> for Programs {}
 
 impl Programs {
     /// `folder` is the solution's; its programs come first.
-    fn new(folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.set_loading(true, window, cx));
         let look = cx.background_spawn(async { processes::list(&HashSet::new()) });

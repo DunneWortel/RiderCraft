@@ -193,6 +193,12 @@ pub mod tests {
     }
 
     #[test]
+    fn waiting_hosts_are_recognized() {
+        assert_eq!(host("Process Id: 495648, Name: testhost"), Some((495648, "testhost".into())));
+        assert_eq!(host("Process Id: x, Name: testhost"), None);
+    }
+
+    #[test]
     fn reads_a_result_file() {
         let text = "\u{feff}<?xml version=\"1.0\"?>
 <TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>
