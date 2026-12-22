@@ -313,4 +313,31 @@ mod tests {
         assert_eq!(path(theirs).unwrap(), Path::new(file));
         assert_eq!(path(&uri(Path::new(file)).unwrap()).unwrap(), Path::new(file));
     }
+
+    /// Needs .NET and the installed server: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn finds_symbols_in_a_real_project() {
+        let dir = std::env::temp_dir().join(format!("ridercraft-lsp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("App.csproj");
+        let text = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+            <TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#;
+        std::fs::write(&project, text).unwrap();
+        let code = "namespace N;\nclass Greeter { public string GreetAll(int x) => \"\"; int count; int Size { get; } }\nenum Color { Red }\n";
+        std::fs::write(dir.join("Greeter.cs"), code).unwrap();
+        futures::executor::block_on(async {
+            use futures::StreamExt as _;
+            let server = installed().expect("the server is installed");
+            let (client, mut events) = Client::start(&server, &project).await.unwrap();
+            while events.next().await.expect("the server runs") != Event::Loaded {}
+            let answer = client.request("workspace/symbol", json!({ "query": "Gree" })).await.unwrap();
+            let found = crate::search::symbols(&answer);
+            let names: Vec<_> = found.iter().map(|hit| hit.name.as_ref()).collect();
+            assert_eq!(names, ["Greeter", "GreetAll"]);
+            assert_eq!(found[1].path, dir.join("Greeter.cs"));
+            assert_eq!(found[1].at, Some(lsp_types::Position::new(1, 30)));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

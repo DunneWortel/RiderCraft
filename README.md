@@ -18,6 +18,11 @@ Completion, hover, go to definition (F12) and live errors in C# come from Micros
 with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
 your own copy.
 
+Ctrl+T searches everywhere: types, members and files.
+
+`cargo test` opens no windows. `cargo test -- --include-ignored` also tests against the real
+language server, which has to be installed.
+
 `cargo run --example gpu` opens a small window that shows which GPU and driver are in use.
 
 | Platform | State |

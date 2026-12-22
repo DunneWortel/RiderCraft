@@ -5,6 +5,7 @@ mod document;
 mod dotnet;
 mod look;
 mod lsp;
+mod search;
 mod solution;
 mod workspace;
 

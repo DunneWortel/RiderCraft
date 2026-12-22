@@ -5,7 +5,9 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use gpui_kit::{Entity, SharedString, TestAppContext, VisualTestContext};
+use futures::FutureExt as _;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{AppContext as _, Entity, SharedString, TestAppContext, VisualTestContext};
 
 use super::Workspace;
 
@@ -45,8 +47,14 @@ impl Sample {
             super::bind_keys(cx);
         });
         let target = self.path("Sample.slnx");
-        let (this, cx) = cx.add_window_view(|window, cx| Workspace::new(Some(target), window, cx));
+        let opened = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(target), window, cx))
+            })
+        });
         cx.run_until_parked();
+        let (window, this) = opened.now_or_never().expect("the window opened").unwrap();
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
         (this, cx)
     }
 }
@@ -171,4 +179,25 @@ fn the_explorer_follows_the_disk(cx: &mut TestAppContext) {
     std::fs::remove_file(sample.path("App/Extra.cs")).unwrap();
     switch_away_and_back(cx);
     assert_eq!(rows(&this, cx), ["Sample", "App", "Models", "Program.cs"]);
+}
+
+#[gpui_kit::test]
+fn search_opens_the_file_you_choose(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Models/UserStore.cs", "class UserStore;\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+
+    cx.simulate_keystrokes("secondary-t");
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.simulate_input("user");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(text(&this, cx), "class UserStore;\n");
+    // Typing goes to the file now, and none of it went to the other one.
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "xclass UserStore;\n");
+    this.read_with(cx, |this, _| assert!(!this.documents[0].dirty));
 }

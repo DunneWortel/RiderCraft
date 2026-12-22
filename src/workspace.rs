@@ -1,6 +1,7 @@
 //! The main window: solution explorer, editor tabs, and the build panel.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -11,6 +12,7 @@ use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_resizable,
     input::{
@@ -33,21 +35,23 @@ use crate::{
     dotnet::{self, Event, Job, Problem, Severity},
     look,
     lsp::{self, Client},
+    search::{Chosen, Search},
     solution::{self, Node, Project, Scan},
 };
 
 #[cfg(test)]
 mod tests;
 
-actions!([OpenSolution, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
+actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 8] = [
+    let keys: [(&str, Box<dyn Action>); 9] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
+        ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-s", Box::new(Save)),
         ("secondary-shift-s", Box::new(SaveAll)),
         ("secondary-w", Box::new(CloseTab)),
@@ -309,6 +313,29 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn search(&mut self, _: &SearchEverywhere, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scan) = &self.scan else {
+            return self.set_status("Open a solution first", cx);
+        };
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let client = self.server.clone();
+        let search = cx.new(|cx| Search::new(scan, client, window, cx));
+        cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
+            window.close_dialog(cx);
+            this.open_file(&hit.path, hit.at, window, cx);
+        })
+        .detach();
+        let opening = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if opening.replace(false) {
+                search.update(cx, |search, cx| search.focus(window, cx));
+            }
+            dialog.close_button(false).w(px(640.)).margin_top(px(90.)).p_0().child(search.clone())
+        });
     }
 
     // C# language server
@@ -847,6 +874,11 @@ impl Workspace {
                     button("open", IconName::FolderOpen, "Open solution")
                         .on_click(cx.listener(|this, _, w, cx| this.open_solution(&OpenSolution, w, cx))),
                 )
+                .child(
+                    button("search", IconName::Search, "Search everywhere")
+                        .disabled(self.scan.is_none())
+                        .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
+                )
                 .child(div().flex_1().text_center().text_color(cx.theme().muted_foreground).children(
                     self.scan.as_ref().map(|scan| scan.solution.name.clone()),
                 ))
@@ -1158,6 +1190,7 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_solution))
+            .on_action(cx.listener(Self::search))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))
@@ -1227,6 +1260,7 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
     let mut rows = vec![("Open solution", format!("{ctrl}+Shift+O"))];
     if loaded {
         rows.extend([
+            ("Search everywhere", format!("{ctrl}+T")),
             ("Build", format!("{ctrl}+Shift+B")),
             ("Run", "F5".into()),
             ("Test", format!("{ctrl}+Shift+T")),
@@ -1237,7 +1271,7 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
         div()
             .flex()
             .gap_4()
-            .child(div().w(px(120.)).child(name))
+            .child(div().w(px(150.)).child(name))
             .child(div().text_color(keys).child(key))
     }))
 }

@@ -373,7 +373,7 @@ fn is_word(c: char) -> bool {
 /// How well `typed` fits `name`, best first, and the bytes of `name` it hit:
 /// exact, prefix, prefix in another case, word starts (`wl` for `WriteLine`),
 /// then anywhere inside.
-fn matched(typed: &str, name: &str) -> Option<(u8, Vec<Range<usize>>)> {
+pub fn matched(typed: &str, name: &str) -> Option<(u8, Vec<Range<usize>>)> {
     if typed.is_empty() {
         return Some((1, Vec::new()));
     }
