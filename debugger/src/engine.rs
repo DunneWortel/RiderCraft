@@ -112,6 +112,8 @@ pub struct Engine {
     pub readers: Vec<JoinHandle<()>>,
     debugger: Option<com::CorDebug>,
     pub process: Option<com::Process>,
+    /// The first thread there was, which runs `Main`.
+    pub main_thread: Option<u32>,
     pub units: Units,
     /// The modules the user works on.
     pub mine: HashSet<usize>,
@@ -162,6 +164,7 @@ impl Engine {
             readers: Vec::new(),
             debugger: None,
             process: None,
+            main_thread: None,
             units: Units::default(),
             mine: HashSet::new(),
             stopped: false,
@@ -431,6 +434,10 @@ impl Engine {
                 } else {
                     self.go();
                 }
+            }
+            Callback::ThreadStarted(thread) => {
+                self.main_thread = self.main_thread.or(thread.id().ok());
+                self.go();
             }
             Callback::ThreadEnded(thread) => {
                 if let Ok(id) = thread.id() {

@@ -37,6 +37,7 @@ pub enum Callback {
     },
     ModuleLoaded(Module),
     ModuleUnloaded(Module),
+    ThreadStarted(Thread),
     ThreadEnded(Thread),
     /// Old code is about to run a line that has new code.
     Remap {
@@ -175,6 +176,10 @@ unsafe extern "system" fn module_unloaded(this: Raw, _: Raw, module: Raw) -> i32
     unsafe { send::<0>(this, lent(module).map(Callback::ModuleUnloaded)) }
 }
 
+unsafe extern "system" fn thread_started(this: Raw, _: Raw, thread: Raw) -> i32 {
+    unsafe { send::<0>(this, lent(thread).map(Callback::ThreadStarted)) }
+}
+
 unsafe extern "system" fn thread_ended(this: Raw, _: Raw, thread: Raw) -> i32 {
     unsafe { send::<0>(this, lent(thread).map(Callback::ThreadEnded)) }
 }
@@ -207,6 +212,7 @@ fn tables() -> Tables {
     managed[7] = evaluated as Method;
     managed[8] = eval_failed as Method;
     managed[10] = exited as Method;
+    managed[11] = thread_started as Method;
     managed[12] = thread_ended as Method;
     managed[13] = module_loaded as Method;
     managed[14] = module_unloaded as Method;

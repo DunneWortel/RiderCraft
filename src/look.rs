@@ -22,9 +22,10 @@ pub const STOP_LINE: u32 = 0x4a2421;
 pub const AT: u32 = 0xf2c55c;
 pub const AT_LINE: u32 = 0x6b4c1b;
 pub const CALLER_LINE: u32 = 0x2b3a4f;
-/// Values: their names, and text and numbers as in code.
-/// Values shown behind the code.
+/// Values shown behind the code, and on the line where the program stands.
 pub const BESIDE: u32 = 0x7f848e;
+pub const BESIDE_AT: u32 = 0xc9b88f;
+/// Values: their names, and text and numbers as in code.
 pub const NAME: u32 = 0xe0956a;
 pub const STRING: u32 = 0xc9a26d;
 pub const NUMBER: u32 = 0xed94c0;

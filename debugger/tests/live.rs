@@ -506,7 +506,9 @@ fn a_running_program_is_taken_over_and_let_go() {
         s.ask("pause", json!({ "threadId": 0 }));
         assert!(s.stop().starts_with("pause "));
         let threads = s.ask("threads", json!({}));
-        assert!(threads["threads"].as_array().unwrap().iter().any(|thread| thread["name"] == "waiter"));
+        for name in ["waiter", "Main Thread"] {
+            assert!(threads["threads"].as_array().unwrap().iter().any(|thread| thread["name"] == name), "{threads}");
+        }
         s.ask("disconnect", json!({ "terminateDebuggee": false }));
         std::thread::sleep(Duration::from_millis(500));
         let alone = child.try_wait().unwrap().is_none();

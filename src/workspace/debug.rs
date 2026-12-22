@@ -952,7 +952,7 @@ impl Workspace {
     /// Paints values behind the lines. Comes after the editor, whose layout it needs.
     pub(super) fn render_beside(&self, document: &super::Document, cx: &App) -> Option<impl IntoElement + use<>> {
         let session = self.debugger.session.as_ref().filter(|session| !session.beside.is_empty())?;
-        let here = self.debugger.marks.borrow().at.as_ref().is_some_and(|(path, ..)| *path == document.path);
+        let at = self.debugger.marks.borrow().at.clone().filter(|(path, ..)| *path == document.path)?.1;
         let (beside, editor) = (session.beside.clone(), document.editor.clone());
         let font = Font { style: FontStyle::Italic, ..font(cx.theme().mono_font_family.clone()) };
         let size = cx.theme().mono_font_size;
@@ -964,15 +964,15 @@ impl Workspace {
             for (row, text) in beside.iter().filter(|(row, _)| rows.contains(row)) {
                 let end = state.text().line_end_offset(*row);
                 if let Some(place) = state.range_to_bounds(&(end..end)) {
-                    lines.push((place, text.clone()));
+                    lines.push((place, text.clone(), if *row == at { look::BESIDE_AT } else { look::BESIDE }));
                 }
             }
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
-                for (place, text) in lines {
+                for (place, text, color) in lines {
                     let run = TextRun {
                         len: text.len(),
                         font: font.clone(),
-                        color: rgb(look::BESIDE).into(),
+                        color: rgb(color).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -983,7 +983,7 @@ impl Workspace {
                 }
             });
         };
-        here.then(|| canvas(|_, _, _| (), paint).absolute().size_full())
+        Some(canvas(|_, _, _| (), paint).absolute().size_full())
     }
 
     pub(super) fn watch(&mut self, expression: String, cx: &mut Context<Self>) {

@@ -389,7 +389,9 @@ impl Engine {
             for thread in process.threads()?.all::<com::Thread>() {
                 let id = thread.id()?;
                 let object = thread.object().ok().and_then(|object| engine.read(&object).ok());
-                let name = object.and_then(|object| engine.named_field(&object, "_name").ok()?.as_text());
+                let field = |name| engine.named_field(object.as_ref()?, name).ok();
+                let main = || (engine.main_thread == Some(id)).then(|| "Main Thread".into());
+                let name = field("_name").and_then(|name| name.as_text()).or_else(main);
                 found.push(json!({ "id": id, "name": name.unwrap_or_else(|| format!("Thread {id}")) }));
             }
             Ok(found)
