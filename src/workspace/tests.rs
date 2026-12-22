@@ -356,6 +356,125 @@ fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
     assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
 }
 
+fn fix(title: &str) -> Value {
+    json!({ "title": title, "data": { "CodeActionPath": [title] } })
+}
+
+fn edits(path: &std::path::Path, range: Value, new: &str) -> Value {
+    json!({ "textDocument": { "uri": lsp::uri(path).unwrap() },
+        "edits": [{ "range": range, "newText": new }] })
+}
+
+#[gpui_kit::test]
+fn a_fix_is_like_typing(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+
+    cx.simulate_keystrokes("alt-enter");
+    let asked = server.answer("textDocument/codeAction", json!([fix("First"), fix("Second")]), cx);
+    assert_eq!(asked["range"], range(0, 0, 0));
+    cx.simulate_keystrokes("down enter");
+    // As the server ends lines, with the last half already in the file.
+    let changes = [edits(&sample.path("App/Program.cs"), range(0, 3, 3), "\r\nmore\r")];
+    let asked = server.answer("codeAction/resolve", json!({ "edit": { "documentChanges": changes } }), cx);
+
+    assert_eq!(asked["title"], "Second");
+    assert_eq!(status(&this, cx), "Applied “Second” in 1 file");
+    assert_eq!(text(&this, cx), "one\nmore\ntwo\nthree\n");
+    assert!(dirty(&this, cx));
+    cx.simulate_keystrokes("secondary-z");
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "xone\ntwo\nthree\n");
+}
+
+#[gpui_kit::test]
+fn a_fix_can_ask_where(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+
+    let mut all = fix("Fix All");
+    all["command"] = json!({ "command": "roslyn.client.fixAllCodeAction",
+        "arguments": [{ "FixAllFlavors": ["Document", "Solution"] }] });
+    cx.simulate_keystrokes("alt-enter");
+    server.answer("textDocument/codeAction", json!([all]), cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    let changes = [
+        edits(&sample.path("App/Program.cs"), range(0, 0, 3), "1"),
+        edits(&sample.path("App/Models/User.cs"), range(0, 6, 10), "Person"),
+    ];
+    let answer = json!({ "edit": { "documentChanges": changes } });
+    let asked = server.answer("codeAction/resolveFixAll", answer, cx);
+
+    assert_eq!(asked["scope"], "Solution");
+    assert_eq!(asked["data"], all["data"]);
+    // Several files are saved together.
+    assert_eq!(sample.read("App/Program.cs"), "1\ntwo\nthree\n");
+    assert_eq!(sample.read("App/Models/User.cs"), "class Person;\n");
+    assert!(!dirty(&this, cx));
+}
+
+#[gpui_kit::test]
+fn a_fix_can_make_a_file(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Program.cs", "one\r\ntwo\r\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    let new = sample.path("App/Two.cs");
+    let changes = json!([
+        { "kind": "create", "uri": lsp::uri(&new).unwrap() },
+        edits(&new, range(0, 0, 0), "a\r\ntwo\n"),
+        edits(&sample.path("App/Program.cs"), range(1, 0, 3), ""),
+    ]);
+    let answer = json!({ "edit": { "documentChanges": changes } });
+    let apply = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("alt-enter");
+        server.answer("textDocument/codeAction", json!([fix("Move")]), cx);
+        cx.simulate_keystrokes("enter");
+        server.answer("codeAction/resolve", answer.clone(), cx);
+    };
+    apply(cx);
+    assert_eq!(status(&this, cx), "Applied “Move” in 2 files");
+    assert_eq!(sample.read("App/Two.cs"), "a\r\ntwo\r\n");
+    assert_eq!(sample.read("App/Program.cs"), "one\r\n\r\n");
+    this.read_with(cx, |this, _| {
+        let files = crate::search::paths(this.scan.as_ref().unwrap());
+        assert!(files.contains(&new), "the explorer knows the new file");
+    });
+
+    // What is there already is never written over.
+    sample.write("App/Two.cs", "theirs");
+    cx.simulate_keystrokes("secondary-z");
+    apply(cx);
+    assert!(status(&this, cx).starts_with("Nothing was changed: could not create"), "{}", status(&this, cx));
+    assert_eq!(sample.read("App/Two.cs"), "theirs");
+    assert_eq!(text(&this, cx), "one\ntwo\n", "the type must not vanish");
+}
+
+#[gpui_kit::test]
+fn a_late_answer_shows_no_menu(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    cx.simulate_keystrokes("alt-enter");
+    cx.simulate_input("x");
+    server.answer("textDocument/codeAction", json!([fix("First")]), cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&this, cx), "x\none\ntwo\nthree\n");
+
+    cx.simulate_keystrokes("alt-enter");
+    server.answer("textDocument/codeAction", json!([]), cx);
+    assert_eq!(status(&this, cx), "Nothing to fix or refactor here");
+}
+
 /// Lets the pause after typing pass, and the search after it.
 fn wait_for_matches(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(std::time::Duration::from_secs(1));

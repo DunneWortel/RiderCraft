@@ -17,6 +17,7 @@ use gpui_kit::component::{
     h_resizable,
     input::{
         Editor, EditorState, GoToDefinition, InputEvent, Position, ShowCompletions, ShowHover,
+        ToggleCodeActions,
     },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -44,7 +45,7 @@ mod find;
 #[cfg(test)]
 mod tests;
 
-use code::{FindUsages, FormatFile, Rename, Usages};
+use code::{FindUsages, Fixes, FormatFile, Rename, Usages};
 use find::{Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, match_list};
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
@@ -79,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
         KeyBinding::new("shift-f12", FindUsages, editor),
+        KeyBinding::new("alt-enter", ToggleCodeActions, editor),
         KeyBinding::new("f2", Rename, editor),
         KeyBinding::new("ctrl-r ctrl-r", Rename, editor),
         KeyBinding::new("ctrl-k ctrl-d", FormatFile, editor),
@@ -456,6 +458,7 @@ impl Workspace {
         document.buffer = Some(document.editor.update(cx, |editor, cx| {
             let buffer = Buffer::open(client, uri, editor.text());
             buffer.attach(editor);
+            editor.lsp_mut().code_action_providers = vec![Rc::new(Fixes::new(this.clone()))];
             editor.lsp_mut().show_document = Some(Rc::new(move |target, window, cx| {
                 let Some(path) = lsp::path(target.uri.as_str()) else { return false };
                 let at = target.selection.map(|range| range.start);

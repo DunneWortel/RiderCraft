@@ -128,6 +128,7 @@ impl Client {
                         "workspace": {
                             "configuration": true,
                             "workspaceFolders": true,
+                            "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create"] },
                             "diagnostics": { "refreshSupport": true },
                             "semanticTokens": { "refreshSupport": true },
                         },
@@ -347,6 +348,8 @@ mod tests {
         std::fs::write(dir.join("Greeter.cs"), code).unwrap();
         let using = "namespace N;\nclass Use {Greeter  g = new Greeter(); }\n";
         std::fs::write(dir.join("Use.cs"), using).unwrap();
+        let bad = "namespace N;\nclass Bad { void M() { var l = new StringBuilder(); int unused = 1; } }\nclass Impl : System.IDisposable { }\n";
+        std::fs::write(dir.join("Bad.cs"), bad).unwrap();
         futures::executor::block_on(async {
             use crate::csharp::{self, Buffer};
             use futures::StreamExt as _;
@@ -363,7 +366,7 @@ mod tests {
             // `Greeter` is declared in one file and used in this one.
             let path = dir.join("Use.cs");
             let text = ropey::Rope::from_str(using);
-            let buffer = Buffer::open(client, uri(&path).unwrap(), &text);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
             let at = using.find("Greeter").unwrap();
             let used = buffer.usages(&text, at).await.unwrap();
             assert_eq!(used.len(), 2);
@@ -372,7 +375,7 @@ mod tests {
             assert_eq!(buffer.rename_target(&text, 0).await.unwrap(), None);
             assert!(buffer.rename(&text, at, "1 bad").await.unwrap().is_none());
 
-            let files = buffer.rename(&text, at, "Greeters").await.unwrap().unwrap();
+            let files = buffer.rename(&text, at, "Greeters").await.unwrap().unwrap().files;
             let after = |name: &str, text: &str| {
                 let (_, edits) = files.iter().find(|(path, _)| *path == dir.join(name)).unwrap();
                 csharp::apply(text, &csharp::changes(&ropey::Rope::from_str(text), edits).unwrap())
@@ -385,6 +388,46 @@ mod tests {
             let neat = csharp::apply(using, &csharp::changes(&text, &edits).unwrap());
             // The server also wants an empty line below the namespace.
             assert_eq!(neat, "namespace N;\n\nclass Use { Greeter g = new Greeter(); }\n");
+
+            let path = dir.join("Bad.cs");
+            let text = ropey::Rope::from_str(bad);
+            let buffer = Buffer::open(client, uri(&path).unwrap(), &text);
+            let fixes = async |word: &str| {
+                let at = bad.find(word).unwrap();
+                buffer.fixes(&text, at..at).await.unwrap()
+            };
+            let named = |fixes: &[Value], title: &str| {
+                let titles: Vec<_> = fixes.iter().map(|fix| fix["title"].to_string()).collect();
+                let found = fixes.iter().find(|fix| fix["title"] == title).cloned();
+                found.unwrap_or_else(|| panic!("no {title} in {titles:?}"))
+            };
+            let fixed = async |fix: Value| {
+                let edits = buffer.fix(&text, fix).await.unwrap().unwrap();
+                let (_, here) = edits.files.iter().find(|(file, _)| *file == path).unwrap();
+                (csharp::apply(bad, &csharp::changes(&text, here).unwrap()), edits)
+            };
+
+            let (after, _) = fixed(named(&fixes("StringBuilder").await, "using System.Text;")).await;
+            assert_eq!(after, format!("using System.Text;\n\n{bad}"));
+            let (after, _) = fixed(named(&fixes("StringBuilder").await, "Generate class 'StringBuilder'")).await;
+            assert!(after.contains("internal class StringBuilder\n{") && !after.contains('\r'), "{after:?}");
+
+            let found = fixes("unused").await;
+            let nested = csharp::choices(&named(&found, "Introduce constant"));
+            assert!(fixed(nested[0].clone()).await.0.contains("private const int V = 1;"));
+            let scopes = csharp::choices(&named(&found, "Fix All: Remove unused variable"));
+            let after = bad.replace("int unused = 1; ", "");
+            for scope in ["In this member", "In this type", "In this file", "In this project", "In the solution"] {
+                assert_eq!(fixed(named(&scopes, scope)).await.0, after, "{scope}");
+            }
+            let nested = csharp::choices(&named(&found, "Suppress or configure issues"));
+            named(&nested, "Suppress CS0219: in Source");
+            let all = csharp::choices(&named(&nested, "Fix All: Suppress CS0219: in Source"));
+            named(&all, "In this project");
+
+            let (after, edits) = fixed(named(&fixes("class Impl").await, "Move type to Impl.cs")).await;
+            assert!(!after.contains("Impl"));
+            assert_eq!(edits.new, [dir.join("Impl.cs")]);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -128,25 +128,38 @@ impl Buffer {
         text: &Rope,
         offset: usize,
         name: &str,
-    ) -> impl Future<Output = Result<Option<Vec<(PathBuf, Vec<TextEdit>)>>>> + use<> {
+    ) -> impl Future<Output = Result<Option<Edits>>> + use<> {
         let params = json!({ "position": to_utf16(text, offset), "newName": name });
         let answer = self.ask("textDocument/rename", text, params);
         async move {
-            let answer = answer.await?;
-            if answer.is_null() {
-                return Ok(None);
-            }
-            // One file can come more than once, as a part of several projects.
-            let mut files = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
-            for change in answer["documentChanges"].as_array().context("an answer without changes")? {
-                let uri = change["textDocument"]["uri"].as_str().context("a change without a file")?;
-                let path = lsp::path(uri).with_context(|| format!("{uri} is not a file"))?;
-                let edits: Vec<TextEdit> = serde_json::from_value(change["edits"].clone())?;
-                files.entry(path).or_default().extend(edits);
-            }
-            files.retain(|_, edits| !edits.is_empty());
-            Ok(Some(files.into_iter().collect()))
+            Edits::read(&answer.await?)
         }
+    }
+
+    /// The fixes and refactorings for a place or a selection, each as the
+    /// server wrote it.
+    pub fn fixes(&self, text: &Rope, range: Range<usize>) -> impl Future<Output = Result<Vec<Value>>> + use<> {
+        let params = json!({
+            "range": { "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) },
+            // The server finds the diagnostics itself.
+            "context": { "diagnostics": [], "triggerKind": 1 },
+        });
+        let answer = self.ask("textDocument/codeAction", text, params);
+        async move {
+            let mut found = serde_json::from_value::<Option<Vec<Value>>>(answer.await?)?.unwrap_or_default();
+            // Once more from each project that shares the file.
+            found.dedup_by(|a, b| a["title"] == b["title"]);
+            Ok(found)
+        }
+    }
+
+    /// What one of `fixes` or `choices` changes, or `None` if it cannot be done.
+    pub fn fix(&self, text: &Rope, fix: Value) -> impl Future<Output = Result<Option<Edits>>> + use<> {
+        self.sync(text);
+        // Not part of LSP: Roslyn's own way to fix in more places at once.
+        let method = if fix["scope"].is_null() { "codeAction/resolve" } else { "codeAction/resolveFixAll" };
+        let answer = self.client.request(method, fix);
+        async move { Edits::read(&answer.await?["edit"]) }
     }
 
     pub fn format(&self, text: &Rope) -> impl Future<Output = Result<Vec<TextEdit>>> + use<> {
@@ -195,6 +208,80 @@ impl Buffer {
         offset: usize,
     ) -> impl Future<Output = Result<Value>> + use<> {
         self.ask(method, text, json!({ "position": to_utf16(text, offset) }))
+    }
+}
+
+/// Changes to several files.
+#[derive(Debug, Default, PartialEq)]
+pub struct Edits {
+    pub files: Vec<(PathBuf, Vec<TextEdit>)>,
+    /// Those of `files` that are not there yet.
+    pub new: Vec<PathBuf>,
+}
+
+impl Edits {
+    /// Reads LSP's `WorkspaceEdit`. `None` if it changes nothing.
+    fn read(edit: &Value) -> Result<Option<Self>> {
+        if edit.is_null() {
+            return Ok(None);
+        }
+        // One file can come more than once, as a part of several projects.
+        let mut files = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
+        let mut new = Vec::new();
+        for change in edit["documentChanges"].as_array().context("an answer without changes")? {
+            let kind = change["kind"].as_str();
+            ensure!(matches!(kind, None | Some("create")), "moving and deleting files is not supported yet");
+            let uri = if kind.is_some() { &change["uri"] } else { &change["textDocument"]["uri"] };
+            let uri = uri.as_str().context("a change without a file")?;
+            let path = lsp::path(uri).with_context(|| format!("{uri} is not a file"))?;
+            let edits = files.entry(path.clone()).or_default();
+            if kind.is_some() {
+                new.push(path);
+            } else {
+                edits.extend(serde_json::from_value::<Vec<TextEdit>>(change["edits"].clone())?);
+            }
+        }
+        files.retain(|path, edits| !edits.is_empty() || new.contains(path));
+        new.sort();
+        new.dedup();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self { files: files.into_iter().collect(), new }))
+    }
+}
+
+/// What to choose from before a fix can be done, if anything: Roslyn nests
+/// some fixes, and asks where to apply a "Fix All".
+pub fn choices(fix: &Value) -> Vec<Value> {
+    let details = &fix["command"]["arguments"][0];
+    match fix["command"]["command"].as_str() {
+        Some("roslyn.client.nestedCodeAction") => {
+            let mut nested = details["NestedCodeActions"].as_array().cloned().unwrap_or_default();
+            for fix in &mut nested {
+                // "in Source" alone does not say what it does there.
+                let path = fix["data"]["CodeActionPath"].as_array().into_iter().flatten().skip(1);
+                let path: Vec<&str> = path.filter_map(Value::as_str).collect();
+                if !path.is_empty() {
+                    let all = fix["title"].as_str().is_some_and(|title| title.starts_with("Fix All: "));
+                    fix["title"] = format!("{}{}", if all { "Fix All: " } else { "" }, path.join(": ")).into();
+                }
+            }
+            nested
+        }
+        Some("roslyn.client.fixAllCodeAction") => {
+            let known = details["FixAllFlavors"].as_array();
+            let scopes = [
+                ("ContainingMember", "In this member"),
+                ("ContainingType", "In this type"),
+                ("Document", "In this file"),
+                ("Project", "In this project"),
+                ("Solution", "In the solution"),
+            ];
+            let offered = scopes.into_iter().filter(|(scope, _)| known.is_some_and(|k| k.iter().any(|k| k == scope)));
+            offered.map(|(scope, title)| json!({ "title": title, "data": fix["data"], "scope": scope })).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -529,7 +616,9 @@ pub fn changes(text: &Rope, edits: &[TextEdit]) -> Result<Vec<Change>> {
     }
     let mut changes = Vec::with_capacity(edits.len());
     for edit in edits {
-        changes.push((to_bytes(text, edit.range)?, edit.new_text.replace("\r\n", "\n")));
+        // The server may use \r\n, and leave out the half that is already
+        // there.
+        changes.push((to_bytes(text, edit.range)?, edit.new_text.replace('\r', "")));
     }
     changes.sort_by_key(|(range, _)| (range.start, range.end));
     // A file that several projects share can get the same edit from each.

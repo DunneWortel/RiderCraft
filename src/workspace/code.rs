@@ -1,22 +1,32 @@
-//! What the language server knows across files: usages, rename and formatting.
+//! What the language server knows across files: usages, rename, formatting,
+//! fixes and refactorings.
 
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::{EditorState, Input, InputState, default_context_menu},
+    input::{
+        CodeActionProvider, EditorState, Input, InputState, ToggleCodeActions, default_context_menu,
+    },
     native_menu::NativeMenu,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Window, actions, div, px};
-use lsp_types::TextEdit;
+use gpui_kit::{App, Context, Entity, SharedString, Task, WeakEntity, Window, actions, div, px};
+use lsp_types::{CodeAction, TextEdit};
 use ropey::Rope;
+use serde_json::Value;
 
 use super::{Panel, Workspace};
 use crate::{
-    csharp::{self, Buffer, Change},
+    csharp::{self, Buffer, Change, Edits},
     document,
     find::Match,
     lsp,
@@ -38,12 +48,20 @@ struct Place {
     offset: usize,
 }
 
-/// A file that is not open, with a rename already worked in.
+/// A file that is not open, with its changes already worked in.
 struct Rewrite {
     path: PathBuf,
     text: String,
     format: document::Format,
-    stamp: document::Stamp,
+    /// What was read, or `None` for a new file.
+    stamp: Option<document::Stamp>,
+}
+
+/// What the status bar says about a change.
+struct Report {
+    done: String,
+    failed: &'static str,
+    refused: String,
 }
 
 impl Workspace {
@@ -184,39 +202,62 @@ impl Workspace {
         if *place.editor.read(cx).text() != place.text {
             return self.set_status("Nothing was renamed: the file changed in the meantime", cx);
         }
+        let answer = place.buffer.rename(&place.text, place.offset, &new);
+        self.set_status(format!("Renaming {old} to {new}…"), cx);
+        let report = Report {
+            done: format!("Renamed {old} to {new}"),
+            failed: "Nothing was renamed",
+            refused: format!("{old} cannot be renamed to {new}"),
+        };
+        self.carry_out(answer, report, window, cx);
+    }
+
+    /// Changes what the server answers, unless a file changes before that.
+    fn carry_out(
+        &mut self,
+        answer: impl Future<Output = Result<Option<Edits>>> + 'static,
+        report: Report,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let before = self.texts(cx);
         let open: Vec<PathBuf> = before.iter().map(|(path, _)| path.clone()).collect();
-        let answer = place.buffer.rename(&place.text, place.offset, &new);
-        let old = old.clone();
-        self.set_status(format!("Renaming {old} to {new}…"), cx);
+        // New files end their lines like the one they come from.
+        let crlf = self.documents.get(self.active).is_some_and(|document| document.format.crlf);
         self._code = cx.spawn_in(window, async move |this, cx| {
             let work = async {
-                let Some(changes) = answer.await? else { return Ok(None) };
+                let Some(Edits { files, new }) = answer.await? else { return Ok(None) };
                 let (here, elsewhere): (Vec<_>, Vec<_>) =
-                    changes.into_iter().partition(|(path, _)| open.contains(path));
+                    files.into_iter().partition(|(path, _)| open.contains(path));
                 // All of it is worked out before anything is written.
                 let elsewhere = cx.background_spawn(async move {
+                    let format = document::Format { bom: false, crlf };
+                    let rewrite = |(path, edits): (PathBuf, Vec<TextEdit>)| {
+                        let new = new.contains(&path).then_some(format);
+                        rewrite(&path, &edits, new).with_context(|| path.display().to_string())
+                    };
                     elsewhere.into_iter().map(rewrite).collect::<Result<Vec<_>>>()
                 });
                 anyhow::Ok(Some((here, elsewhere.await?)))
             };
             let work = work.await;
             this.update_in(cx, |this, window, cx| {
+                let Report { done, failed, refused } = report;
                 let status = match work {
                     Ok(Some(_)) if this.texts(cx) != before => {
-                        "Nothing was renamed: a file changed in the meantime".into()
+                        format!("{failed}: a file changed in the meantime")
                     }
                     Ok(Some((here, elsewhere))) => {
                         let count = here.len() + elsewhere.len();
                         let s = if count == 1 { "" } else { "s" };
-                        let done = format!("Renamed {old} to {new} in {count} file{s}");
+                        let done = format!("{done} in {count} file{s}");
                         match this.change_files(here, elsewhere, done, window, cx) {
                             Ok(()) => return,
-                            Err(error) => format!("Renaming {old} to {new}: {error:#}"),
+                            Err(error) => format!("{failed}: {error:#}"),
                         }
                     }
-                    Ok(None) => format!("{old} cannot be renamed to {new}"),
-                    Err(error) => format!("Nothing was renamed: {error:#}"),
+                    Ok(None) => refused,
+                    Err(error) => format!("{failed}: {error:#}"),
                 };
                 this.set_status(status, cx);
             })
@@ -229,7 +270,8 @@ impl Workspace {
     }
 
     /// Changes open files in their editors, where it can be undone, and the
-    /// others on disk. The status becomes `done` when all are saved.
+    /// others on disk. Several files are saved together, so that the project
+    /// fits together on disk; a change to one open file is like typing.
     fn change_files(
         &mut self,
         here: Vec<(PathBuf, Vec<TextEdit>)>,
@@ -243,13 +285,21 @@ impl Workspace {
             let index = self.documents.iter().position(|d| d.path == path).context("a file was closed")?;
             open.push((index, csharp::changes(self.documents[index].editor.read(cx).text(), &edits)?));
         }
+        let several = open.len() + elsewhere.len() > 1;
+        // New files first: what moves there must not vanish if that fails.
+        let mut created = false;
+        for file in elsewhere.iter().filter(|file| file.stamp.is_none()) {
+            document::create(&file.path, &file.text, file.format)
+                .with_context(|| format!("could not create {}", file.path.display()))?;
+            created = true;
+        }
         let mut failed = Vec::new();
-        for file in elsewhere {
-            let name = file.path.display();
-            match document::save(&file.path, &file.text, file.format, file.stamp) {
+        for Rewrite { path, text, format, stamp } in elsewhere {
+            let Some(stamp) = stamp else { continue };
+            match document::save(&path, &text, format, stamp) {
                 Ok(Some(_)) => {}
-                Ok(None) => failed.push(format!("{name} (another program changed it)")),
-                Err(error) => failed.push(format!("{name} ({error})")),
+                Ok(None) => failed.push(format!("{} (another program changed it)", path.display())),
+                Err(error) => failed.push(format!("{} ({error})", path.display())),
             }
         }
         // The files that are not open are on disk already. Text that was
@@ -257,7 +307,7 @@ impl Workspace {
         let mut save = Vec::new();
         for (index, changes) in open {
             let document = &self.documents[index];
-            if !document.dirty {
+            if several && !document.dirty {
                 save.push(document.path.clone());
             }
             change(&document.editor, &changes, window, cx);
@@ -274,8 +324,51 @@ impl Workspace {
             }
             let status = if failed.is_empty() { done } else { format!("Could not change {failed}") };
             this.set_status(status, cx);
+            if created {
+                this.refresh(window, cx);
+            }
         });
         Ok(())
+    }
+
+    fn find_fixes(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Task<Result<(Rope, Vec<Value>)>> {
+        let Some(place) = self.place(cx) else { return Task::ready(Ok(Default::default())) };
+        if self.documents[self.active].generated() {
+            self.set_status("This file cannot be changed", cx);
+            return Task::ready(Ok(Default::default()));
+        }
+        let answer = place.buffer.fixes(&place.text, range.clone());
+        self.set_status("Looking for fixes…", cx);
+        cx.spawn(async move |this, cx| {
+            let found = answer.await;
+            this.update(cx, |this, cx| {
+                let editor = place.editor.read(cx);
+                let moved = *editor.text() != place.text || editor.selected_range() != range;
+                let (status, found) = match found {
+                    Ok(_) if moved => ("".into(), Vec::new()),
+                    Ok(found) if found.is_empty() => ("Nothing to fix or refactor here".into(), found),
+                    Ok(found) => ("".into(), found),
+                    Err(error) => (format!("Could not look for fixes: {error:#}"), Vec::new()),
+                };
+                this.set_status(status, cx);
+                (place.text, found)
+            })
+        })
+    }
+
+    fn apply_fix(&mut self, fix: Value, seen: &Rope, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Place { buffer, text, .. }) = self.place(cx) else { return };
+        if text != *seen {
+            return self.set_status("Nothing was changed: the file changed in the meantime", cx);
+        }
+        let title = fix["title"].as_str().unwrap_or_default();
+        let report = Report {
+            done: format!("Applied “{title}”"),
+            failed: "Nothing was changed",
+            refused: format!("“{title}” cannot be done here"),
+        };
+        self.set_status(format!("Applying “{title}”…"), cx);
+        self.carry_out(buffer.fix(&text, fix), report, window, cx);
     }
 
     pub(super) fn format_file(&mut self, _: &FormatFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,6 +396,87 @@ impl Workspace {
     }
 }
 
+/// The menu of fixes and refactorings at the cursor.
+#[derive(Clone)]
+pub(super) struct Fixes {
+    workspace: WeakEntity<Workspace>,
+    /// The text the menu is about.
+    text: Rc<RefCell<Rope>>,
+    /// What the menu shows next, after a fix that leaves a choice.
+    choices: Rc<RefCell<Vec<Value>>>,
+}
+
+impl Fixes {
+    pub(super) fn new(workspace: WeakEntity<Workspace>) -> Self {
+        Self { workspace, text: Rc::default(), choices: Rc::default() }
+    }
+}
+
+fn menu_items(fixes: Vec<Value>) -> Vec<CodeAction> {
+    let item = |fix: Value| {
+        let more = if csharp::choices(&fix).is_empty() { "" } else { " ›" };
+        let title = format!("{}{more}", fix["title"].as_str().unwrap_or_default());
+        CodeAction { title, data: Some(fix), ..Default::default() }
+    };
+    fixes.into_iter().map(item).collect()
+}
+
+impl CodeActionProvider for Fixes {
+    fn id(&self) -> SharedString {
+        "csharp".into()
+    }
+
+    fn code_actions(
+        &self,
+        _: Entity<EditorState>,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        let choices = self.choices.take();
+        if !choices.is_empty() {
+            return Task::ready(Ok(menu_items(choices)));
+        }
+        let found = match self.workspace.update(cx, |this, cx| this.find_fixes(range, cx)) {
+            Ok(found) => found,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let this = self.clone();
+        cx.spawn(async move |_| {
+            let (text, found) = found.await?;
+            this.text.replace(text);
+            Ok(menu_items(found))
+        })
+    }
+
+    fn perform_code_action(
+        &self,
+        editor: Entity<EditorState>,
+        action: CodeAction,
+        _: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let fix = action.data.unwrap_or_default();
+        let choices = csharp::choices(&fix);
+        let this = self.clone();
+        // The editor is still being updated, and the menu still closing.
+        window.spawn(cx, async move |cx| {
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+                if choices.is_empty() {
+                    let text = this.text.borrow().clone();
+                    this.workspace.update(cx, |workspace, cx| workspace.apply_fix(fix, &text, window, cx))
+                } else {
+                    this.choices.replace(choices);
+                    window.dispatch_action(Box::new(ToggleCodeActions), cx);
+                    Ok(())
+                }
+            })?
+        })
+    }
+}
+
 /// Changes an editor's text in one undo step; the cursor stays with its text.
 fn change(editor: &Entity<EditorState>, changes: &[Change], window: &mut Window, cx: &mut App) {
     editor.update(cx, |editor, cx| {
@@ -317,14 +491,14 @@ fn change(editor: &Entity<EditorState>, changes: &[Change], window: &mut Window,
     });
 }
 
-fn rewrite((path, edits): (PathBuf, Vec<TextEdit>)) -> Result<Rewrite> {
-    let read = || {
-        let (text, format, stamp) = document::load(&path)?;
-        let changes = csharp::changes(&Rope::from_str(&text), &edits)?;
-        anyhow::Ok((csharp::apply(&text, &changes), format, stamp))
+/// `new` is the format for a file that is still to be made.
+fn rewrite(path: &Path, edits: &[TextEdit], new: Option<document::Format>) -> Result<Rewrite> {
+    let (text, format, stamp) = match new {
+        Some(format) => (String::new(), format, None),
+        None => document::load(path).map(|(text, format, stamp)| (text, format, Some(stamp)))?,
     };
-    let (text, format, stamp) = read().with_context(|| path.display().to_string())?;
-    Ok(Rewrite { path, text, format, stamp })
+    let changes = csharp::changes(&Rope::from_str(&text), edits)?;
+    Ok(Rewrite { path: path.into(), text: csharp::apply(&text, &changes), format, stamp })
 }
 
 /// Adds the line of each usage, from the editor if the file is open.
@@ -349,6 +523,7 @@ fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope
 /// The right-click menu of a C# file.
 pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: bool, cx: &App) -> NativeMenu {
     let menu = menu
+        .menu_with_disabled("Fix or Refactor…", readonly, Box::new(ToggleCodeActions))
         .menu("Find Usages", Box::new(FindUsages))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile));

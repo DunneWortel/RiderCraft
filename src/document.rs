@@ -2,8 +2,9 @@
 //! a round trip through the editor, which works on plain `\n`.
 
 use std::{
+    fs::File,
     hash::{DefaultHasher, Hash as _, Hasher as _},
-    io::{ErrorKind, Result as IoResult},
+    io::{ErrorKind, Result as IoResult, Write as _},
     path::Path,
 };
 
@@ -77,6 +78,14 @@ pub fn save(path: &Path, text: &str, format: Format, known: Stamp) -> IoResult<O
     }
     std::fs::write(path, ours)?;
     Ok(Some(stamp))
+}
+
+/// Writes a file that must not be there yet.
+pub fn create(path: &Path, text: &str, format: Format) -> IoResult<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    File::create_new(path)?.write_all(encode(text, format).as_bytes())
 }
 
 /// The highlighter's name for a file.
