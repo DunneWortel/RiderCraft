@@ -5,8 +5,11 @@
 """Drives a running RiderCraft window without touching the real mouse.
 
 uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
-    | key NAME | wait SECONDS | size W H | window TITLE   (chainable)
+    | dclick X Y | rclick X Y | key NAME | key ctrl+shift+f | wait SECONDS
+    | size W H | window TITLE | menu ITEM | dialog BUTTON   (chainable)
 `window` picks another program, such as Rider's window for a comparison.
+`menu` and `dialog` read the native one that is open, or answer it: `menu Rename…`,
+`dialog Cancel`. With `-` they only list what is there.
 Coordinates are pixels in the screenshot; key names are those in KEYS.
 """
 
@@ -25,11 +28,19 @@ g.CreateCompatibleBitmap.argtypes = [w.HDC, ctypes.c_int, ctypes.c_int]
 g.SelectObject.argtypes = [w.HDC, ctypes.c_void_p]
 g.GetDIBits.argtypes = [w.HDC, ctypes.c_void_p, w.UINT, w.UINT, ctypes.c_void_p, ctypes.c_void_p, w.UINT]
 u.PrintWindow.argtypes = [w.HWND, w.HDC, w.UINT]
+u.FindWindowExW.argtypes = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]
+u.FindWindowExW.restype = u.SendMessageW.restype = ctypes.c_void_p
+u.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+u.GetMenuItemCount.argtypes = [w.HMENU]
+u.GetMenuState.argtypes = [w.HMENU, w.UINT, w.UINT]
+u.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 title = "RiderCraft"
-KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28, "f12": 0x7B}
+KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28, "f12": 0x7B,
+        "f2": 0x71, "space": 0x20, "\\": 0xDC}
+MODIFIERS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12}
 
 
 def find():
@@ -56,6 +67,54 @@ def shot(hwnd, path):
     print(path, r.right, r.bottom)
 
 
+def popup(kind):
+    """The native menu or dialog that is open in the window's process."""
+    def process(hwnd):
+        pid = w.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    ours, hwnd = process(find()), None
+    while hwnd := u.FindWindowExW(None, hwnd, kind, None):
+        if process(hwnd) == ours and u.IsWindowVisible(hwnd):
+            return hwnd
+    print("none is open")
+
+
+def menu(choice):
+    if not (hwnd := popup("#32768")):
+        return
+    items = u.SendMessageW(hwnd, 0x1E1, 0, 0)  # MN_GETHMENU
+    for at in range(u.GetMenuItemCount(items)):
+        text = ctypes.create_unicode_buffer(200)
+        u.GetMenuStringW(items, at, text, 200, 0x400)
+        name, off = text.value.split("\t")[0].replace("&", ""), u.GetMenuState(items, at, 0x400) & 3
+        if choice == "-":
+            print("  off" if off else "     ", repr(text.value))
+        elif choice == name:
+            for _ in range(at + 1 - sum(u.GetMenuState(items, i, 0x400) & 0x800 != 0 for i in range(at))):
+                press(find(), KEYS["down"])
+            return press(find(), KEYS["enter"])
+
+
+def dialog(choice):
+    if not (hwnd := popup("#32770")):
+        return
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def each(child, _):
+        text, kind = ctypes.create_unicode_buffer(400), ctypes.create_unicode_buffer(50)
+        u.GetWindowTextW(child, text, 400)
+        u.GetClassNameW(child, kind, 50)
+        if choice == "-" and text.value:
+            print("     ", kind.value, repr(text.value))
+        elif kind.value == "Button" and text.value.replace("&", "") == choice:
+            u.PostMessageW(child, 0xF5, 0, 0)  # BM_CLICK
+        return True
+
+    u.EnumChildWindows(hwnd, each, 0)
+
+
 def mouse(hwnd, x, y, *messages):
     at = y << 16 | x
     for message, buttons in messages:
@@ -63,12 +122,37 @@ def mouse(hwnd, x, y, *messages):
         time.sleep(0.05)
 
 
-def press(hwnd, key):
+def chord(hwnd, keys):
+    """Presses `ctrl+x`. The modifiers are set for the window's thread alone."""
+    *held, key = keys.split("+")
+    key = KEYS.get(key) or ord(key.upper())
+    held = [MODIFIERS[name] for name in held]
+    if not held:
+        return press(hwnd, key)
+    us, them = ctypes.WinDLL("kernel32").GetCurrentThreadId(), u.GetWindowThreadProcessId(hwnd, None)
+    if not u.AttachThreadInput(us, them, True):
+        sys.exit("could not set the modifier keys")
+    state = (ctypes.c_ubyte * 256)()
+    try:
+        for code in held:
+            state[code] = 0x80
+        u.SetKeyboardState(state)
+        system = 0x12 in held and 0x11 not in held
+        press(hwnd, key, system)
+        time.sleep(0.15)
+    finally:
+        u.SetKeyboardState((ctypes.c_ubyte * 256)())
+        u.AttachThreadInput(us, them, False)
+
+
+def press(hwnd, key, system=False):
     scan = u.MapVirtualKeyW(key, 0) << 16 | 1
     if key in range(0x23, 0x29):
         scan |= 1 << 24  # an extended key, not the number pad's
-    u.PostMessageW(hwnd, 0x100, key, scan)
-    u.PostMessageW(hwnd, 0x101, key, scan)
+    if system:
+        scan |= 1 << 29  # Alt is down
+    u.PostMessageW(hwnd, 0x104 if system else 0x100, key, scan)
+    u.PostMessageW(hwnd, 0x105 if system else 0x101, key, scan | 3 << 30)  # 3: was down, now released
     time.sleep(0.05)
 
 
@@ -85,10 +169,19 @@ for verb in args:
         shot(find(), next(args))
     elif verb == "click":
         mouse(find(), int(next(args)), int(next(args)), (0x200, 0), (0x201, 1), (0x202, 0))
+    elif verb == "dclick":
+        down = [(0x200, 0), (0x201, 1), (0x202, 0), (0x201, 1), (0x202, 0)]
+        mouse(find(), int(next(args)), int(next(args)), *down)
+    elif verb == "rclick":
+        mouse(find(), int(next(args)), int(next(args)), (0x200, 0), (0x204, 2), (0x205, 0))
+    elif verb == "menu":
+        menu(next(args))
+    elif verb == "dialog":
+        dialog(next(args))
     elif verb == "move":
         mouse(find(), int(next(args)), int(next(args)), (0x200, 0))
     elif verb == "key":
-        press(find(), KEYS[next(args)])
+        chord(find(), next(args))
     elif verb == "type":
         hwnd = find()
         for char in next(args):
