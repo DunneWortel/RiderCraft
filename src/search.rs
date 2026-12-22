@@ -9,8 +9,9 @@ use std::{
 
 use anyhow::Result;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
     input::Position,
 };
@@ -200,7 +201,7 @@ impl Render for Search {
             CommandGroup::new().label(label).items(list.iter().map(|hit| item(hit, quiet, marked)))
         };
         let typed = !self.state.read(cx).query(cx).trim().is_empty();
-        Command::new(&self.state)
+        let palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
             .placeholder(if one_file {
@@ -228,7 +229,14 @@ impl Render for Search {
                 move |index, _, cx| {
                     this.update(cx, |this, cx| this.choose(index, cx)).ok();
                 }
+            });
+        // On its own, the palette's Escape first clears the text.
+        div()
+            .capture_action(|_: &Cancel, window, cx| {
+                cx.stop_propagation();
+                window.close_dialog(cx);
             })
+            .child(palette)
     }
 }
 

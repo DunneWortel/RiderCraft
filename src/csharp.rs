@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use futures::future::join_all;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{
     CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
     HoverProvider, RopeExt as _,
@@ -548,11 +549,15 @@ impl Completion {
 }
 
 impl HoverProvider for Buffer {
-    fn hover(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
+    fn hover(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
         let answer = self.ask_at("textDocument/hover", text, offset);
         let text = text.clone();
-        cx.spawn(async move |_| {
+        window.spawn(cx, async move |cx| {
             let mut answer = answer.await?;
+            // The popup would be drawn over a dialog opened since.
+            if cx.update(|window, cx| window.has_active_dialog(cx))? {
+                return Ok(None);
+            }
             if let Some(value) = answer["contents"]["value"].as_str() {
                 answer["contents"]["value"] = value.replace("\r\n", "\n").trim().into();
             }

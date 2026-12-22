@@ -502,6 +502,32 @@ fn edits(path: &std::path::Path, range: Value, new: &str) -> Value {
         "edits": [{ "range": range, "newText": new }] })
 }
 
+#[test]
+fn a_menu_of_fixes_is_as_wide_as_its_longest() {
+    let long = "x".repeat(50);
+    let items = super::code::menu_items(vec![fix("Short"), fix("Not so short"), fix(&long)]);
+    let titles: Vec<_> = items.iter().map(|fix| &*fix.title).collect();
+    assert_eq!(titles[0].chars().count(), 44);
+    assert_eq!((titles[0].trim_end(), titles[1]), ("Short", "Not so short"));
+    assert_eq!(titles[2], format!("{}…", "x".repeat(43)));
+}
+
+#[gpui_kit::test]
+fn escape_closes_a_search_with_text(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let _server = Server::connect(&this, cx);
+
+    cx.simulate_keystrokes("alt-\\");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "xone\ntwo\nthree\n");
+}
+
 #[gpui_kit::test]
 fn a_fix_is_like_typing(cx: &mut TestAppContext) {
     let sample = Sample::new();
