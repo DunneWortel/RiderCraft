@@ -3,7 +3,7 @@
 A native .NET IDE written in Rust with [gpui](https://www.gpui.rs), rendered with Vulkan.
 
 Early work in progress. It opens `.sln`, `.slnx` and project files, edits C#, and
-builds, runs and tests through the `dotnet` command line.
+builds, runs and tests through the `dotnet` command line, and debugs with breakpoints.
 
 ## Build
 
@@ -18,8 +18,20 @@ Completion, hover, go to definition (F12) and live errors in C# come from Micros
 with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
 your own copy.
 
+Debugging uses [netcoredbg](https://github.com/Samsung/netcoredbg). It is downloaded from its
+GitHub releases, and checked against a known hash, the first time you debug; set `RIDERCRAFT_DEBUGGER` to use your own copy.
+
+Click beside a line number for a breakpoint, or right-click there to give it a condition. While the
+program is stopped, hover over code for its value; double-click a value in the Debug panel to
+change it.
+
 | Shortcut | |
 | --- | --- |
+| F5 | Debug the startup project, or go on after a stop |
+| Ctrl+F5 | Run without the debugger |
+| Shift+F5 | Stop |
+| F9 | Set or remove a breakpoint |
+| F10, F11, Shift+F11 | Step over, into, out |
 | Ctrl+T | Search everywhere: types, members and files |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |
@@ -36,7 +48,7 @@ The right-click menu has the last three too. Undo takes a rename back only in op
 nothing warns about a new name that is already taken.
 
 `cargo test` opens no windows. `cargo test -- --include-ignored` also tests against the real
-language server, which has to be installed.
+language server and debugger, which have to be installed.
 
 `cargo run --example gpu` opens a small window that shows which GPU and driver are in use.
 
