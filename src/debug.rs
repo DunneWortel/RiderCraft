@@ -80,6 +80,32 @@ pub struct Variable {
     pub slot: String,
 }
 
+impl Variable {
+    /// Whether there is something in it. The debugger counts static members
+    /// of a `null` too.
+    pub fn holds(&self) -> bool {
+        self.children != 0 && self.value != "null"
+    }
+
+    /// The type without its namespaces: `List<Person>`.
+    pub fn short_kind(&self) -> String {
+        let mut short = String::new();
+        let mut word = 0;
+        for c in self.kind.chars() {
+            match c {
+                '.' => short.truncate(word),
+                _ => {
+                    short.push(c);
+                    if !c.is_alphanumeric() && c != '_' {
+                        word = short.len();
+                    }
+                }
+            }
+        }
+        short
+    }
+}
+
 type Reply = oneshot::Sender<Result<Value>>;
 
 /// A debugger with a program. Both end when the last clone is dropped, and
@@ -722,6 +748,14 @@ mod tests {
     use futures::{StreamExt as _, executor::block_on};
 
     use super::*;
+
+    #[test]
+    fn types_lose_their_namespaces() {
+        let short = |kind: &str| Variable { kind: kind.into(), ..Default::default() }.short_kind();
+        assert_eq!(short("System.Collections.Generic.Dictionary<string, App.Person[]>"), "Dictionary<string, Person[]>");
+        assert_eq!(short("int"), "int");
+        assert_eq!(short("App.Outer_1+Inner?"), "Outer_1+Inner?");
+    }
 
     #[test]
     fn command_lines_split_at_spaces_outside_quotes() {

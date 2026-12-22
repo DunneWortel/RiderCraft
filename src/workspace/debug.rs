@@ -153,7 +153,7 @@ async fn list(client: &Client, frame: i64, watches: &[String], open: &HashSet<St
     stack.reverse();
     let mut rows = Vec::new();
     while let Some(mut next) = stack.pop() {
-        if next.variable.children != 0
+        if next.variable.holds()
             && open.contains(&next.path)
             && let Ok(children) = client.children(&next.variable).await
         {
@@ -599,11 +599,14 @@ impl Workspace {
 
     pub(super) fn pause(&mut self, _: &Pause, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.debugger.session.as_ref().filter(|session| !session.stopped) else { return };
-        let Some(client) = session.client.clone() else { return };
+        let (Some(client), last) = (session.client.clone(), session.thread) else { return };
         cx.spawn(async move |this, cx| {
             let paused = async {
                 let threads = client.threads().await?;
-                let thread = threads.first().map_or(0, |(id, _)| *id);
+                // The one that was looked at before, or else the main one.
+                let known = threads.iter().find(|(id, _)| *id == last);
+                let main = || threads.iter().find(|(_, name)| name == "Main Thread");
+                let thread = known.or_else(main).or(threads.first()).map_or(0, |(id, _)| *id);
                 client.go("pause", thread).await
             };
             if let Err(error) = paused.await {
@@ -695,7 +698,7 @@ impl Workspace {
 
     pub(super) fn unfold(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(row) = self.debugger.session.as_ref().and_then(|s| s.rows.get(row)) else { return };
-        if row.variable.children != 0 {
+        if row.variable.holds() {
             let path = row.path.clone();
             if !self.debugger.open.remove(&path) {
                 self.debugger.open.insert(path);
@@ -835,7 +838,7 @@ impl Workspace {
             let row = |i: usize| {
                 let (row, this) = (&rows[i], this.clone());
                 let variable = row.variable.clone();
-                let holds = variable.children != 0;
+                let holds = variable.holds();
                 let arrow = if row.open { IconName::ChevronDown } else { IconName::ChevronRight };
                 let color = match variable.value.chars().next() {
                     _ if row.failed => theme.danger,
@@ -867,9 +870,13 @@ impl Workspace {
                     })
                     .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
                     .child(div().flex_none().text_color(quiet).child("="))
-                    .child(div().min_w_0().truncate().text_color(color).child(value))
                     .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
-                        line.child(div().flex_none().pl_1().text_color(quiet).child(variable.kind.clone()))
+                        let kind = format!("{{{}}}", variable.short_kind());
+                        line.child(div().min_w_0().truncate().text_color(quiet).child(kind))
+                    })
+                    .child(match value.len() {
+                        0..20 => div().flex_none().text_color(color).child(value),
+                        _ => div().min_w(px(140.)).truncate().text_color(color).child(value),
                     })
                     .children(row.watch.map(|index| {
                         div().flex_1().flex().justify_end().child(
