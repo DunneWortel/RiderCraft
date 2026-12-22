@@ -266,7 +266,7 @@ impl Workspace {
     }
 
     pub(super) fn render_test_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let idle = self.scan.is_some() && self.job.is_none();
+        let idle = self.scan.is_some() && !self.busy();
         let counts = self.tests.counts();
         let run = |id, label, tooltip, enabled: bool| {
             Button::new(id).ghost().small().label(label).tooltip(tooltip).disabled(!(idle && enabled))

@@ -2,7 +2,7 @@
 //! fixes and refactorings.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
@@ -12,15 +12,14 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
     WindowExt as _,
-    button::{Button, ButtonVariants as _},
     input::{
-        CodeActionProvider, Copy, Cut, EditorState, GoToDefinition, Input, InputState, Paste,
+        CodeActionProvider, Copy, Cut, EditorState, GoToDefinition, Paste,
         SelectAll, ToggleCodeActions,
     },
     native_menu::NativeMenu,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Task, WeakEntity, Window, actions, div, px};
+use gpui_kit::{App, Context, Entity, SharedString, Task, WeakEntity, Window, actions};
 use lsp_types::{CodeAction, TextEdit};
 use ropey::Rope;
 use serde_json::Value;
@@ -213,41 +212,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(old.clone()));
-        let this = cx.entity().downgrade();
-        let opening = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if opening.replace(false) {
-                input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                    input.select_all(window, cx);
-                });
-            }
-            let accept = {
-                let (this, place, old, input) = (this.clone(), place.clone(), old.clone(), input.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    let new = input.read(cx).value().trim().to_string();
-                    this.update(cx, |this, cx| this.rename_to(&place, &old, new, window, cx)).ok();
-                }
-            };
-            dialog
-                .title(format!("Rename {old}"))
-                .w(px(420.))
-                .on_ok({
-                    let accept = accept.clone();
-                    move |_, window, cx| {
-                        accept(window, cx);
-                        true
-                    }
-                })
-                .child(
-                    div().flex().gap_2().child(div().flex_1().child(Input::new(&input))).child(
-                        Button::new("rename").primary().label("Rename").on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            accept(window, cx);
-                        }),
-                    ),
-                )
+        let title = format!("Rename {old}");
+        self.ask(title, "Rename", old.clone(), window, cx, move |this, new, window, cx| {
+            this.rename_to(&place, &old, new, window, cx);
         });
     }
 

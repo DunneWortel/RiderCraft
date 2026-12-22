@@ -29,7 +29,10 @@ use lsp_types::{
 use ropey::Rope;
 use serde_json::{Value, json};
 
-use crate::lsp::{self, Client};
+use crate::{
+    lsp::{self, Client},
+    workspace::Paused,
+};
 
 const MAX_COMPLETIONS: usize = 100;
 
@@ -45,9 +48,16 @@ pub struct Buffer {
     asking: Rc<()>,
     /// The text and cursor that a completion menu, open or on its way, is for.
     completing: RefCell<Option<(Rope, usize)>>,
+    /// Set while a debugged program stands still.
+    paused: RefCell<Paused>,
 }
 
 impl Buffer {
+    /// Has hovering show values too.
+    pub fn show_values(&self, paused: Paused) {
+        *self.paused.borrow_mut() = paused;
+    }
+
     pub fn open(client: Client, uri: String, text: &Rope) -> Rc<Self> {
         client.notify(
             "textDocument/didOpen",
@@ -64,6 +74,7 @@ impl Buffer {
             completions: Rc::default(),
             asking: Rc::default(),
             completing: RefCell::default(),
+            paused: RefCell::default(),
         })
     }
 
@@ -576,11 +587,33 @@ impl Completion {
     }
 }
 
+/// The variable, or chain of members, that ends with the name at `offset`.
+fn expression_at(text: &Rope, offset: usize) -> Option<String> {
+    let at = text.offset_to_position(offset);
+    let line = text.slice_line(at.line as usize).to_string();
+    let chars: Vec<char> = line.chars().collect();
+    let name = |c: &char| c.is_alphanumeric() || *c == '_';
+    let at = at.character as usize;
+    let end = at + chars.get(at..)?.iter().take_while(|c| name(c)).count();
+    let start = chars[..end].iter().rposition(|c| !name(c) && *c != '.').map_or(0, |i| i + 1);
+    let found: String = chars[start..end].iter().collect();
+    let first = found.chars().next()?;
+    // What follows a `.` here is a member of something longer.
+    (first.is_alphabetic() || first == '_').then_some(found)
+}
+
 impl HoverProvider for Buffer {
     fn hover(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
         let answer = self.ask_at("textDocument/hover", text, offset);
+        let paused = self.paused.borrow().borrow().clone();
+        let expression = expression_at(text, offset);
         let text = text.clone();
         window.spawn(cx, async move |cx| {
+            // Not everything that looks like a variable has a value.
+            let mut value = None;
+            if let (Some((client, frame)), Some(expression)) = (paused, expression) {
+                value = client.evaluate(frame, &expression).await.ok();
+            }
             let mut answer = answer.await?;
             // The popup would be drawn over a dialog opened since.
             if cx.update(|window, cx| window.has_active_dialog(cx))? {
@@ -588,6 +621,11 @@ impl HoverProvider for Buffer {
             }
             if let Some(value) = answer["contents"]["value"].as_str() {
                 answer["contents"]["value"] = value.replace("\r\n", "\n").trim().into();
+            }
+            if let Some(found) = value {
+                let known = answer["contents"]["value"].as_str().unwrap_or_default();
+                let shown = format!("```csharp\n{} = {}\n```\n\n{known}", found.name, found.value);
+                answer["contents"] = json!({ "kind": "markdown", "value": shown });
             }
             let mut hover: Option<Hover> = serde_json::from_value(answer)?;
             if let Some(range) = hover.as_mut().and_then(|hover| hover.range.as_mut()) {

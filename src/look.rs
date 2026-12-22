@@ -15,8 +15,20 @@ pub const ICON: u32 = 0xafb2b7;
 pub const STATUS: u32 = 0x9d9fa1;
 /// Where the title bar's tint is strongest.
 pub const TINT: u32 = 0x59355a;
+/// Breakpoints and their lines, and the lines where the program stands: in the
+/// innermost call, and in its callers.
+pub const STOP: u32 = 0xdb5c5c;
+pub const STOP_LINE: u32 = 0x3a2323;
+pub const AT: u32 = 0x548af7;
+pub const AT_LINE: u32 = 0x2d6099;
+pub const CALLER_LINE: u32 = 0x2b3a4f;
+/// Values: their names, and text and numbers as in code.
+pub const NAME: u32 = 0xc77dbb;
+pub const STRING: u32 = 0xc9a26d;
+pub const NUMBER: u32 = 0xed94c0;
 const PANEL: u32 = 0x191a1c;
-const CURRENT_LINE: u32 = 0x202424;
+/// 0x202424 on a panel, and lets the colors of other lines through.
+const CURRENT_LINE: u32 = 0x90c4a40f;
 const SELECTED: u32 = 0x33353b;
 const PRESSED: u32 = 0x494b4e;
 const TEXT: u32 = 0xd1d3d9;
@@ -43,6 +55,29 @@ const FONTS: [&[u8]; 6] = fonts![
     "jetbrains-mono/JetBrainsMono-Regular.ttf",
     "jetbrains-mono/JetBrainsMono-Bold.ttf",
 ];
+
+pub const BREAKPOINT: &str = "ridercraft/breakpoint.svg";
+pub const BREAKPOINT_CONDITION: &str = "ridercraft/breakpoint-condition.svg";
+pub const BREAKPOINT_UNBOUND: &str = "ridercraft/breakpoint-unbound.svg";
+
+/// gpui-kit's icons, and a few of our own.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        let own: &[u8] = match path {
+            BREAKPOINT => include_bytes!("../assets/icons/breakpoint.svg"),
+            BREAKPOINT_CONDITION => include_bytes!("../assets/icons/breakpoint-condition.svg"),
+            BREAKPOINT_UNBOUND => include_bytes!("../assets/icons/breakpoint-unbound.svg"),
+            _ => return gpui_kit::assets::AllAssets.load(path),
+        };
+        Ok(Some(own.into()))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::AllAssets.list(path)
+    }
+}
 
 /// Colors of code, by the highlighter's names.
 const CODE: [(&str, u32); 23] = [
@@ -94,7 +129,7 @@ pub fn apply(cx: &mut App) {
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));
         code.editor_foreground = Some(hsla(0xbdbdbd));
-        code.editor_active_line = Some(hsla(CURRENT_LINE));
+        code.editor_active_line = Some(rgba(CURRENT_LINE).into());
         code.editor_line_number = Some(hsla(QUIET));
         code.editor_active_line_number = Some(hsla(0x808080));
         let syntax = CODE.map(|(name, color)| {

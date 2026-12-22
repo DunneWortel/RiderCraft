@@ -12,7 +12,10 @@ use gpui_kit::{AppContext as _, Entity, SharedString, TestAppContext, VisualTest
 use serde_json::{Value, json};
 
 use super::{Panel, Workspace};
-use crate::lsp::{self, Client};
+use crate::{
+    debug,
+    lsp::{self, Client},
+};
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
@@ -907,4 +910,145 @@ fn an_override_is_written_out(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(text(&this, cx), "public\nToString;one\ntwo\nthree\n");
+}
+
+/// Answers what the workspace asks a debugger, until it asks nothing more.
+/// Returns the commands.
+fn serve(
+    client: &debug::Client,
+    sent: &std::sync::mpsc::Receiver<Value>,
+    program: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    loop {
+        cx.run_until_parked();
+        let asked: Vec<Value> = sent.try_iter().collect();
+        if asked.is_empty() {
+            return commands;
+        }
+        for ask in asked {
+            let arguments = &ask["arguments"];
+            let variable = |name: &str, value: &str, reference: i64| {
+                json!({ "name": name, "value": value, "type": "T", "evaluateName": name, "variablesReference": reference, "namedVariables": reference })
+            };
+            let body = match ask["command"].as_str().unwrap() {
+                "setBreakpoints" => {
+                    let points = arguments["breakpoints"].as_array().unwrap();
+                    let id = |point: &Value| json!({ "id": 100 + point["line"].as_i64().unwrap(), "verified": false });
+                    json!({ "breakpoints": points.iter().map(id).collect::<Vec<_>>() })
+                }
+                "stackTrace" => json!({ "stackFrames": [
+                    { "id": 1, "name": "Lib.Hidden()", "line": 0 },
+                    { "id": 2, "name": "Main()", "line": 2, "source": { "path": program } },
+                ] }),
+                "threads" => json!({ "threads": [{ "id": 7, "name": "Main" }] }),
+                "scopes" => json!({ "scopes": [{ "name": "Locals", "variablesReference": 10 }] }),
+                "variables" if arguments["variablesReference"] == 10 => {
+                    json!({ "variables": [variable("point", "{Point}", 11), variable("sum", "3", 0)] })
+                }
+                "variables" => json!({ "variables": [variable("X", "5", 0)] }),
+                "evaluate" => json!({ "result": "6", "type": "int", "variablesReference": 0 }),
+                _ => json!({}),
+            };
+            let arguments = match &arguments["breakpoints"] {
+                Value::Array(points) => {
+                    points.iter().map(|point| format!(" {}{}", point["line"], point["condition"].as_str().unwrap_or_default())).collect()
+                }
+                _ => String::new(),
+            };
+            commands.push(format!("{}{arguments}", ask["command"].as_str().unwrap()));
+            client.answer(&ask, body);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let program = sample.path("App/Program.cs");
+    open_file(&this, program.clone(), cx);
+    this.update(cx, |this, cx| {
+        this.toggle_at(1, cx);
+        this.toggle_at(2, cx);
+        this.toggle_at(2, cx);
+        this.debugger.marks.borrow_mut().set(&program, 0, Some("a".into()));
+    });
+    // They follow an edit, in the editor itself too.
+    this.update_in(cx, |this, window, cx| {
+        this.documents[0].editor.update(cx, |editor, cx| editor.insert("zero\n", window, cx));
+    });
+    cx.run_until_parked();
+    let points = |this: &Entity<Workspace>, cx: &VisualTestContext| -> Vec<(usize, bool)> {
+        this.read_with(cx, |this, _| {
+            let marks = this.debugger.marks.borrow();
+            marks.files[&program].iter().map(|point| (point.row, point.bound)).collect()
+        })
+    };
+    assert_eq!(points(&this, cx), [(1, false), (2, false)]);
+
+    let (client, sent) = debug::Client::fake();
+    let (events, received) = futures::channel::mpsc::unbounded();
+    this.update_in(cx, |this, window, cx| {
+        this.debugger.session = Some(Default::default());
+        this.converse(client.clone(), received, Default::default(), window, cx);
+    });
+    assert!(serve(&client, &sent, &program, cx).iter().any(|command| command == "launch"));
+    let send = |event| events.unbounded_send(event).unwrap();
+    send(debug::Event::Ready);
+    let commands = serve(&client, &sent, &program, cx);
+    assert_eq!(commands[0], "setBreakpoints 2a 3");
+    assert_eq!(commands.last().unwrap(), "configurationDone");
+    send(debug::Event::Breakpoint { id: 103, verified: true });
+    send(debug::Event::Output("half".into()));
+    send(debug::Event::Output(" a line\nnext\n".into()));
+    let stop = |reason: &str| debug::Event::Stopped { thread: 7, reason: reason.into(), text: String::new() };
+    send(stop("breakpoint"));
+    serve(&client, &sent, &program, cx);
+    assert_eq!(points(&this, cx), [(1, false), (2, true)]);
+
+    let values = |this: &Entity<Workspace>, cx: &VisualTestContext| -> Vec<String> {
+        this.read_with(cx, |this, _| {
+            this.debugger.session.as_ref().unwrap().rows.iter().map(|row| row.text()).collect()
+        })
+    };
+    this.read_with(cx, |this, _| {
+        assert!(this.panel == Some(Panel::Debug));
+        assert!(this.output.ends_with(&["half a line".into(), "next".into()]));
+        // The innermost frame has no source, so its caller is shown.
+        assert_eq!(this.debugger.marks.borrow().at, Some((program.clone(), 1, false)));
+        assert_eq!(&*this.status, "Stopped at Program.cs:2");
+    });
+    assert_eq!(values(&this, cx), ["point = {Point}", "sum = 3"]);
+    this.update(cx, |this, cx| {
+        this.unfold(0, cx);
+        this.watch("sum * 2".into(), cx);
+    });
+    serve(&client, &sent, &program, cx);
+    assert_eq!(values(&this, cx), ["sum * 2 = 6", "point = {Point}", "  X = 5", "sum = 3"]);
+
+    // What was unfolded stays so after a step, and nothing flickers in between.
+    cx.simulate_keystrokes("f10");
+    assert_eq!(serve(&client, &sent, &program, cx), ["next"]);
+    assert_eq!(values(&this, cx).len(), 4);
+    send(stop("step"));
+    serve(&client, &sent, &program, cx);
+    assert_eq!(values(&this, cx).len(), 4);
+    cx.simulate_keystrokes("f5");
+    assert_eq!(serve(&client, &sent, &program, cx), ["continue"]);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(values(&this, cx).is_empty());
+
+    send(debug::Event::Exited(3));
+    assert_eq!(serve(&client, &sent, &program, cx), ["disconnect"]);
+    send(debug::Event::Output("last".into()));
+    send(debug::Event::Ended);
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| {
+        assert!(this.debugger.session.is_none() && !this.debugger.marks.borrow().live);
+        assert!(this.status.ends_with("exited with code 3"), "{}", this.status);
+        assert_eq!(this.output.last().unwrap(), "last");
+    });
 }

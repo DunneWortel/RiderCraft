@@ -17,7 +17,7 @@ use gpui_kit::component::{
     h_resizable,
     input::{
         Editor, EditorState, GoToDefinition, InputEvent, Position, ShowCompletions, ShowHover,
-        ToggleCodeActions,
+        LineDecorationCollection, RopeExt as _, ToggleCodeActions,
     },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -39,7 +39,9 @@ use crate::{
     solution::{self, Node, Project, Scan},
 };
 
+mod breakpoints;
 mod code;
+mod debug;
 mod find;
 mod hint;
 mod testing;
@@ -50,17 +52,19 @@ use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Renam
 use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
 };
+pub(crate) use debug::Paused;
+use debug::{Debugger, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use testing::{TestRun, Tests};
 
-actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Test, Stop]);
+actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 12] = [
+    let keys: [(&str, Box<dyn Action>); 17] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
@@ -70,7 +74,12 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-shift-s", Box::new(SaveAll)),
         ("secondary-w", Box::new(CloseTab)),
         ("secondary-shift-b", Box::new(Build)),
-        ("f5", Box::new(Run)),
+        ("f5", Box::new(Debug)),
+        ("secondary-f5", Box::new(Run)),
+        ("f9", Box::new(ToggleBreakpoint)),
+        ("f10", Box::new(StepOver)),
+        ("f11", Box::new(StepInto)),
+        ("shift-f11", Box::new(StepOut)),
         ("secondary-shift-t", Box::new(Test)),
         ("shift-f5", Box::new(Stop)),
     ];
@@ -116,8 +125,10 @@ struct Document {
     dirty: bool,
     /// The language server's side of a C# file.
     buffer: Option<Rc<Buffer>>,
+    /// Draws breakpoints, in files that can have them.
+    lines: Option<LineDecorationCollection>,
     _check: gpui_kit::Task<()>,
-    _events: [Subscription; 3],
+    _events: Vec<Subscription>,
 }
 
 impl Document {
@@ -127,7 +138,7 @@ impl Document {
 
     /// Framework code that the language server decompiled into a temporary file.
     fn generated(&self) -> bool {
-        self.path.iter().any(|part| part == "MetadataAsSource")
+        generated(&self.path)
     }
 
     /// False if another program changed the file, which is then left alone.
@@ -152,11 +163,14 @@ enum Panel {
     Usages,
     Find,
     Tests,
+    Debug,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Task {
     Build,
+    /// The build that comes before debugging.
+    Debug,
     Run,
     Test,
 }
@@ -164,7 +178,7 @@ enum Task {
 impl Task {
     fn label(self) -> &'static str {
         match self {
-            Task::Build => "Build",
+            Task::Build | Task::Debug => "Build",
             Task::Run => "Run",
             Task::Test => "Test",
         }
@@ -193,6 +207,7 @@ pub struct Workspace {
     usages: Option<Rc<Usages>>,
     find: Find,
     tests: Tests,
+    debugger: Debugger,
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
     stopped: bool,
@@ -234,6 +249,7 @@ impl Workspace {
             usages: None,
             find: Find::new(window, cx),
             tests: Tests::default(),
+            debugger: Debugger::new(window, cx),
             hint: None,
             job: None,
             stopped: false,
@@ -269,6 +285,8 @@ impl Workspace {
                     this.usages = None;
                     this.find.clear();
                     this.tests = Tests::default();
+                    this.stop_debugging(cx);
+                    this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
                     this.show(scan, cx);
                     this.set_status(format!("Loaded {count}"), cx);
@@ -488,6 +506,7 @@ impl Workspace {
         document.buffer = Some(document.editor.update(cx, |editor, cx| {
             let buffer = Buffer::open(client, uri, editor.text());
             buffer.attach(editor);
+            buffer.show_values(self.debugger.paused.clone());
             editor.lsp_mut().code_action_providers = vec![Rc::new(Fixes::new(this.clone()))];
             editor.lsp_mut().show_document = Some(Rc::new(move |target, window, cx| {
                 let Some(path) = lsp::path(target.uri.as_str()) else { return false };
@@ -585,6 +604,11 @@ impl Workspace {
                         this.check(index.unwrap_or_default(), CHECK_DELAY, cx);
                     }
                 });
+                let mut events = vec![changes, typed, moved];
+                let lines = self.show_breakpoints(path, &editor, cx).map(|(lines, edits)| {
+                    events.push(edits);
+                    lines
+                });
                 self.documents.push(Document {
                     path: path.to_path_buf(),
                     format,
@@ -592,8 +616,9 @@ impl Workspace {
                     editor,
                     dirty: false,
                     buffer: None,
+                    lines,
                     _check: gpui_kit::Task::ready(()),
-                    _events: [changes, typed, moved],
+                    _events: events,
                 });
                 self.connect(self.documents.len() - 1, cx);
                 self.documents.len() - 1
@@ -641,6 +666,8 @@ impl Workspace {
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
+        let lines = document.editor.read(cx).text().lines_len();
+        self.debugger.marks.borrow_mut().clip(&document.path, lines);
         if let Some(buffer) = &document.buffer {
             buffer.saved(document.editor.read(cx).text());
         }
@@ -778,7 +805,7 @@ impl Workspace {
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let unsaved = self.documents.iter().filter(|d| d.dirty).count();
         if unsaved == 0 {
-            self.stop_job();
+            self.stop_job(cx);
             return true;
         }
         let answer = window.prompt(
@@ -797,7 +824,7 @@ impl Workspace {
                     _ => false,
                 };
                 if close {
-                    this.stop_job();
+                    this.stop_job(cx);
                     window.remove_window();
                 }
             })
@@ -821,7 +848,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.job.is_some() {
+        if self.busy() {
             return self.set_status("A task is already running", cx);
         }
         let Some(Scan { solution, runnable, .. }) = &self.scan else {
@@ -839,7 +866,11 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (command.args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run => match runnable.get(self.startup) {
+            Task::Run | Task::Debug => match runnable.get(self.startup) {
+                Some(project) if task == Task::Debug => {
+                    self.debugger.project = Some(project.path.clone());
+                    (vec!["build".to_string()], project.path.clone(), project.dir().to_path_buf())
+                }
                 Some(project) => {
                     let args = vec!["run".to_string(), "--project".to_string()];
                     (args, project.path.clone(), project.dir().to_path_buf())
@@ -866,7 +897,7 @@ impl Workspace {
         self.job = Some((task, job));
         self.stopped = false;
         self.set_status(format!("{}…", task.label()), cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Take what else has arrived, so a flood costs one repaint.
                 let mut batch = vec![first];
@@ -875,7 +906,10 @@ impl Workspace {
                 {
                     batch.push(event);
                 }
-                if this.update(cx, |this, cx| this.receive(task, &mut run, batch, cx)).is_err() {
+                let received = this.update_in(cx, |this, window, cx| {
+                    this.receive(task, &mut run, batch, window, cx)
+                });
+                if received.is_err() {
                     break;
                 }
             }
@@ -888,6 +922,7 @@ impl Workspace {
         task: Task,
         run: &mut Option<TestRun>,
         batch: Vec<Event>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let output = Rc::make_mut(&mut self.output);
@@ -931,13 +966,24 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
+                None if task == Task::Debug && code == Some(0) && !self.stopped => {
+                    if let Some(project) = self.debugger.project.take() {
+                        self.launch(project, window, cx);
+                    }
+                }
                 None => self.set_status(status, cx),
             }
         }
         cx.notify();
     }
 
-    fn stop_job(&mut self) {
+    /// Whether something runs that the solution's files are needed for.
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.debugger.session.is_some()
+    }
+
+    fn stop_job(&mut self, cx: &mut Context<Self>) {
+        self.stop_debugging(cx);
         if let Some((_, job)) = &self.job {
             self.stopped = true;
             job.stop();
@@ -952,7 +998,7 @@ impl Workspace {
     // Rendering
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.job.is_some();
+        let running = self.busy();
         let idle = self.scan.is_some() && !running;
         let runnable = self.scan.as_ref().map(|scan| &scan.runnable[..]).unwrap_or_default();
         let startup = runnable.get(self.startup).map(|p| p.name.clone());
@@ -1021,6 +1067,12 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.start(Task::Run, w, cx))),
                 )
                 .child(
+                    button("debug", IconName::Bug, "Debug")
+                        .when(idle && !runnable.is_empty(), |b| b.text_color(cx.theme().success))
+                        .disabled(!idle || runnable.is_empty())
+                        .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx))),
+                )
+                .child(
                     button("test", IconName::FlaskConical, "Test")
                         .disabled(!idle)
                         .on_click(cx.listener(|this, _, w, cx| this.start(Task::Test, w, cx))),
@@ -1029,7 +1081,7 @@ impl Workspace {
                     button("stop", IconName::Square, "Stop")
                         .when(running, |b| b.text_color(cx.theme().danger))
                         .disabled(!running)
-                        .on_click(cx.listener(|this, _, _, _| this.stop_job())),
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
                 ),
         );
         div().relative().flex_none().child(tint).child(bar)
@@ -1157,6 +1209,7 @@ impl Workspace {
                         self.with_hint(div(), &document.editor, cx)
                             .flex_1()
                             .min_h_0()
+                            .capture_any_mouse_down(cx.listener(Self::click_gutter))
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(
                                 Editor::new(&document.editor)
@@ -1205,6 +1258,7 @@ impl Workspace {
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
+            Panel::Debug => self.render_frames(cx),
             Panel::Output => {
                 let lines = self.output.clone();
                 uniform_list("output", lines.len(), move |range, _, _| {
@@ -1285,6 +1339,7 @@ impl Workspace {
                     ))
                     .child(tab("show-find", "Find".into(), Panel::Find))
                     .child(tab("show-tests", "Tests".into(), Panel::Tests))
+                    .child(tab("show-debug", "Debug".into(), Panel::Debug))
                     .children(self.usages.as_ref().map(|found| {
                         let label = format!("{} {}", found.title, found.list.len());
                         tab("show-usages", label, Panel::Usages)
@@ -1292,12 +1347,14 @@ impl Workspace {
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
+            .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(list)
+                    .when(shown == Panel::Debug, |row| row.child(self.render_values(cx)))
                     .when(shown == Panel::Tests, |row| row.child(self.render_details(cx))),
             )
     }
@@ -1375,6 +1432,7 @@ impl Workspace {
             .child(toggle("toggle-problems", IconName::CircleAlert, "Problems", Panel::Problems))
             .child(toggle("toggle-find", IconName::Search, "Find in files", Panel::Find))
             .child(toggle("toggle-tests", IconName::FlaskConical, "Tests", Panel::Tests))
+            .child(toggle("toggle-debug", IconName::Bug, "Debug", Panel::Debug))
     }
 }
 
@@ -1401,8 +1459,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
             .on_action(cx.listener(|this, _: &Run, w, cx| this.start(Task::Run, w, cx)))
+            .on_action(cx.listener(Self::debug))
+            .on_action(cx.listener(Self::pause))
+            .on_action(cx.listener(Self::toggle_breakpoint))
+            .on_action(cx.listener(|this, _: &StepOver, _, cx| this.go("next", cx)))
+            .on_action(cx.listener(|this, _: &StepInto, _, cx| this.go("stepIn", cx)))
+            .on_action(cx.listener(|this, _: &StepOut, _, cx| this.go("stepOut", cx)))
             .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
-            .on_action(cx.listener(|this, _: &Stop, _, _| this.stop_job()))
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_job(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1467,7 +1531,8 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
         rows.extend([
             ("Search everywhere", format!("{ctrl}+T")),
             ("Build", format!("{ctrl}+Shift+B")),
-            ("Run", "F5".into()),
+            ("Debug", "F5".into()),
+            ("Run", format!("{ctrl}+F5")),
             ("Test", format!("{ctrl}+Shift+T")),
         ]);
     }
@@ -1483,6 +1548,11 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
 
 fn file_icon(path: &Path) -> IconName {
     if path.extension().is_some_and(|e| e == "cs") { IconName::FileCode } else { IconName::File }
+}
+
+/// Whether the language server made the file, from an assembly.
+fn generated(path: &Path) -> bool {
+    path.iter().any(|part| part == "MetadataAsSource")
 }
 
 fn count_projects(count: usize) -> SharedString {

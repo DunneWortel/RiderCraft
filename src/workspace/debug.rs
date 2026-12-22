@@ -1,0 +1,912 @@
+//! Debugging: the session with a running program, and its panel.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
+
+use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::{
+        EditorState, GutterColumn, Input, InputEditsEvent, InputEvent, InputHitArea, InputState,
+        LineDecorationCollection, Position,
+    },
+    menu::{DropdownMenu as _, PopupMenuItem},
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use serde_json::Value;
+
+use super::{
+    Debug, MAX_OUTPUT_LINES, Panel, Task, Workspace,
+    breakpoints::{Gutter, SharedMarks},
+    button,
+};
+use crate::{
+    debug::{self, Client, Event, Frame, Launch, Variable},
+    document, look,
+};
+
+actions!([ToggleBreakpoint, StepOver, StepInto, StepOut, Pause]);
+
+/// How long a step may take before the panel stops showing the last place.
+const STEP_DELAY: Duration = Duration::from_millis(250);
+
+/// Where C# can be evaluated, while the program stands still.
+pub(crate) type Paused = Rc<RefCell<Option<(Client, i64)>>>;
+
+pub(super) struct Debugger {
+    pub marks: SharedMarks,
+    pub paused: Paused,
+    pub session: Option<Session>,
+    /// What is being built to be debugged.
+    pub project: Option<PathBuf>,
+    pub watches: Vec<String>,
+    /// Values that are unfolded, by path. Outlives steps.
+    open: HashSet<String>,
+    input: Entity<InputState>,
+    frame_scroll: UniformListScrollHandle,
+    _input: Subscription,
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    pub client: Option<Client>,
+    name: String,
+    /// The thread that stopped last, even while running again.
+    thread: i64,
+    threads: Vec<(i64, String)>,
+    pub frames: Rc<Vec<Frame>>,
+    pub frame: usize,
+    pub rows: Rc<Vec<Row>>,
+    pub error: Option<SharedString>,
+    pub stopped: bool,
+    /// Counts stops and goes, to tell what an answer is about.
+    turn: usize,
+    /// Breakpoints the debugger reported before their ids were known.
+    bound: HashMap<i64, bool>,
+    ending: bool,
+    exit: Option<i64>,
+    /// Whether the last output ended in the middle of a line.
+    partial: bool,
+    _run: Option<gpui_kit::Task<()>>,
+    _look: Option<gpui_kit::Task<()>>,
+    _values: Option<gpui_kit::Task<()>>,
+}
+
+/// A line in the list of values.
+#[derive(Clone, Debug)]
+pub(super) struct Row {
+    /// The names that lead to it.
+    path: String,
+    depth: usize,
+    pub variable: Variable,
+    open: bool,
+    /// Its number, if it is a watch.
+    watch: Option<usize>,
+    failed: bool,
+}
+
+#[cfg(test)]
+impl Row {
+    pub fn text(&self) -> String {
+        format!("{}{} = {}", "  ".repeat(self.depth), self.variable.name, self.variable.value)
+    }
+}
+
+impl Debugger {
+    pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Expression to watch (Enter)"));
+        Self {
+            marks: SharedMarks::default(),
+            paused: Paused::default(),
+            session: None,
+            project: None,
+            watches: Vec::new(),
+            open: HashSet::new(),
+            _input: cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().trim().to_string();
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    this.watch(text, cx);
+                }
+            }),
+            input,
+            frame_scroll: UniformListScrollHandle::new(),
+        }
+    }
+}
+
+/// All values to list: watches, then locals, each with what is unfolded in it.
+async fn list(client: &Client, frame: i64, watches: &[String], open: &HashSet<String>) -> Vec<Row> {
+    let mut stack = Vec::new();
+    for (index, watch) in watches.iter().enumerate() {
+        let found = client.evaluate(frame, watch).await;
+        let failed = found.is_err();
+        let variable = found.unwrap_or_else(|error| Variable {
+            name: watch.clone(),
+            value: format!("{error:#}"),
+            ..Variable::default()
+        });
+        let path = format!("watch\n{watch}");
+        stack.push(Row { path, depth: 0, variable, open: false, watch: Some(index), failed });
+    }
+    let row = |path: &str, depth, variable: Variable| {
+        let path = format!("{path}\n{}", variable.name);
+        Row { path, depth, variable, open: false, watch: None, failed: false }
+    };
+    match client.locals(frame).await {
+        Ok(locals) => stack.extend(locals.into_iter().map(|variable| row("", 0, variable))),
+        Err(error) => {
+            let value = format!("{error:#}");
+            let mut row = row("", 0, Variable { name: "Locals".into(), value, ..Variable::default() });
+            row.failed = true;
+            stack.push(row);
+        }
+    }
+    stack.reverse();
+    let mut rows = Vec::new();
+    while let Some(mut next) = stack.pop() {
+        if next.variable.children != 0
+            && open.contains(&next.path)
+            && let Ok(children) = client.children(&next.variable).await
+        {
+            next.open = true;
+            let children = children.into_iter().rev();
+            stack.extend(children.map(|child| row(&next.path, next.depth + 1, child)));
+        }
+        rows.push(next);
+    }
+    rows
+}
+
+/// Where breakpoints are kept between runs, by solution.
+fn store() -> Option<PathBuf> {
+    // Tests must not touch the user's.
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::data_local_dir()?.join("RiderCraft").join("breakpoints.json"))
+}
+
+fn stored() -> Value {
+    let text = store().and_then(|path| std::fs::read(path).ok());
+    text.and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+}
+
+impl Workspace {
+    // Breakpoints
+
+    /// Shows a C# file's breakpoints, and keeps them with their lines.
+    pub(super) fn show_breakpoints(
+        &self,
+        path: &Path,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) -> Option<(LineDecorationCollection, Subscription)> {
+        if document::language(path) != "csharp" || super::generated(path) {
+            return None;
+        }
+        let path = path.to_path_buf();
+        let gutter = Rc::new(Gutter { path: path.clone(), marks: self.debugger.marks.clone() });
+        let lines = editor.update(cx, |editor, cx| {
+            let order = [GutterColumn::FoldIcons, GutterColumn::Icons, GutterColumn::LineNumbers];
+            editor.set_gutter_order(order, cx);
+            editor.create_line_decorations_collection(gutter, cx)
+        });
+        let edits = cx.subscribe(editor, move |this, _, event: &InputEditsEvent, _| {
+            let mut marks = this.debugger.marks.borrow_mut();
+            for (edit, text) in event.edits() {
+                marks.follow(&path, edit, text);
+            }
+        });
+        Some((lines, edits))
+    }
+
+    pub(super) fn load_breakpoints(&mut self, solution: &Path) {
+        self.debugger.marks.borrow_mut().load(&stored()[&*solution.to_string_lossy()]);
+        self.debugger.watches.clear();
+        self.debugger.open.clear();
+    }
+
+    pub(super) fn save_breakpoints(&self) {
+        let (Some(scan), Some(path)) = (&self.scan, store()) else { return };
+        let mut all = stored();
+        if !all.is_object() {
+            all = Value::Object(Default::default());
+        }
+        all[&*scan.solution.path.to_string_lossy()] = self.debugger.marks.borrow().save();
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        if let Err(error) = written.and_then(|()| std::fs::write(&path, all.to_string())) {
+            log::warn!("saving breakpoints: {error}");
+        }
+    }
+
+    /// The active file, if it can have breakpoints.
+    fn breakable(&self) -> Option<&super::Document> {
+        self.documents.get(self.active).filter(|document| document.lines.is_some())
+    }
+
+    pub(super) fn toggle_breakpoint(&mut self, _: &ToggleBreakpoint, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.breakable() {
+            let row = document.editor.read(cx).cursor_position().line as usize;
+            self.toggle_at(row, cx);
+        }
+    }
+
+    pub(super) fn toggle_at(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(document) = self.breakable() else { return };
+        let path = document.path.clone();
+        self.debugger.marks.borrow_mut().toggle(&path, row);
+        self.breakpoints_changed(&path, cx);
+    }
+
+    fn breakpoints_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.save_breakpoints();
+        if self.debugger.marks.borrow().live {
+            self.send_breakpoints(path, cx);
+        }
+        for document in self.documents.iter().filter(|document| document.path == path) {
+            document.editor.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn send_breakpoints(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(client) = self.debugger.session.as_ref().and_then(|s| s.client.clone()) else { return };
+        let marks = self.debugger.marks.borrow();
+        let points: Vec<_> = marks.files.get(path).into_iter().flatten().collect();
+        let points: Vec<_> = points.iter().map(|p| (p.row, p.condition.clone())).collect();
+        drop(marks);
+        let answer = client.set_breakpoints(path, &points);
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                let Some(session) = &this.debugger.session else { return };
+                let set = match answer {
+                    Ok(set) => set,
+                    Err(error) => return this.set_status(format!("Breakpoints: {error:#}"), cx),
+                };
+                let mut marks = this.debugger.marks.borrow_mut();
+                let now = marks.files.get_mut(&path).into_iter().flatten();
+                for point in now {
+                    let index = points.iter().position(|(row, _)| *row == point.row);
+                    if let Some((id, bound)) = index.and_then(|index| set.get(index)) {
+                        point.id = *id;
+                        point.bound = session.bound.get(id).copied().unwrap_or(*bound);
+                    }
+                }
+                drop(marks);
+                this.redraw(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Editors draw breakpoints and the current line, but do not know when they change.
+    fn redraw(&self, cx: &mut Context<Self>) {
+        if let Some(document) = self.documents.get(self.active) {
+            document.editor.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// A click beside the text: the left button toggles, the right one asks
+    /// for a condition.
+    pub(super) fn click_gutter(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.breakable() else { return };
+        let Some(hit) = document.editor.read(cx).hit_test(event.position) else { return };
+        let (
+            InputHitArea::Gutter { column: Some(GutterColumn::Icons | GutterColumn::LineNumbers), .. },
+            Some(row),
+        ) = (hit.area, hit.row)
+        else {
+            return;
+        };
+        match event.button {
+            MouseButton::Left => self.toggle_at(row, cx),
+            MouseButton::Right => self.ask_condition(row, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn ask_condition(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.breakable() else { return };
+        let path = document.path.clone();
+        let old = self.debugger.marks.borrow().condition(&path, row).unwrap_or_default().to_string();
+        let title = format!("Stop at line {} only if", row + 1);
+        self.ask(title, "Set", old, window, cx, move |this, condition, _, cx| {
+            let condition = Some(condition).filter(|condition| !condition.is_empty());
+            this.debugger.marks.borrow_mut().set(&path, row, condition);
+            this.breakpoints_changed(&path, cx);
+        });
+    }
+
+    /// Asks for a line of text in a dialog.
+    pub(super) fn ask(
+        &mut self,
+        title: impl Into<SharedString>,
+        label: &'static str,
+        old: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        accept: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let (title, old) = (title.into(), old.into());
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(old));
+        let (this, accept) = (cx.entity().downgrade(), Rc::new(accept));
+        let opening = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if opening.replace(false) {
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            }
+            let accept = {
+                let (this, accept, input) = (this.clone(), accept.clone(), input.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let new = input.read(cx).value().trim().to_string();
+                    this.update(cx, |this, cx| accept(this, new, window, cx)).ok();
+                }
+            };
+            dialog
+                .title(title.clone())
+                .w(px(420.))
+                .on_ok({
+                    let accept = accept.clone();
+                    move |_, window, cx| {
+                        accept(window, cx);
+                        true
+                    }
+                })
+                .child(div().flex().gap_2().child(div().flex_1().child(Input::new(&input))).child(
+                    Button::new("accept").primary().label(label).on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        accept(window, cx);
+                    }),
+                ))
+        });
+    }
+
+    // The session
+
+    /// Starts debugging, or goes on where the program stands.
+    pub(super) fn debug(&mut self, _: &Debug, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.debugger.session {
+            Some(_) => self.go("continue", cx),
+            None => self.start(Task::Debug, window, cx),
+        }
+    }
+
+    /// Starts a project that was just built.
+    pub(super) fn launch(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = project.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let status = match debug::installed() {
+            Some(_) => format!("Starting {name}…"),
+            None => "Downloading the debugger…".into(),
+        };
+        self.set_status(status, cx);
+        let start = cx.background_spawn(async move {
+            let debugger = debug::installed().map_or_else(debug::install, Ok)?;
+            let launch = debug::target(&project)?;
+            let (client, events) = Client::start(&debugger, &launch)?;
+            anyhow::Ok((client, events, launch))
+        });
+        let run = cx.spawn_in(window, async move |this, cx| {
+            let result = start.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((client, events, launch)) => this.converse(client, events, launch, window, cx),
+                Err(error) => this.end_session(format!("Debugging failed: {error:#}"), cx),
+            })
+            .ok();
+        });
+        self.debugger.session = Some(Session { name, _run: Some(run), ..Session::default() });
+    }
+
+    /// Runs the program and follows what happens to it.
+    pub(super) fn converse(
+        &mut self,
+        client: Client,
+        mut events: UnboundedReceiver<Event>,
+        launch: Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &mut self.debugger.session else { return };
+        session.client = Some(client.clone());
+        let line = format!("> {} {}", launch.program, launch.args.join(" "));
+        let status = format!("Debugging {}", session.name);
+        self.set_status(status, cx);
+        self.print(&format!("{}\n", line.trim_end()));
+        let run = cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = client.launch(&launch).await {
+                let status = format!("Debugging failed: {error:#}");
+                this.update(cx, |this, cx| this.end_session(status, cx)).ok();
+                return;
+            }
+            while let Some(first) = events.next().await {
+                let mut batch = vec![first];
+                while batch.len() < 1000
+                    && let Ok(event) = events.try_recv()
+                {
+                    batch.push(event);
+                }
+                let handled = this.update_in(cx, |this, window, cx| {
+                    for event in batch {
+                        this.handle(event, window, cx);
+                    }
+                    cx.notify();
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        });
+        // This may run inside the task that it replaces, which is at its end.
+        if let Some(session) = &mut self.debugger.session
+            && let Some(old) = session._run.replace(run)
+        {
+            old.detach();
+        }
+    }
+
+    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.debugger.session else { return };
+        let Some(client) = session.client.clone() else { return };
+        match event {
+            Event::Ready => {
+                let files: Vec<PathBuf> = {
+                    let mut marks = self.debugger.marks.borrow_mut();
+                    marks.live = true;
+                    marks.files.values_mut().flatten().for_each(|point| point.bound = false);
+                    marks.files.keys().cloned().collect()
+                };
+                for path in files {
+                    self.send_breakpoints(&path, cx);
+                }
+                client.begin();
+                self.redraw(cx);
+            }
+            Event::Breakpoint { id, verified } => {
+                session.bound.insert(id, verified);
+                let mut marks = self.debugger.marks.borrow_mut();
+                let mut points = marks.files.values_mut().flatten();
+                if let Some(point) = points.find(|point| point.id == id) {
+                    point.bound = verified;
+                }
+                drop(marks);
+                self.redraw(cx);
+            }
+            Event::Output(text) => self.print(&text),
+            Event::Stopped { thread, reason, text } => {
+                (session.stopped, session.thread) = (true, thread);
+                session.turn += 1;
+                session.error = None;
+                self.panel = Some(Panel::Debug);
+                if reason != "step" && reason != "pause" && !cfg!(test) {
+                    window.activate_window();
+                }
+                let error = (reason == "exception").then_some(text);
+                self.look_at(thread, error, window, cx);
+            }
+            Event::Exited(code) => {
+                session.exit = Some(code);
+                // What it printed last may still be on its way; the end comes after.
+                client.stop();
+            }
+            Event::Ended => {
+                let name = &session.name;
+                let status = match session.exit {
+                    _ if session.ending => format!("Stopped debugging {name}"),
+                    // The debugger reports 0 then.
+                    Some(_) if session.error.is_some() => format!("{name} ended with an exception"),
+                    Some(code) => format!("{name} exited with code {code}"),
+                    None => "The debugger ended unexpectedly".into(),
+                };
+                self.end_session(status, cx);
+            }
+        }
+    }
+
+    /// Adds what the program printed, which may be parts of lines.
+    fn print(&mut self, text: &str) {
+        let Some(session) = &mut self.debugger.session else { return };
+        let output = Rc::make_mut(&mut self.output);
+        for piece in text.split_inclusive('\n') {
+            let line = piece.trim_end_matches(['\r', '\n']);
+            match output.last_mut() {
+                Some(last) if session.partial => *last = format!("{last}{line}").into(),
+                _ => output.push(line.to_string().into()),
+            }
+            session.partial = !piece.ends_with('\n');
+        }
+        if output.len() > MAX_OUTPUT_LINES {
+            output.drain(..output.len() - MAX_OUTPUT_LINES);
+        }
+        self.output_scroll.scroll_to_item(self.output.len().max(1) - 1, ScrollStrategy::Bottom);
+    }
+
+    fn end_session(&mut self, status: String, cx: &mut Context<Self>) {
+        // One of the session's own tasks may be what calls this.
+        if let Some(session) = self.debugger.session.take() {
+            session._run.into_iter().for_each(gpui_kit::Task::detach);
+        }
+        *self.debugger.paused.borrow_mut() = None;
+        let mut marks = self.debugger.marks.borrow_mut();
+        (marks.at, marks.live) = (None, false);
+        drop(marks);
+        if self.panel == Some(Panel::Debug) {
+            self.panel = Some(Panel::Output);
+        }
+        self.redraw(cx);
+        self.set_status(status, cx);
+    }
+
+    pub(super) fn stop_debugging(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.debugger.session else { return };
+        match &session.client {
+            Some(client) => {
+                session.ending = true;
+                client.stop();
+            }
+            None => self.end_session("Debugging stopped".into(), cx),
+        }
+    }
+
+    /// Lets the program run on: `continue`, `next`, `stepIn` or `stepOut`.
+    pub(super) fn go(&mut self, how: &'static str, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.debugger.session else { return };
+        let Some(client) = session.client.as_ref().filter(|_| session.stopped) else { return };
+        let answer = client.go(how, session.thread);
+        session.stopped = false;
+        session.turn += 1;
+        (session._look, session._values) = (None, None);
+        *self.debugger.paused.borrow_mut() = None;
+        let (turn, name) = (session.turn, session.name.clone());
+        self.set_status(format!("Debugging {name}"), cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = answer.await {
+                this.update(cx, |this, cx| this.set_status(format!("{error:#}"), cx)).ok();
+            }
+        })
+        .detach();
+        // A step is over at once, mostly; what is shown stays until it takes longer.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STEP_DELAY).await;
+            this.update(cx, |this, cx| {
+                let Some(session) = &mut this.debugger.session else { return };
+                if session.turn == turn {
+                    (session.frames, session.rows) = Default::default();
+                    session.error = None;
+                    this.debugger.marks.borrow_mut().at = None;
+                    this.redraw(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn pause(&mut self, _: &Pause, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.debugger.session.as_ref().filter(|session| !session.stopped) else { return };
+        let Some(client) = session.client.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let paused = async {
+                let threads = client.threads().await?;
+                let thread = threads.first().map_or(0, |(id, _)| *id);
+                client.go("pause", thread).await
+            };
+            if let Err(error) = paused.await {
+                this.update(cx, |this, cx| this.set_status(format!("Could not pause: {error:#}"), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Shows where a thread stands. `error` is what the debugger said of an exception.
+    fn look_at(&mut self, thread: i64, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.debugger.session else { return };
+        let Some(client) = session.client.clone() else { return };
+        session.thread = thread;
+        session._look = Some(cx.spawn_in(window, async move |this, cx| {
+            let frames = client.frames(thread).await;
+            let threads = client.threads().await.unwrap_or_default();
+            let error = match error {
+                Some(text) => Some(client.exception(thread).await.unwrap_or(text)),
+                None => None,
+            };
+            this.update_in(cx, |this, window, cx| {
+                let Some(session) = &mut this.debugger.session else { return };
+                let frames = match frames {
+                    Ok(frames) => frames,
+                    Err(error) => return this.set_status(format!("No call stack: {error:#}"), cx),
+                };
+                // The program may stand in code that has no source here.
+                let own = |frame: &Frame| frame.path.as_ref().is_some_and(|path| path.is_file());
+                let first = frames.iter().position(own).unwrap_or(0);
+                (session.frames, session.threads) = (Rc::new(frames), threads);
+                if error.is_some() {
+                    session.error = error.map(Into::into);
+                }
+                this.show_frame(first, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn show_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.debugger.session.as_mut().filter(|session| session.stopped) else { return };
+        let Some(frame) = session.frames.get(index).cloned() else { return };
+        session.frame = index;
+        self.debugger.frame_scroll.scroll_to_item(index, ScrollStrategy::Center);
+        *self.debugger.paused.borrow_mut() = session.client.clone().map(|client| (client, frame.id));
+        let status = match (&session.error, &frame.path) {
+            (Some(error), _) => error.lines().next().unwrap_or_default().to_string(),
+            (None, Some(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                format!("Stopped at {name}:{}", frame.row + 1)
+            }
+            (None, None) => format!("Stopped in {}", frame.name),
+        };
+        self.set_status(status, cx);
+        let source = frame.path.filter(|path| path.is_file());
+        self.debugger.marks.borrow_mut().at =
+            source.as_ref().map(|path| (path.clone(), frame.row, index == 0));
+        if let Some(path) = source {
+            self.open_file(&path, Some(Position::new(frame.row as u32, 0)), window, cx);
+        }
+        self.redraw(cx);
+        self.list_values(cx);
+    }
+
+    /// Asks for all values again: others may have changed with one of them.
+    fn list_values(&mut self, cx: &mut Context<Self>) {
+        let Some((client, frame)) = self.debugger.paused.borrow().clone() else { return };
+        let (watches, open) = (self.debugger.watches.clone(), self.debugger.open.clone());
+        let Some(session) = &mut self.debugger.session else { return };
+        session._values = Some(cx.spawn(async move |this, cx| {
+            let rows = list(&client, frame, &watches, &open).await;
+            this.update(cx, |this, cx| {
+                if let Some(session) = &mut this.debugger.session {
+                    session.rows = Rc::new(rows);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn watch(&mut self, expression: String, cx: &mut Context<Self>) {
+        if !expression.is_empty() && !self.debugger.watches.contains(&expression) {
+            self.debugger.watches.push(expression);
+            self.list_values(cx);
+        }
+    }
+
+    pub(super) fn unfold(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.debugger.session.as_ref().and_then(|s| s.rows.get(row)) else { return };
+        if row.variable.children != 0 {
+            let path = row.path.clone();
+            if !self.debugger.open.remove(&path) {
+                self.debugger.open.insert(path);
+            }
+            self.list_values(cx);
+        }
+    }
+
+    fn ask_value(&mut self, variable: Variable, window: &mut Window, cx: &mut Context<Self>) {
+        let title = format!("Set {}", variable.name);
+        self.ask(title, "Set", variable.value.clone(), window, cx, move |this, value, _, cx| {
+            let Some((client, _)) = this.debugger.paused.borrow().clone() else { return };
+            let variable = variable.clone();
+            cx.spawn(async move |this, cx| {
+                let done = client.set(&variable, &value).await;
+                this.update(cx, |this, cx| {
+                    if let Err(error) = done {
+                        this.set_status(format!("{} was not set: {error:#}", variable.name), cx);
+                    }
+                    this.list_values(cx);
+                })
+                .ok();
+            })
+            .detach();
+        });
+    }
+
+    // The panel
+
+    pub(super) fn render_debug_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let session = self.debugger.session.as_ref();
+        let stopped = session.is_some_and(|session| session.stopped);
+        let running = session.is_some_and(|session| session.client.is_some() && !session.stopped);
+        let step = |id, icon, tooltip, how| {
+            button(id, icon, tooltip)
+                .disabled(!stopped)
+                .on_click(cx.listener(move |this, _, _, cx| this.go(how, cx)))
+        };
+        let threads = session.map(|session| session.threads.clone()).unwrap_or_default();
+        let thread = session.map_or(0, |session| session.thread);
+        let name = |(id, name): &(i64, String)| match name.is_empty() || name == "<No name>" {
+            true => format!("Thread {id}"),
+            false => format!("{name} ({id})"),
+        };
+        let current = threads.iter().find(|(id, _)| *id == thread).map(name);
+        let this = cx.entity();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .child(
+                step("resume", IconName::StepForward, "Resume (F5)", "continue")
+                    .when(stopped, |button| button.text_color(cx.theme().success)),
+            )
+            .child(
+                button("pause", IconName::Pause, "Pause")
+                    .disabled(!running)
+                    .on_click(cx.listener(|this, _, w, cx| this.pause(&Pause, w, cx))),
+            )
+            .child(
+                button("stop-debugging", IconName::Square, "Stop (Shift+F5)")
+                    .when(session.is_some(), |button| button.text_color(cx.theme().danger))
+                    .disabled(session.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_debugging(cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
+            .child(step("step-over", IconName::RedoDot, "Step over (F10)", "next"))
+            .child(step("step-into", IconName::ArrowDownToDot, "Step into (F11)", "stepIn"))
+            .child(step("step-out", IconName::ArrowUpFromDot, "Step out (Shift+F11)", "stepOut"))
+            .when(stopped && threads.len() > 1, |bar| {
+                bar.child(
+                    Button::new("threads")
+                        .ghost()
+                        .small()
+                        .label(current.unwrap_or_else(|| "Threads".into()))
+                        .dropdown_menu(move |menu, _, _| {
+                            threads.iter().fold(menu, |menu, entry| {
+                                let (this, id) = (this.clone(), entry.0);
+                                menu.item(PopupMenuItem::new(name(entry)).checked(id == thread).on_click(
+                                    move |_, window, cx| {
+                                        this.update(cx, |this, cx| this.look_at(id, None, window, cx))
+                                    },
+                                ))
+                            })
+                        }),
+                )
+            })
+            .children(session.and_then(|session| session.error.clone()).map(|error| {
+                let first = error.lines().next().unwrap_or_default().to_string();
+                div().pl_2().min_w_0().truncate().text_sm().text_color(cx.theme().danger).child(first)
+            }))
+    }
+
+    pub(super) fn render_frames(&self, cx: &Context<Self>) -> UniformList {
+        let session = self.debugger.session.as_ref();
+        let frames = session.map(|session| session.frames.clone()).unwrap_or_default();
+        let (selected, this) = (session.map_or(0, |session| session.frame), cx.entity());
+        uniform_list("frames", frames.len(), move |range, _, cx| {
+            let theme = cx.theme();
+            let row = |i: usize| {
+                let (frame, this) = (&frames[i], this.clone());
+                let place = frame.path.as_ref().map(|path| {
+                    format!("{}:{}", path.file_name().unwrap_or_default().to_string_lossy(), frame.row + 1)
+                });
+                div()
+                    .id(i)
+                    .w_full()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .when(i == selected, |line| line.bg(theme.list_active))
+                    .hover(|line| line.bg(theme.list_hover))
+                    .when(place.is_none(), |line| line.text_color(theme.muted_foreground))
+                    .child(frame.name.clone())
+                    .children(place.map(|place| div().text_color(theme.muted_foreground).child(place)))
+                    .on_click(move |_, window, cx| {
+                        this.update(cx, |this, cx| this.show_frame(i, window, cx))
+                    })
+            };
+            range.map(row).collect()
+        })
+        .track_scroll(&self.debugger.frame_scroll)
+    }
+
+    pub(super) fn render_values(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let session = self.debugger.session.as_ref();
+        let rows = session.map(|session| session.rows.clone()).unwrap_or_default();
+        let this = cx.entity();
+        let list = uniform_list("values", rows.len(), move |range, _, cx| {
+            let theme = cx.theme();
+            let quiet = theme.muted_foreground;
+            let row = |i: usize| {
+                let (row, this) = (&rows[i], this.clone());
+                let variable = row.variable.clone();
+                let holds = variable.children != 0;
+                let arrow = if row.open { IconName::ChevronDown } else { IconName::ChevronRight };
+                let color = match variable.value.chars().next() {
+                    _ if row.failed => theme.danger,
+                    Some('"' | '\'') => rgb(look::STRING).into(),
+                    Some('0'..='9' | '-') => rgb(look::NUMBER).into(),
+                    _ => theme.foreground,
+                };
+                // One line each, and no longer than anyone reads.
+                let value: String = variable.value.chars().take(400).collect();
+                let value = value.replace(['\r', '\n'], " ");
+                let remove = this.clone();
+                div()
+                    .id(i)
+                    .group("value")
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(8. + 16. * row.depth as f32))
+                    .pr_2()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .hover(|line| line.bg(theme.list_hover))
+                    .child(div().flex_none().w(px(14.)).when(holds, |slot| {
+                        slot.child(Icon::new(arrow).xsmall().text_color(quiet))
+                    }))
+                    .when(row.watch.is_some(), |line| {
+                        line.child(Icon::new(IconName::Eye).xsmall().text_color(quiet))
+                    })
+                    .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
+                    .child(div().flex_none().text_color(quiet).child("="))
+                    .child(div().min_w_0().truncate().text_color(color).child(value))
+                    .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
+                        line.child(div().flex_none().pl_1().text_color(quiet).child(variable.kind.clone()))
+                    })
+                    .children(row.watch.map(|index| {
+                        div().flex_1().flex().justify_end().child(
+                            button("unwatch", IconName::X, "Remove").xsmall().on_click(
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    remove.update(cx, |this, cx| {
+                                        if index < this.debugger.watches.len() {
+                                            this.debugger.watches.remove(index);
+                                        }
+                                        this.list_values(cx);
+                                    })
+                                },
+                            ),
+                        )
+                    }))
+                    .on_click(move |event, window, cx| {
+                        this.update(cx, |this, cx| {
+                            if holds {
+                                this.unfold(i, cx);
+                            } else if variable.owner != 0 && event.click_count() > 1 {
+                                this.ask_value(variable.clone(), window, cx);
+                            }
+                        })
+                    })
+            };
+            range.map(row).collect()
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_none().px_2().pb_1().child(Input::new(&self.debugger.input).small()))
+            .child(look::code(list.flex_1().min_h_0().w_full(), cx))
+    }
+}
