@@ -43,6 +43,8 @@ pub enum Event {
     Output(String),
     /// A breakpoint was bound to code, or lost it.
     Breakpoint { id: i64, verified: bool },
+    /// A breakpoint that was to stop once has done so.
+    Removed(i64),
     /// The program ended.
     Exited(i64),
     /// The program changed where it stands: its frames are to be asked again.
@@ -60,6 +62,19 @@ pub struct Rule {
     /// What to print instead of stopping, with C# in braces.
     pub log: Option<String>,
     pub off: bool,
+    /// Whether it goes away once it was hit.
+    pub once: bool,
+    pub after: Option<After>,
+}
+
+/// The breakpoint that has to be hit before another one counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct After {
+    pub path: PathBuf,
+    /// 0-based.
+    pub row: usize,
+    /// Whether that is needed again after each hit.
+    pub again: bool,
 }
 
 /// What to run.
@@ -71,6 +86,39 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// What it was built for: `net10.0`.
     pub framework: String,
+}
+
+/// What to debug.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Program(Launch),
+    /// One that runs already. If it `greets`, it waits for a debugger and
+    /// then breaks, which nobody asked for.
+    Process { id: u32, greets: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Module {
+    pub name: String,
+    pub path: PathBuf,
+    /// Whether it is the user's own.
+    pub own: bool,
+    pub symbols: String,
+}
+
+/// A `Task` of the program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: Option<i64>,
+    pub address: String,
+    pub status: String,
+    /// The thread that it is on, or 0.
+    pub thread: i64,
+    pub kind: String,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    /// 0-based.
+    pub row: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,11 +187,13 @@ struct Inner {
 
 impl Client {
     /// `shim` is what `installed` or `install` found.
-    pub fn start(shim: &Path, launch: &Launch) -> Result<(Self, UnboundedReceiver<Event>)> {
+    pub fn start(shim: &Path, target: &Target) -> Result<(Self, UnboundedReceiver<Event>)> {
         let mut command = Command::new(debugger()?);
         command.arg(SERVE).env(debugger::SHIM, shim);
         // The program inherits these.
-        command.envs(launch.env.iter().map(|(name, value)| (name, value)));
+        if let Target::Program(launch) = target {
+            command.envs(launch.env.iter().map(|(name, value)| (name, value)));
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.stderr(if cfg!(debug_assertions) { Stdio::inherit() } else { Stdio::null() });
         #[cfg(unix)]
@@ -191,8 +241,8 @@ impl Client {
         Ok((client, received))
     }
 
-    /// Starts a program; it waits for `begin`.
-    pub async fn launch(&self, launch: &Launch) -> Result<()> {
+    /// Starts a program or takes hold of it; it waits for `begin`.
+    pub async fn launch(&self, target: &Target) -> Result<()> {
         self.request(
             "initialize",
             json!({
@@ -205,17 +255,22 @@ impl Client {
             }),
         )
         .await?;
-        self.request(
-            "launch",
-            json!({
-                "program": launch.program,
-                "args": launch.args,
-                "cwd": launch.dir,
-                "justMyCode": true,
-                "stopAtEntry": false,
-            }),
-        )
-        .await?;
+        match target {
+            Target::Program(launch) => {
+                let ask = json!({
+                    "program": launch.program,
+                    "args": launch.args,
+                    "cwd": launch.dir,
+                    "justMyCode": true,
+                    "stopAtEntry": false,
+                });
+                self.request("launch", ask).await?;
+            }
+            Target::Process { id, greets } => {
+                let ask = json!({ "processId": id, "greets": greets, "justMyCode": true });
+                self.request("attach", ask).await?;
+            }
+        }
         Ok(())
     }
 
@@ -236,6 +291,12 @@ impl Client {
                     if let Some(text) = text {
                         mark[name] = text.as_str().into();
                     }
+                }
+                if rule.once {
+                    mark["once"] = true.into();
+                }
+                if let Some(After { path, row, again }) = &rule.after {
+                    mark["after"] = json!({ "path": path, "line": row + 1, "again": again });
                 }
                 mark
             })
@@ -288,10 +349,11 @@ impl Client {
         Ok(threads.map(|t| (number(&t["id"]), string(&t["name"]))).collect())
     }
 
-    pub async fn frames(&self, thread: i64) -> Result<Vec<Frame>> {
-        let answer = self
-            .request("stackTrace", json!({ "threadId": thread, "startFrame": 0, "levels": 200 }))
-            .await?;
+    /// Where a thread stands, innermost first. With `waiting`, also the async
+    /// methods that wait for it.
+    pub async fn frames(&self, thread: i64, waiting: bool) -> Result<Vec<Frame>> {
+        let ask = json!({ "threadId": thread, "startFrame": 0, "levels": 200, "waiting": waiting });
+        let answer = self.request("stackTrace", ask).await?;
         let frames = answer["stackFrames"].as_array().context("no frames")?;
         let frame = |frame: &Value| Frame {
             id: number(&frame["id"]),
@@ -300,6 +362,54 @@ impl Client {
             row: (number(&frame["line"]) - 1).max(0) as usize,
         };
         Ok(frames.iter().map(frame).collect())
+    }
+
+    pub async fn modules(&self) -> Result<Vec<Module>> {
+        let answer = self.request("modules", json!({})).await?;
+        let module = |module: &Value| Module {
+            name: string(&module["name"]),
+            path: string(&module["path"]).into(),
+            own: module["isUserCode"] == true,
+            symbols: string(&module["symbolStatus"]),
+        };
+        Ok(answer["modules"].as_array().context("no modules")?.iter().map(module).collect())
+    }
+
+    pub async fn tasks(&self) -> Result<Vec<Job>> {
+        let answer = self.request("tasks", json!({})).await?;
+        let job = |task: &Value| Job {
+            id: task["id"].as_i64(),
+            address: string(&task["address"]),
+            status: string(&task["status"]),
+            thread: number(&task["threadId"]),
+            kind: string(&task["type"]),
+            name: string(&task["name"]),
+            path: task["source"]["path"].as_str().filter(|path| !path.is_empty()).map(Into::into),
+            row: (number(&task["line"]) - 1).max(0) as usize,
+        };
+        Ok(answer["tasks"].as_array().context("no tasks")?.iter().map(job).collect())
+    }
+
+    /// Where an expression's value is: an object, or what a pointer points at.
+    pub async fn address(&self, frame: i64, expression: &str) -> Result<u64> {
+        let ask = json!({ "expression": expression, "frameId": frame, "context": "watch" });
+        let answer = self.request("evaluate", ask).await?;
+        let place = answer["memoryReference"].as_str().context("this value has no place in memory")?;
+        hex(place).context("no address")
+    }
+
+    /// Reads memory. Ends where nothing can be read any more.
+    pub async fn read(&self, address: u64, count: usize) -> Result<Vec<u8>> {
+        let ask = json!({ "memoryReference": format!("{address:#x}"), "offset": 0, "count": count });
+        let answer = self.request("readMemory", ask).await?;
+        debugger::decode(answer["data"].as_str().unwrap_or_default()).context("not base64")
+    }
+
+    pub async fn write(&self, address: u64, bytes: &[u8]) -> Result<()> {
+        let data = debugger::encode(bytes);
+        let ask = json!({ "memoryReference": format!("{address:#x}"), "offset": 0, "data": data });
+        self.request("writeMemory", ask).await?;
+        Ok(())
     }
 
     /// What the thread's exception is, and what it says.
@@ -364,9 +474,9 @@ impl Client {
         Ok(found.iter().map(variable).collect())
     }
 
-    /// Ends the program and the debugger.
-    pub fn stop(&self) {
-        drop(self.request("disconnect", json!({ "terminateDebuggee": true })));
+    /// Ends the debugger, and the program too or lets go of it.
+    pub fn stop(&self, end: bool) {
+        drop(self.request("disconnect", json!({ "terminateDebuggee": end })));
         let Some(child) = self.0.child.clone() else { return };
         let ended = self.0.ended.clone();
         thread::spawn(move || {
@@ -440,6 +550,7 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
             Some("stdout" | "stderr" | "console") => Event::Output(string(&body["output"])),
             _ => return log::debug!("debugger: {}", string(&body["output"]).trim_end()),
         },
+        "breakpoint" if body["reason"] == "removed" => Event::Removed(number(&body["breakpoint"]["id"])),
         "breakpoint" => Event::Breakpoint {
             id: number(&body["breakpoint"]["id"]),
             verified: body["breakpoint"]["verified"] == true,
@@ -455,6 +566,12 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
 fn plain(error: &str) -> &str {
     let line = error.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("unknown error");
     line.strip_prefix("error: ").unwrap_or(line)
+}
+
+/// Reads `0x1f`.
+pub fn hex(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    u64::from_str_radix(&digits.replace('_', ""), 16).ok()
 }
 
 fn number(value: &Value) -> i64 {
@@ -881,7 +998,7 @@ throw new InvalidOperationException("done for");
         assert!(cargo.status().unwrap().success());
 
         let shim = installed().map_or_else(install, Ok).unwrap();
-        let launch = target(&project).unwrap();
+        let launch = Target::Program(target(&project).unwrap());
         let (client, mut events) = Client::start(&shim, &launch).unwrap();
         let mut output = String::new();
         block_on(async {
@@ -900,7 +1017,7 @@ throw new InvalidOperationException("done for");
 
             let Event::Stopped { thread, reason, .. } = next(&mut output).await else { panic!("no stop") };
             assert_eq!(reason, "breakpoint");
-            let frames = client.frames(thread).await.unwrap();
+            let frames = client.frames(thread, true).await.unwrap();
             assert_eq!((frames[0].row, frames[0].path.as_deref()), (9, Some(&*program)));
             let locals = client.locals(frames[0].id).await.unwrap();
             let local = |name: &str| locals.iter().find(|v| v.name == name).unwrap();
@@ -925,7 +1042,7 @@ throw new InvalidOperationException("done for");
             let Event::Stopped { thread, reason, .. } = next(&mut output).await else { panic!("no stop") };
             assert_eq!(reason, "exception");
             assert_eq!(client.exception(thread).await.unwrap(), "System.InvalidOperationException: done for");
-            client.stop();
+            client.stop(true);
             while next(&mut output).await != Event::Ended {}
         });
         assert!(output.contains("hallö2two wörds"), "{output}");
@@ -976,6 +1093,7 @@ throw new InvalidOperationException("done for");
         let shim = installed().map_or_else(install, Ok).unwrap();
         let launch = target(&app).unwrap();
         assert_eq!(launch.framework, "net11.0");
+        let launch = Target::Program(launch);
         let (client, mut events) = Client::start(&shim, &launch).unwrap();
         let mut output = String::new();
         block_on(async {
@@ -996,19 +1114,19 @@ throw new InvalidOperationException("done for");
             client.set_breakpoints(&program, &rules).await.unwrap();
             client.begin(false);
             let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
-            let frame = client.frames(thread).await.unwrap()[0].id;
+            let frame = client.frames(thread, true).await.unwrap()[0].id;
             assert_eq!(client.evaluate(frame, "i").await.unwrap().value, "3");
 
             write("Lib/Tools.cs", "public static class Tools\n{\n    public static int Twice(int x) => x * 2;\n    public static int Tenfold(int x) => x * 10;\n}\n");
             write("App/Work.cs", "static class Work { public static int Do(int x) => Tools.Tenfold(x) + ; }\n");
             // The library first, although it is listed last.
             assert_eq!(edited(&projects, since), [lib.clone(), app.clone()]);
-            let made = compile(&lib, &launch.framework, &[], &dir.join("new/0")).unwrap();
-            let error = compile(&app, &launch.framework, std::slice::from_ref(&made), &dir.join("new/1")).unwrap_err().to_string();
+            let made = compile(&lib, "net11.0", &[], &dir.join("new/0")).unwrap();
+            let error = compile(&app, "net11.0", std::slice::from_ref(&made), &dir.join("new/1")).unwrap_err().to_string();
             let problems: Vec<_> = error.lines().filter_map(dotnet::parse_problem).collect();
             assert!(!problems.is_empty(), "{error}");
             write("App/Work.cs", "static class Work { public static int Do(int x) => Tools.Tenfold(x); }\n");
-            let app = compile(&app, &launch.framework, std::slice::from_ref(&made), &dir.join("new/2")).unwrap();
+            let app = compile(&app, "net11.0", std::slice::from_ref(&made), &dir.join("new/2")).unwrap();
             assert_eq!(client.hot_reload(&[made, app]).await.unwrap(), (1, 1));
 
             client.go("continue", thread).await.unwrap();
@@ -1017,10 +1135,10 @@ throw new InvalidOperationException("done for");
             let Event::Stopped { thread, .. } = next(&mut output).await else { panic!("no stop") };
             client.jump(thread, &program, 7).await.unwrap();
             assert!(matches!(next(&mut output).await, Event::Stopped { reason, .. } if reason == "goto"));
-            assert_eq!(client.frames(thread).await.unwrap()[0].row, 7);
+            assert_eq!(client.frames(thread, true).await.unwrap()[0].row, 7);
             client.go("continue", thread).await.unwrap();
             assert!(matches!(next(&mut output).await, Event::Exited(0)));
-            client.stop();
+            client.stop(true);
             while next(&mut output).await != Event::Ended {}
         });
         for text in ["at 1", "did 4", "did 6", "did 40", "did 60", "end"] {

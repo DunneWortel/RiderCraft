@@ -996,7 +996,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     let (events, received) = futures::channel::mpsc::unbounded();
     this.update_in(cx, |this, window, cx| {
         this.debugger.session = Some(Default::default());
-        this.converse(client.clone(), received, Default::default(), window, cx);
+        this.converse(client.clone(), received, debug::Target::Program(Default::default()), window, cx);
     });
     assert!(serve(&client, &sent, &program, cx).iter().any(|command| command == "launch"));
     let send = |event| events.unbounded_send(event).unwrap();

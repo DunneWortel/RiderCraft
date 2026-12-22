@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, SystemTime},
@@ -30,8 +30,8 @@ use super::{
     button,
 };
 use crate::{
-    debug::{self, Client, Event, Frame, Launch, Rule, Variable},
-    document, dotnet, look,
+    debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
+    document, dotnet, look, processes,
 };
 
 actions!([
@@ -40,6 +40,9 @@ actions!([
 
 /// How long a step may take before the panel stops showing the last place.
 const STEP_DELAY: Duration = Duration::from_millis(250);
+
+/// How long to wait before looking for test hosts again.
+const HOST_DELAY: Duration = Duration::from_millis(300);
 
 /// How much of a value is shown in the code.
 const MAX_BESIDE: usize = 80;
@@ -55,6 +58,8 @@ pub(super) struct Debugger {
     pub project: Option<PathBuf>,
     /// When that started: what was saved since is not in the program.
     pub since: Option<SystemTime>,
+    /// Test hosts that wait for the debugger while it is at another.
+    pub hosts: VecDeque<(u32, String)>,
     /// Whether to stop at exceptions that the program catches too.
     all_exceptions: bool,
     pub watches: Vec<String>,
@@ -90,6 +95,10 @@ pub(super) struct Session {
     /// Breakpoints the debugger reported before their ids were known.
     bound: HashMap<i64, bool>,
     ending: bool,
+    /// Whether stopping leaves the program running.
+    pub lets_go: bool,
+    /// Whether it is a test host, one of those that a test run starts.
+    tests: bool,
     exit: Option<i64>,
     /// Whether the last output ended in the middle of a line.
     partial: bool,
@@ -127,6 +136,7 @@ impl Debugger {
             session: None,
             project: None,
             since: None,
+            hosts: VecDeque::new(),
             all_exceptions: false,
             watches: Vec::new(),
             open: HashSet::new(),
@@ -275,6 +285,10 @@ impl Workspace {
         self.save_breakpoints();
         if self.debugger.marks.borrow().live {
             self.send_breakpoints(path, cx);
+            // Some may no longer wait for one that is gone.
+            let mut files: Vec<PathBuf> = self.debugger.marks.borrow().files.keys().cloned().collect();
+            files.retain(|file| file != path);
+            files.iter().for_each(|file| self.send_breakpoints(file, cx));
         }
         for document in self.documents.iter().filter(|document| document.path == path) {
             document.editor.update(cx, |_, cx| cx.notify());
@@ -357,7 +371,9 @@ impl Workspace {
         let condition = input(old.condition, "C#, such as  i > 10");
         let hits = input(old.hits, "5,  >= 5,  < 5,  or  % 5  for every fifth");
         let log = input(old.log, "Text with C# in braces: i is {i}");
-        let on = Rc::new(Cell::new(!old.off));
+        let (on, once) = (Rc::new(Cell::new(!old.off)), Rc::new(Cell::new(old.once)));
+        let masters = self.debugger.marks.borrow().masters(&path, row);
+        let after = Rc::new(RefCell::new(old.after));
         let (this, opening) = (cx.entity().downgrade(), Cell::new(true));
         window.open_dialog(cx, move |dialog, window, cx| {
             if opening.replace(false) {
@@ -366,13 +382,15 @@ impl Workspace {
             // Whether it was fine, so that the dialog can close.
             let accept = {
                 let (this, path, on) = (this.clone(), path.clone(), on.clone());
+                let (once, after) = (once.clone(), after.clone());
                 let inputs = [condition.clone(), hits.clone(), log.clone()];
                 move |_: &mut Window, cx: &mut App| {
                     let [condition, hits, log] = inputs.each_ref().map(|input| {
                         Some(input.read(cx).value().trim().to_string()).filter(|text| !text.is_empty())
                     });
                     let fine = hits.as_deref().is_none_or(debugger::is_hit_count);
-                    let rule = Rule { condition, hits, log, off: !on.get() };
+                    let after = after.borrow().clone();
+                    let rule = Rule { condition, hits, log, off: !on.get(), once: once.get(), after };
                     this.update(cx, |this, cx| {
                         if !fine {
                             return this.set_status("A hit count is a number, or one after <, <=, >, >= or %", cx);
@@ -384,10 +402,56 @@ impl Workspace {
                     fine
                 }
             };
-            let field = |label: &'static str, input: &Entity<InputState>| {
+            let labeled = |label: &'static str| {
                 let label = div().w(px(110.)).flex_none().text_color(cx.theme().muted_foreground).child(label);
-                div().flex().items_center().gap_2().child(label).child(div().flex_1().child(Input::new(input)))
+                div().flex().items_center().gap_2().child(label)
             };
+            let field = |label, input| labeled(label).child(div().flex_1().child(Input::new(input)));
+            let check = |id, label, value: &Rc<Cell<bool>>| {
+                let value = value.clone();
+                Checkbox::new(id).label(label).checked(value.get()).on_click(move |checked, window, _| {
+                    value.set(*checked);
+                    window.refresh();
+                })
+            };
+            let place = |path: &Path, row: usize| {
+                format!("{}:{}", path.file_name().unwrap_or_default().to_string_lossy(), row + 1)
+            };
+            let now = after.borrow().clone();
+            let master = now.as_ref().map_or("nothing".into(), |after| place(&after.path, after.row));
+            let choices = {
+                let (masters, after, now) = (masters.clone(), after.clone(), now.clone());
+                Button::new("after").outline().small().label(master).dropdown_caret(true).dropdown_menu(
+                    move |menu, _, _| {
+                        let again = now.as_ref().is_some_and(|now| now.again);
+                        let none = std::iter::once((None, "nothing".to_string()));
+                        let all = none.chain(masters.iter().map(|(path, row)| {
+                            let after = After { path: path.clone(), row: *row, again };
+                            (Some(after), place(path, *row))
+                        }));
+                        all.fold(menu, |menu, (choice, label)| {
+                            let after = after.clone();
+                            menu.item(PopupMenuItem::new(label).checked(choice == now).on_click(
+                                move |_, window, _| {
+                                    after.replace(choice.clone());
+                                    window.refresh();
+                                },
+                            ))
+                        })
+                    },
+                )
+            };
+            let again = now.map(|now| {
+                let after = after.clone();
+                Checkbox::new("again").label("each time again").checked(now.again).on_click(
+                    move |checked, window, _| {
+                        if let Some(after) = &mut *after.borrow_mut() {
+                            after.again = *checked;
+                        }
+                        window.refresh();
+                    },
+                )
+            });
             dialog
                 .title(format!("Breakpoint at line {}", row + 1))
                 .w(px(520.))
@@ -404,18 +468,20 @@ impl Workspace {
                         .child(field("Condition", &condition))
                         .child(field("Hit count", &hits))
                         .child(field("Print instead", &log))
+                        .child(labeled("Only after").child(choices).children(again))
                         .child(
                             div()
                                 .pt_2()
                                 .flex()
                                 .justify_between()
-                                .child(Checkbox::new("on").label("Enabled").checked(on.get()).on_click({
-                                    let on = on.clone();
-                                    move |checked, window, _| {
-                                        on.set(*checked);
-                                        window.refresh();
-                                    }
-                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_4()
+                                        .child(check("on", "Enabled", &on))
+                                        .child(check("once", "Remove once hit", &once)),
+                                )
                                 .child(Button::new("accept").primary().label("Set").on_click(
                                     move |_, window, cx| {
                                         if accept(window, cx) {
@@ -488,21 +554,32 @@ impl Workspace {
     /// Starts a project that was just built.
     pub(super) fn launch(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = project.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.debug_target(name, move || debug::target(&project).map(Target::Program), window, cx);
+    }
+
+    /// Starts the debugger for what `find` returns, which may take a while.
+    pub(super) fn debug_target(
+        &mut self,
+        name: String,
+        find: impl FnOnce() -> anyhow::Result<Target> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let status = match debug::installed() {
-            Some(_) => format!("Starting {name}…"),
+            Some(_) => format!("Starting to debug {name}…"),
             None => "Downloading the debugger…".into(),
         };
         self.set_status(status, cx);
         let start = cx.background_spawn(async move {
             let shim = debug::installed().map_or_else(debug::install, Ok)?;
-            let launch = debug::target(&project)?;
-            let (client, events) = Client::start(&shim, &launch)?;
-            anyhow::Ok((client, events, launch))
+            let target = find()?;
+            let (client, events) = Client::start(&shim, &target)?;
+            anyhow::Ok((client, events, target))
         });
         let run = cx.spawn_in(window, async move |this, cx| {
             let result = start.await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((client, events, launch)) => this.converse(client, events, launch, window, cx),
+                Ok((client, events, target)) => this.converse(client, events, target, window, cx),
                 Err(error) => this.end_session(format!("Debugging failed: {error:#}"), cx),
             })
             .ok();
@@ -515,19 +592,27 @@ impl Workspace {
         &mut self,
         client: Client,
         mut events: UnboundedReceiver<Event>,
-        launch: Launch,
+        target: Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = &mut self.debugger.session else { return };
         session.client = Some(client.clone());
-        session.framework = launch.framework.clone();
-        let line = format!("> {} {}", launch.program, launch.args.join(" "));
+        let line = match &target {
+            Target::Program(launch) => {
+                session.framework = launch.framework.clone();
+                format!("> {} {}", launch.program, launch.args.join(" "))
+            }
+            Target::Process { id, greets } => {
+                (session.lets_go, session.tests) = (!greets, *greets);
+                format!("> attached to {}, process {id}", session.name)
+            }
+        };
         let status = format!("Debugging {}", session.name);
         self.set_status(status, cx);
         self.print(&format!("{}\n", line.trim_end()));
         let run = cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = client.launch(&launch).await {
+            if let Err(error) = client.launch(&target).await {
                 let status = format!("Debugging failed: {error:#}");
                 this.update(cx, |this, cx| this.end_session(status, cx)).ok();
                 return;
@@ -585,6 +670,12 @@ impl Workspace {
                 drop(marks);
                 self.redraw(cx);
             }
+            Event::Removed(id) => {
+                let path = self.debugger.marks.borrow_mut().remove(id);
+                if let Some(path) = path {
+                    self.breakpoints_changed(&path, cx);
+                }
+            }
             Event::Output(text) => self.print(&text),
             Event::Stopped { thread, reason, text } => {
                 (session.stopped, session.thread) = (true, thread);
@@ -610,11 +701,12 @@ impl Workspace {
             Event::Exited(code) => {
                 session.exit = Some(code);
                 // What it printed last may still be on its way; the end comes after.
-                client.stop();
+                client.stop(true);
             }
             Event::Ended => {
                 let name = &session.name;
                 let status = match session.exit {
+                    _ if session.ending && session.lets_go => format!("Detached from {name}, which runs on"),
                     _ if session.ending => format!("Stopped debugging {name}"),
                     // The debugger reports 0 then.
                     Some(_) if session.error.is_some() => format!("{name} ended with an exception"),
@@ -622,6 +714,7 @@ impl Workspace {
                     None => "The debugger ended unexpectedly".into(),
                 };
                 self.end_session(status, cx);
+                self.next_host(window, cx);
             }
         }
     }
@@ -646,26 +739,82 @@ impl Workspace {
 
     fn end_session(&mut self, status: String, cx: &mut Context<Self>) {
         // One of the session's own tasks may be what calls this.
+        let mut tests = false;
         if let Some(session) = self.debugger.session.take() {
+            tests = session.tests;
             session._run.into_iter().for_each(gpui_kit::Task::detach);
         }
         *self.debugger.paused.borrow_mut() = None;
         let mut marks = self.debugger.marks.borrow_mut();
         (marks.at, marks.live) = (None, false);
         drop(marks);
+        let results = tests && self.job.is_none() && !self.tests.list.is_empty();
         if self.panel == Some(Panel::Debug) {
-            self.panel = Some(Panel::Output);
+            self.panel = Some(if results { Panel::Tests } else { Panel::Output });
         }
         self.redraw(cx);
-        self.set_status(status, cx);
+        // What the tests led to says more than how their host ended.
+        if !tests || self.job.is_some() {
+            self.set_status(status, cx);
+        }
+    }
+
+    /// Debugs a test host that waits for it, now or after the ones before it.
+    pub(super) fn debug_host(&mut self, id: u32, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.debugger.hosts.push_back((id, name));
+        self.next_host(window, cx);
+    }
+
+    fn next_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_none() || self.stopped {
+            self.debugger.hosts.clear();
+        }
+        if self.debugger.session.is_none()
+            && let Some((id, name)) = self.debugger.hosts.pop_front()
+        {
+            self.debug_target(name, move || Ok(Target::Process { id, greets: true }), window, cx);
+        }
+    }
+
+    /// Finds the test hosts of a run that does not name them.
+    pub(super) fn look_for_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let (mut known, mut first) = (HashSet::new(), true);
+            loop {
+                let found = cx.background_spawn({
+                    let known = known.clone();
+                    async move { processes::list(&known) }
+                });
+                let found = found.await;
+                known.extend(found.iter().map(|process| process.id));
+                let goes_on = this.update_in(cx, |this, window, cx| {
+                    // Those that were there before are not of this run.
+                    for process in found.into_iter().filter(|process| !first && process.runs_tests()) {
+                        this.debug_host(process.id, process.name, window, cx);
+                    }
+                    matches!(this.job, Some((Task::DebugTests, _)))
+                });
+                first = false;
+                if !goes_on.unwrap_or(false) {
+                    return;
+                }
+                cx.background_executor().timer(HOST_DELAY).await;
+            }
+        })
+        .detach();
     }
 
     pub(super) fn stop_debugging(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &mut self.debugger.session else { return };
+        // Without its host the test run has no point.
+        if let Some((_, job)) = self.job.as_ref().filter(|_| session.tests) {
+            self.stopped = true;
+            job.stop();
+        }
         match &session.client {
             Some(client) => {
                 session.ending = true;
-                client.stop();
+                client.stop(!session.lets_go);
             }
             None => self.end_session("Debugging stopped".into(), cx),
         }
@@ -847,7 +996,7 @@ impl Workspace {
         let Some(client) = session.client.clone() else { return };
         session.thread = thread;
         session._look = Some(cx.spawn_in(window, async move |this, cx| {
-            let frames = client.frames(thread).await;
+            let frames = client.frames(thread, true).await;
             let threads = client.threads().await.unwrap_or_default();
             let error = match error {
                 Some(text) => Some(client.exception(thread).await.unwrap_or(text)),
@@ -1029,6 +1178,7 @@ impl Workspace {
         let session = self.debugger.session.as_ref();
         let stopped = session.is_some_and(|session| session.stopped);
         let running = session.is_some_and(|session| session.client.is_some() && !session.stopped);
+        let lets_go = session.is_some_and(|session| session.lets_go);
         let step = |id, icon, tooltip, how| {
             button(id, icon, tooltip)
                 .disabled(!stopped)
@@ -1058,7 +1208,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.pause(&Pause, w, cx))),
             )
             .child(
-                button("stop-debugging", IconName::Square, "Stop (Shift+F5)")
+                button("stop-debugging", IconName::Square, if lets_go { "Detach (Shift+F5)" } else { "Stop (Shift+F5)" })
                     .when(session.is_some(), |button| button.text_color(cx.theme().danger))
                     .disabled(session.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_debugging(cx))),
@@ -1070,7 +1220,7 @@ impl Workspace {
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
             .child(
                 button("apply", IconName::Flame, "Apply changes to the running program (Alt+F10)")
-                    .disabled(session.is_none_or(|session| session.client.is_none() || session.applying))
+                    .disabled(session.is_none_or(|session| session.framework.is_empty() || session.applying))
                     .on_click(cx.listener(|this, _, w, cx| this.apply_changes(&ApplyChanges, w, cx))),
             )
             .child(

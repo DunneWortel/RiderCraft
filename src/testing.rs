@@ -41,13 +41,16 @@ pub struct TestCommand {
     pub args: Vec<String>,
     /// Where the results will be, if this way of running tests leaves any.
     pub results: Option<PathBuf>,
+    /// The variable that makes test hosts wait for a debugger. Those of a run
+    /// that leaves results say so in the output.
+    pub wait: &'static str,
 }
 
 /// `filter` limits the run to some tests, where that is possible.
 pub fn command(target: &Path, filter: Option<String>) -> TestCommand {
     if uses_testing_platform(target) {
         let kind = if crate::solution::is_project(target) { "--project" } else { "--solution" };
-        return TestCommand { args: vec!["test".into(), kind.into()], results: None };
+        return TestCommand { args: vec!["test".into(), kind.into()], results: None, wait: "TESTINGPLATFORM_WAIT_ATTACH_DEBUGGER" };
     }
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -57,7 +60,13 @@ pub fn command(target: &Path, filter: Option<String>) -> TestCommand {
     if let Some(filter) = filter {
         args.extend(["--filter".into(), filter]);
     }
-    TestCommand { args, results: Some(folder) }
+    TestCommand { args, results: Some(folder), wait: "VSTEST_HOST_DEBUG" }
+}
+
+/// Reads the line with which a test host waits for a debugger.
+pub fn host(line: &str) -> Option<(u32, String)> {
+    let (id, name) = line.trim().strip_prefix("Process Id: ")?.split_once(", Name: ")?;
+    Some((id.parse().ok()?, name.to_string()))
 }
 
 /// Whether the nearest `global.json` picks Microsoft.Testing.Platform. That
@@ -236,7 +245,7 @@ two</Message><StackTrace>   at N.C.Many() in C:\\a b\\C.cs:line 4&#xD;
         std::fs::write(dir.join("C.cs"), code).unwrap();
         let run = |filter| {
             let command = command(&project, filter);
-            let (_job, events) = Job::start(&command.args, &project, &dir).unwrap();
+            let (_job, events) = Job::start(&command.args, &project, &dir, None).unwrap();
             let lines: Vec<Event> = futures::executor::block_on_stream(events).collect();
             let folder = command.results.unwrap();
             let mut found = collect(&folder).unwrap();

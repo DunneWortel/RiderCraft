@@ -247,10 +247,11 @@ impl Workspace {
         self.start_with(Task::Test, filter, window, cx);
     }
 
-    pub(super) fn run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `task` says whether to debug them.
+    pub(super) fn run_selected(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = &self.tests.selected else { return };
         let filter = testing::filter(self.tests.list.iter().filter(|t| key.holds(t)));
-        self.start_with(Task::Test, filter, window, cx);
+        self.start_with(task, filter, window, cx);
     }
 
     fn open_place(&mut self, place: &(PathBuf, u32), window: &mut Window, cx: &mut Context<Self>) {
@@ -287,7 +288,16 @@ impl Workspace {
             )
             .child(
                 run("run-selected", "Run Selected", "Run the selected test or class", self.tests.selected.is_some())
-                    .on_click(cx.listener(|this, _, w, cx| this.run_selected(w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::Test, w, cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
+            .child(
+                run("debug-all", "Debug All", "Run all tests in the debugger", true)
+                    .on_click(cx.listener(|this, _, w, cx| this.start(Task::DebugTests, w, cx))),
+            )
+            .child(
+                run("debug-selected", "Debug Selected", "Debug the selected test or class", self.tests.selected.is_some())
+                    .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::DebugTests, w, cx))),
             )
             .child(div().pl_2().text_sm().text_color(cx.theme().muted_foreground).child(counts.text()))
     }

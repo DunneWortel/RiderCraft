@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -13,7 +13,10 @@ use gpui_kit::component::input::{InputEdit, LineDecoration, LineDecorationProvid
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::{debug::Rule, look};
+use crate::{
+    debug::{After, Rule},
+    look,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Breakpoint {
@@ -44,7 +47,49 @@ impl Marks {
             Some(index) => drop(points.remove(index)),
             None => self.set(path, row, Rule::default()),
         }
+        self.tidy();
+    }
+
+    /// Takes away the one that the debugger calls `id`, and says where it was.
+    pub fn remove(&mut self, id: i64) -> Option<PathBuf> {
+        let mut files = self.files.iter();
+        let (path, index) = files.find_map(|(path, points)| {
+            Some((path.clone(), points.iter().position(|point| point.id == id)?))
+        })?;
+        self.files.get_mut(&path)?.remove(index);
+        self.tidy();
+        Some(path)
+    }
+
+    /// Drops files without breakpoints, and the wait for breakpoints that are gone.
+    fn tidy(&mut self) {
         self.files.retain(|_, points| !points.is_empty());
+        let there: HashSet<(PathBuf, usize)> = self.places().collect();
+        for point in self.files.values_mut().flatten() {
+            point.rule.after.take_if(|after| !there.contains(&(after.path.clone(), after.row)));
+        }
+    }
+
+    fn places(&self) -> impl Iterator<Item = (PathBuf, usize)> {
+        self.files.iter().flat_map(|(path, points)| points.iter().map(|point| (path.clone(), point.row)))
+    }
+
+    /// The breakpoints that the one there can wait for: those that do not wait for it.
+    pub fn masters(&self, path: &Path, row: usize) -> Vec<(PathBuf, usize)> {
+        let waits = |place: &(PathBuf, usize)| {
+            let mut next = Some(place.clone());
+            // A chain is no longer than there are breakpoints.
+            for _ in 0..=self.places().count() {
+                let Some((file, line)) = next else { return false };
+                if file == path && line == row {
+                    return true;
+                }
+                let after = self.rule(&file, line).and_then(|rule| rule.after.clone());
+                next = after.map(|after| (after.path, after.row));
+            }
+            true
+        };
+        self.places().filter(|place| !waits(place)).collect()
     }
 
     /// Puts a breakpoint there, or changes what it does.
@@ -71,7 +116,16 @@ impl Marks {
             });
             points.dedup_by_key(|point| point.row);
         }
-        self.files.retain(|_, points| !points.is_empty());
+        for point in self.files.values_mut().flatten() {
+            let after = &mut point.rule.after;
+            if let Some(master) = after.as_mut().filter(|after| after.path == path) {
+                match moved(master.row, edit, text) {
+                    Some(row) => master.row = row,
+                    None => *after = None,
+                }
+            }
+        }
+        self.tidy();
     }
 
     /// Drops what lies beyond the end of a file that was read again.
@@ -79,13 +133,19 @@ impl Marks {
         if let Some(points) = self.files.get_mut(path) {
             points.retain(|point| point.row < lines);
         }
-        self.files.retain(|_, points| !points.is_empty());
+        self.tidy();
     }
 
     pub fn save(&self) -> Value {
         let point = |point: &Breakpoint| {
-            let Rule { condition, hits, log, off } = &point.rule;
-            json!({ "row": point.row, "condition": condition, "hits": hits, "log": log, "off": off })
+            let Rule { condition, hits, log, off, once, after } = &point.rule;
+            let after = after.as_ref().map(|After { path, row, again }| {
+                json!({ "path": path, "row": row, "again": again })
+            });
+            json!({
+                "row": point.row, "condition": condition, "hits": hits, "log": log,
+                "off": off, "once": once, "after": after,
+            })
         };
         let file = |(path, points): (&PathBuf, &Vec<Breakpoint>)| {
             json!({ "path": path, "points": points.iter().map(point).collect::<Vec<_>>() })
@@ -100,11 +160,24 @@ impl Marks {
             for point in file["points"].as_array().into_iter().flatten() {
                 let Some(row) = point["row"].as_u64() else { continue };
                 let text = |name: &str| point[name].as_str().map(Into::into);
-                let off = point["off"] == true;
-                let rule = Rule { condition: text("condition"), hits: text("hits"), log: text("log"), off };
+                let after = &point["after"];
+                let after = after["path"].as_str().zip(after["row"].as_u64()).map(|(path, row)| After {
+                    path: path.into(),
+                    row: row as usize,
+                    again: after["again"] == true,
+                });
+                let rule = Rule {
+                    condition: text("condition"),
+                    hits: text("hits"),
+                    log: text("log"),
+                    off: point["off"] == true,
+                    once: point["once"] == true,
+                    after,
+                };
                 self.set(Path::new(path), row as usize, rule);
             }
         }
+        self.tidy();
     }
 }
 
@@ -188,10 +261,9 @@ mod tests {
 
     use gpui_kit::component::input::{InputEdit, Point, Rope};
 
-    use super::{Marks, Rule, moved};
+    use super::{After, Marks, Rule, moved};
 
-    /// Replaces a range of `text` and says where its lines went.
-    fn after(text: &str, range: Range<usize>, new: &str) -> Vec<Option<usize>> {
+    fn edited(text: &str, range: Range<usize>, new: &str) -> (InputEdit, Rope) {
         let point = |text: &str, offset: usize| {
             let before = &text[..offset];
             let line = before.rfind('\n').map_or(0, |at| at + 1);
@@ -206,7 +278,12 @@ mod tests {
             old_end_position: point(text, range.end),
             new_end_position: point(&changed, range.start + new.len()),
         };
-        let changed = Rope::from(changed.as_str());
+        (edit, Rope::from(changed.as_str()))
+    }
+
+    /// Replaces a range of `text` and says where its lines went.
+    fn after(text: &str, range: Range<usize>, new: &str) -> Vec<Option<usize>> {
+        let (edit, changed) = edited(text, range, new);
         (0..text.matches('\n').count()).map(|row| moved(row, &edit, &changed)).collect()
     }
 
@@ -237,12 +314,45 @@ mod tests {
         marks.toggle(a, 2);
         marks.toggle(b, 1);
         marks.toggle(b, 1);
-        let rule = Rule { condition: Some("x > 1".into()), hits: Some("% 2".into()), log: None, off: true };
+        let rule = Rule {
+            condition: Some("x > 1".into()),
+            hits: Some("% 2".into()),
+            log: None,
+            off: true,
+            once: true,
+            after: Some(After { path: a.into(), row: 2, again: true }),
+        };
         marks.set(a, 4, rule.clone());
         let mut again = Marks::default();
         again.load(&marks.save());
         assert_eq!(again.files, marks.files);
         assert_eq!(again.files.len(), 1);
         assert_eq!((again.rule(a, 4), again.rule(a, 2)), (Some(&rule), Some(&Rule::default())));
+    }
+
+    #[test]
+    fn breakpoints_know_what_they_wait_for() {
+        let mut marks = Marks::default();
+        let (a, b) = (Path::new("a.cs"), Path::new("b.cs"));
+        let wait = |path: &Path, row| Rule {
+            after: Some(After { path: path.into(), row, again: false }),
+            ..Rule::default()
+        };
+        marks.toggle(a, 1);
+        marks.set(b, 5, wait(a, 1));
+        marks.set(b, 7, wait(b, 5));
+        // Two cannot wait for each other, also not by way of a third.
+        assert_eq!(marks.masters(a, 1), []);
+        assert_eq!(marks.masters(b, 5), [(a.into(), 1)]);
+        assert_eq!(marks.masters(b, 7), [(a.into(), 1), (b.into(), 5)]);
+        // They follow what they wait for, in other files too, until it is gone.
+        let (edit, text) = edited("a;\nb;\n", 0..0, "x;\n");
+        marks.follow(a, &edit, &text);
+        assert_eq!(marks.rule(b, 5), Some(&wait(a, 2)));
+        marks.files.get_mut(a).unwrap()[0].id = 9;
+        assert_eq!(marks.remove(9).as_deref(), Some(a));
+        assert_eq!(marks.rule(b, 5), Some(&Rule::default()));
+        assert_eq!(marks.rule(b, 7), Some(&wait(b, 5)));
+        assert_eq!(marks.remove(9), None);
     }
 }

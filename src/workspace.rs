@@ -39,6 +39,7 @@ use crate::{
     solution::{self, Node, Project, Scan},
 };
 
+mod attach;
 mod breakpoints;
 mod code;
 mod debug;
@@ -48,6 +49,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
+use attach::AttachToProcess;
 use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
 use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
@@ -64,7 +66,7 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 20] = [
+    let keys: [(&str, Box<dyn Action>); 21] = [
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
@@ -76,6 +78,7 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-shift-b", Box::new(Build)),
         ("f5", Box::new(Debug)),
         ("secondary-f5", Box::new(Run)),
+        ("secondary-alt-p", Box::new(AttachToProcess)),
         ("f9", Box::new(ToggleBreakpoint)),
         ("f10", Box::new(StepOver)),
         ("secondary-f10", Box::new(RunToCursor)),
@@ -176,6 +179,8 @@ enum Task {
     Debug,
     Run,
     Test,
+    /// Tests whose hosts wait for the debugger.
+    DebugTests,
 }
 
 impl Task {
@@ -183,7 +188,7 @@ impl Task {
         match self {
             Task::Build | Task::Debug => "Build",
             Task::Run => "Run",
-            Task::Test => "Test",
+            Task::Test | Task::DebugTests => "Test",
         }
     }
 }
@@ -857,14 +862,15 @@ impl Workspace {
         let Some(Scan { solution, runnable, .. }) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
-        let mut run = None;
+        let (mut run, mut wait) = (None, None);
         let (args, target, dir) = match task {
             Task::Build => {
                 (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Test => {
+            Task::Test | Task::DebugTests => {
                 let some = filter.is_some();
                 let command = crate::testing::command(&solution.path, filter);
+                wait = (task == Task::DebugTests).then_some(command.wait);
                 let owner = solution.path.clone();
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (command.args, solution.path.clone(), solution.dir().to_path_buf())
@@ -887,7 +893,7 @@ impl Workspace {
         if task == Task::Debug {
             self.debugger.since = Some(std::time::SystemTime::now());
         }
-        let (job, mut events) = match Job::start(&args, &target, &dir) {
+        let (job, mut events) = match Job::start(&args, &target, &dir, wait) {
             Ok(started) => started,
             Err(error) => return self.set_status(format!("{error:#}"), cx),
         };
@@ -901,6 +907,10 @@ impl Workspace {
             self.panel = Some(Panel::Output);
         }
         self.job = Some((task, job));
+        self.debugger.hosts.clear();
+        if wait.is_some() && run.is_none() {
+            self.look_for_hosts(window, cx);
+        }
         self.stopped = false;
         self.set_status(format!("{}…", task.label()), cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -932,7 +942,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let output = Rc::make_mut(&mut self.output);
-        let mut exited = None;
+        let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
             match event {
                 Event::Line(line) => {
@@ -948,6 +958,9 @@ impl Workspace {
                             self.built.push(problem);
                         }
                     }
+                    if task == Task::DebugTests && run.is_some() {
+                        hosts.extend(crate::testing::host(&line));
+                    }
                     output.push(line.into());
                 }
                 Event::Exited(code) => exited = Some(code),
@@ -959,6 +972,9 @@ impl Workspace {
             output.drain(..output.len() - MAX_OUTPUT_LINES);
         }
         self.output_scroll.scroll_to_item(self.output.len() - 1, ScrollStrategy::Bottom);
+        for (id, name) in hosts {
+            self.debug_host(id, name, window, cx);
+        }
         if let Some(code) = exited {
             self.job = None;
             let status = match code {
@@ -989,7 +1005,12 @@ impl Workspace {
     }
 
     fn stop_job(&mut self, cx: &mut Context<Self>) {
+        // A program that was attached to may be what the job runs.
+        let only_detach = self.debugger.session.as_ref().is_some_and(|session| session.lets_go);
         self.stop_debugging(cx);
+        if only_detach {
+            return;
+        }
         if let Some((_, job)) = &self.job {
             self.stopped = true;
             job.stop();
@@ -1077,6 +1098,11 @@ impl Workspace {
                         .when(idle && !runnable.is_empty(), |b| b.text_color(cx.theme().success))
                         .disabled(!idle || runnable.is_empty())
                         .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx))),
+                )
+                .child(
+                    button("attach", IconName::Plug, "Attach to a running program")
+                        .disabled(self.debugger.session.is_some())
+                        .on_click(cx.listener(|this, _, w, cx| this.ask_process(&AttachToProcess, w, cx))),
                 )
                 .child(
                     button("test", IconName::FlaskConical, "Test")
@@ -1468,6 +1494,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
             .on_action(cx.listener(|this, _: &Run, w, cx| this.start(Task::Run, w, cx)))
             .on_action(cx.listener(Self::debug))
+            .on_action(cx.listener(Self::ask_process))
             .on_action(cx.listener(Self::pause))
             .on_action(cx.listener(Self::run_to_cursor))
             .on_action(cx.listener(Self::jump_to_cursor))

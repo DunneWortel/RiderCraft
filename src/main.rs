@@ -7,6 +7,7 @@ mod dotnet;
 mod find;
 mod look;
 mod lsp;
+mod processes;
 mod search;
 mod solution;
 mod testing;
