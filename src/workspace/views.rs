@@ -1,18 +1,21 @@
 //! The debug panel's other views: parallel stacks, memory, modules and tasks.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::HashSet, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    input::{Input, Position},
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    input::Input,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Workspace, button, debug::Session};
+use super::{
+    Workspace, button,
+    graph::{Stack, Thread, merge, ways},
+};
 use crate::{
-    debug::{self, Client, Frame, Job, Module},
+    debug::{self, Client, Job, Module},
     look,
 };
 
@@ -40,7 +43,11 @@ pub(super) enum View {
 pub(super) struct Found {
     pub stacks: Rc<Vec<Stack>>,
     pub modules: Rc<Vec<Module>>,
+    /// The modules whose symbols are on their way.
+    pub loading: HashSet<i64>,
     pub tasks: Rc<Vec<Job>>,
+    /// How the tasks wait for each other.
+    pub ways: Rc<Vec<Stack>>,
     pub memory: Rc<Memory>,
     pub error: Option<SharedString>,
     _load: Option<gpui_kit::Task<()>>,
@@ -49,7 +56,7 @@ pub(super) struct Found {
 impl Found {
     /// Forgets what is only true while the program stands still.
     pub fn go(&mut self) {
-        (self.stacks, self.tasks, self.error) = Default::default();
+        (self.stacks, self.tasks, self.ways, self.error) = Default::default();
         self._load = None;
     }
 }
@@ -75,54 +82,6 @@ impl Memory {
             self.before = if old.turn == self.turn { old.before.clone() } else { old.bytes.clone() };
         }
     }
-}
-
-/// A thread and its frames, innermost first.
-#[derive(Clone, Debug)]
-pub(super) struct Thread {
-    pub id: i64,
-    pub name: String,
-    pub frames: Vec<Frame>,
-}
-
-/// Frames that some threads have in common.
-#[derive(Clone, Debug)]
-pub(super) struct Stack {
-    pub threads: Vec<Rc<Thread>>,
-    /// How many frames are outside of these.
-    depth: usize,
-    /// Innermost first.
-    pub frames: Vec<Frame>,
-    /// Where the threads part.
-    pub inner: Vec<Stack>,
-}
-
-/// Puts the threads together that came the same way.
-pub(super) fn merge(threads: &[Rc<Thread>], depth: usize) -> Vec<Stack> {
-    let frame = |thread: &Rc<Thread>, depth: usize| -> Option<(String, Option<PathBuf>)> {
-        let frame = thread.frames.iter().rev().nth(depth)?;
-        Some((frame.name.clone(), frame.path.clone()))
-    };
-    let mut groups: Vec<(_, Vec<Rc<Thread>>)> = Vec::new();
-    for thread in threads {
-        let Some(key) = frame(thread, depth) else { continue };
-        match groups.iter_mut().find(|(other, _)| *other == key) {
-            Some((_, group)) => group.push(thread.clone()),
-            None => groups.push((key, vec![thread.clone()])),
-        }
-    }
-    let stack = |(_, threads): (_, Vec<Rc<Thread>>)| {
-        let mut end = depth + 1;
-        while let Some(key) = frame(&threads[0], end)
-            && threads.iter().all(|thread| frame(thread, end).as_ref() == Some(&key))
-        {
-            end += 1;
-        }
-        let all = &threads[0].frames;
-        let frames = all[all.len() - end..all.len() - depth].to_vec();
-        Stack { inner: merge(&threads, end), depth, frames, threads }
-    };
-    groups.into_iter().map(stack).collect()
 }
 
 /// How a thread is called in lists.
@@ -221,7 +180,10 @@ impl Workspace {
                 match answer {
                     Ok(Answer::Stacks(stacks)) => found.stacks = Rc::new(stacks),
                     Ok(Answer::Modules(modules)) => found.modules = Rc::new(modules),
-                    Ok(Answer::Tasks(tasks)) => found.tasks = Rc::new(tasks),
+                    Ok(Answer::Tasks(tasks)) => {
+                        found.ways = Rc::new(ways(&tasks));
+                        found.tasks = Rc::new(tasks);
+                    }
                     Ok(Answer::Memory(mut memory)) => {
                         memory.turn = turn;
                         memory.follow(&found.memory);
@@ -327,9 +289,9 @@ impl Workspace {
             _ if empty && found._load.is_none() => say("Nothing here".into()),
             (None, View::Tasks) if empty => say("No tasks".into()),
             (None, View::Stacks) if empty => say("No threads with frames".into()),
-            (None, View::Stacks) => self.render_stacks(found.stacks.clone(), session.thread, cx),
+            (None, View::Stacks) => self.render_stacks(&found.stacks, (session.thread, session.frame), cx),
             (None, View::Modules) => self.render_modules(found.modules.clone(), cx),
-            (None, View::Tasks) => self.render_tasks(found.tasks.clone(), session, cx),
+            (None, View::Tasks) => self.render_tasks(cx),
             (None, _) => match found.memory.start {
                 0 if !stopped => say("The program is running".into()),
                 0 => say("Type an address like 0x1f00, or an expression".into()),
@@ -358,95 +320,6 @@ impl Workspace {
         });
         let body = div().flex_1().min_h_0().w_full().flex().flex_col().child(body);
         div().size_full().min_w_0().flex().flex_col().children(search).children(bar).child(body).into_any_element()
-    }
-
-    fn render_stacks(&self, stacks: Rc<Vec<Stack>>, current: i64, cx: &Context<Self>) -> AnyElement {
-        let trees = stacks.iter().enumerate().map(|(i, stack)| self.render_stack(stack, &i.to_string(), current, cx));
-        div()
-            .id("stacks")
-            .size_full()
-            .overflow_scroll()
-            .text_sm()
-            .child(div().flex().flex_none().items_end().gap_4().p_3().children(trees))
-            .into_any_element()
-    }
-
-    /// The frames in a box, below the boxes that they lead to.
-    fn render_stack(&self, stack: &Stack, id: &str, current: i64, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (quiet, edge) = (theme.muted_foreground, theme.muted_foreground.opacity(0.5));
-        let here = stack.threads.iter().any(|thread| thread.id == current);
-        let title = match &*stack.threads {
-            [thread] => thread_name(thread.id, &thread.name),
-            threads => format!("{} threads", threads.len()),
-        };
-        // The thread to look at when a frame is clicked.
-        let thread = stack.threads.iter().find(|thread| thread.id == current).unwrap_or(&stack.threads[0]).clone();
-        let first = thread.frames.len() - stack.depth - stack.frames.len();
-        let mut lines: Vec<(usize, usize)> = Vec::new();
-        for (i, frame) in stack.frames.iter().enumerate() {
-            match lines.last_mut() {
-                Some((line, count)) if frame.path.is_none() && stack.frames[*line].path.is_none() => *count += 1,
-                _ => lines.push((i, 1)),
-            }
-        }
-        let lines = lines.into_iter().map(|(i, count)| {
-            // Threads may stand at different lines of the innermost method.
-            let frame = &thread.frames[first + i];
-            let place = frame.path.as_ref().map(|path| {
-                format!("{}:{}", path.file_name().unwrap_or_default().to_string_lossy(), frame.row + 1)
-            });
-            let (thread, name) = (thread.id, frame.name.clone());
-            div()
-                .id(i)
-                .flex()
-                .gap_2()
-                .px_2()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(|line| line.bg(theme.list_hover))
-                .when(place.is_none(), |line| line.text_color(quiet))
-                .child(match count {
-                    1 => frame.name.clone(),
-                    _ => format!("{count} frames of external code"),
-                })
-                .children(place.map(|place| div().text_color(quiet).child(place)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.look_at_frame(thread, (first + i, name.clone()), window, cx)
-                }))
-        });
-        let shape = div()
-            .id(SharedString::from(format!("stack-{id}")))
-            .flex_none()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(if here { look::CHOSEN } else { look::EDGE }))
-            .bg(rgb(look::FRAME))
-            .overflow_hidden()
-            .child(div().px_2().py_0p5().border_b_1().border_color(rgb(look::EDGE)).child(title))
-            .child(div().py_1().children(lines));
-        let count = stack.inner.len();
-        let up = || div().w(px(1.)).h(px(10.)).bg(edge);
-        // Each box above has half of the line to its neighbours on both sides.
-        let half = |on: bool| div().flex_1().h(px(1.)).when(on, |half| half.bg(edge));
-        let inner = stack.inner.iter().enumerate().map(|(i, inner)| {
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(div().px_2().child(self.render_stack(inner, &format!("{id}-{i}"), current, cx)))
-                .child(up())
-                .child(div().w_full().flex().child(half(i > 0)).child(half(i + 1 < count)))
-        });
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .when(count > 0, |tree| tree.child(div().flex().items_end().children(inner)).child(up()))
-            .child(shape)
-            .into_any_element()
     }
 
     fn render_memory(&self, memory: Rc<Memory>, stopped: bool, cx: &Context<Self>) -> AnyElement {
@@ -495,71 +368,6 @@ impl Workspace {
         look::code(list.size_full(), cx).into_any_element()
     }
 
-    fn render_modules(&self, modules: Rc<Vec<Module>>, cx: &Context<Self>) -> AnyElement {
-        let filter = self.debugger.module_filter.read(cx).value().trim().to_lowercase();
-        let shown: Vec<usize> =
-            (0..modules.len()).filter(|i| modules[*i].name.to_lowercase().contains(&filter)).collect();
-        let list = uniform_list("modules", shown.len(), move |range, _, cx| {
-            let quiet = cx.theme().muted_foreground;
-            let row = |i: usize| {
-                let module = &modules[shown[i]];
-                line(cx)
-                    .id(i)
-                    .hover(|row| row.bg(cx.theme().list_hover))
-                    .when(!module.own, |row| row.text_color(quiet))
-                    .child(cell(300.).child(module.name.clone()))
-                    .child(cell(80.).child(if module.own { "Yes" } else { "No" }))
-                    .child(cell(130.).child(module.symbols.clone()))
-                    .child(div().min_w_0().truncate().child(module.path.display().to_string()))
-            };
-            range.map(row).collect()
-        });
-        table(&[("Name", 300.), ("User Code", 80.), ("Symbols", 130.), ("Path", 0.)], list, cx)
-    }
-
-    fn render_tasks(&self, tasks: Rc<Vec<Job>>, session: &Session, cx: &Context<Self>) -> AnyElement {
-        let this = cx.entity();
-        let (current, threads) = (session.thread, session.threads.clone());
-        let list = uniform_list("tasks", tasks.len(), move |range, _, cx| {
-            let quiet = cx.theme().muted_foreground;
-            let row = |i: usize| {
-                let (task, this, tasks) = (&tasks[i], this.clone(), tasks.clone());
-                let here = task.thread != 0 && task.thread == current;
-                let place = task.path.as_ref().map(|path| {
-                    format!("{}:{}", path.file_name().unwrap_or_default().to_string_lossy(), task.row + 1)
-                });
-                let id = task.id.map_or_else(|| task.address.clone(), |id| id.to_string());
-                let thread = threads.iter().find(|(id, _)| *id == task.thread).map(|(id, name)| thread_name(*id, name));
-                line(cx)
-                    .id(i)
-                    .cursor_pointer()
-                    .hover(|row| row.bg(cx.theme().list_hover))
-                    .child(cell(16.).when(here, |cell| {
-                        cell.child(Icon::new(IconName::ArrowRight).xsmall().text_color(rgb(look::AT)))
-                    }))
-                    .child(cell(130.).text_color(quiet).child(id))
-                    .child(cell(150.).child(task.status.clone()))
-                    .child(cell(150.).text_color(quiet).children(thread))
-                    .child(cell(360.).child(task.name.clone()))
-                    .child(cell(170.).text_color(quiet).children(place))
-                    .child(div().min_w_0().truncate().text_color(quiet).child(task.kind.clone()))
-                    .on_click(move |_, window, cx| {
-                        let task = &tasks[i];
-                        this.update(cx, |this, cx| match &task.path {
-                            _ if task.thread != 0 => this.look_at_thread(task.thread, window, cx),
-                            Some(path) if path.is_file() => {
-                                this.open_file(path, Some(Position::new(task.row as u32, 0)), window, cx)
-                            }
-                            _ => {}
-                        })
-                    })
-            };
-            range.map(row).collect()
-        });
-        let columns =
-            [("", 16.), ("Id", 130.), ("Status", 150.), ("Thread", 150.), ("Task", 360.), ("Location", 170.), ("Type", 0.)];
-        table(&columns, list, cx)
-    }
 }
 
 pub(super) fn line(_: &App) -> Div {
@@ -570,58 +378,9 @@ pub(super) fn cell(width: f32) -> Div {
     div().flex_none().w(px(width)).truncate()
 }
 
-fn table(columns: &[(&'static str, f32)], list: UniformList, cx: &App) -> AnyElement {
-    let head = columns.iter().map(|(name, width)| match *width {
-        0. => div().child(*name),
-        width => cell(width).child(*name),
-    });
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .text_sm()
-        .child(
-            line(cx)
-                .flex_none()
-                .pb_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().muted_foreground)
-                .children(head),
-        )
-        .child(list.flex_1().min_h_0().w_full())
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
-    use super::{Memory, Stack, Thread, bytes, merge};
-    use crate::debug::Frame;
-
-    fn thread(id: i64, frames: &[&str]) -> Rc<Thread> {
-        let frame = |name: &&str| Frame { id: 0, name: name.to_string(), path: None, row: 0 };
-        Rc::new(Thread { id, name: format!("Thread {id}"), frames: frames.iter().map(frame).collect() })
-    }
-
-    fn text(stacks: &[Stack]) -> String {
-        let stack = |stack: &Stack| {
-            let names: Vec<_> = stack.frames.iter().map(|frame| &*frame.name).collect();
-            format!("{}x{}[{}]", stack.threads.len(), names.join(","), text(&stack.inner))
-        };
-        stacks.iter().map(stack).collect::<Vec<_>>().join(" ")
-    }
-
-    #[test]
-    fn threads_share_the_frames_they_have_in_common() {
-        let threads =
-            [thread(1, &["Main"]), thread(2, &["A", "Work", "Start"]), thread(3, &["C", "B", "Work", "Start"]), thread(4, &["Work", "Start"])];
-        let stacks = merge(&threads, 0);
-        assert_eq!(text(&stacks), "1xMain[] 3xWork,Start[1xA[] 1xC,B[]]");
-        assert_eq!((stacks[1].depth, stacks[1].inner[1].depth), (0, 2));
-        assert!(merge(&[], 0).is_empty());
-    }
+    use super::{Memory, bytes};
 
     #[test]
     fn memory_tells_what_changed_since_the_stop_before() {

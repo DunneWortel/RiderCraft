@@ -1,6 +1,6 @@
 //! The workspace in gpui's test platform, which has no real window.
 
-use crate::workspace::View;
+use crate::workspace::{View, graph::Change, tables::{parents, sorted_modules}};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
@@ -944,11 +944,19 @@ fn serve(
                     { "id": 2, "name": "Main()", "line": 2, "source": { "path": program } },
                 ] }),
                 "threads" => json!({ "threads": [{ "id": 7, "name": "Main" }, { "id": 8, "name": "Pool" }] }),
-                "modules" => json!({ "modules": [{ "id": 1, "name": "App.dll", "path": "App.dll", "isUserCode": true, "symbolStatus": "Symbols loaded" }] }),
-                "tasks" => json!({ "tasks": [{ "id": 4, "address": "0x10", "status": "Running", "threadId": 8, "type": "Task", "name": "Work()", "line": 0 }] }),
+                "modules" => json!({ "modules": [
+                    { "id": 1, "assembly": "App", "path": "App.dll", "symbolFilePath": "App.pdb", "version": "1.0.0.0", "loadOrder": 2, "appDomain": "clrhost" },
+                    { "id": 2, "assembly": "Lib", "path": "Lib.dll", "symbolFilePath": null, "version": "2.1.0.0", "loadOrder": 1, "appDomain": "clrhost" },
+                ] }),
+                "tasks" => json!({ "tasks": [
+                    { "id": 4, "address": "0x10", "status": "Running", "threadId": 8, "name": "Work()", "line": 0, "parent": "0x20", "next": ["0x20"],
+                      "frames": [{ "name": "Lib.Hidden()", "line": 0 }, { "name": "Work()", "line": 2, "source": { "path": program } }] },
+                    { "id": null, "address": "0x20", "status": "Awaiting", "threadId": 0, "name": "Outer()", "line": 3, "parent": null, "next": [],
+                      "frames": [{ "name": "Outer()", "line": 3, "source": { "path": program } }] },
+                ] }),
                 "heapClasses" => json!({ "classes": [
                     { "id": "1:0", "name": "Point", "count": 1, "bytes": 24 },
-                    { "id": "2:0", "name": "string", "count": 9, "bytes": 400 },
+                    { "id": "2:0", "name": "System.String", "count": 9, "bytes": 400 },
                 ] }),
                 "heapObjects" => json!({ "variables": [variable("@0x10", "{Point}", 11)] }),
                 "readMemory" => json!({ "address": arguments["memoryReference"], "data": "AQID" }),
@@ -1047,7 +1055,34 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
         serve(&client, &sent, &program, cx)
     };
     assert_eq!(show(View::Modules, cx), ["modules"]);
+    this.update(cx, |this, cx| {
+        this.load_symbols(2, cx);
+        // Once is enough.
+        this.load_symbols(2, cx);
+    });
+    assert_eq!(serve(&client, &sent, &program, cx), ["loadSymbols", "modules"]);
+    this.read_with(cx, |this, _| assert_eq!(&*this.status, "Loaded the symbols of Lib"));
     assert_eq!(show(View::Tasks, cx), ["tasks"]);
+    this.update(cx, |this, cx| {
+        this.debugger.task_graph = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    this.update(cx, |this, cx| {
+        // It all fits, so it cannot get smaller, only twice as big.
+        let zoom = &mut this.debugger.task_zoom;
+        zoom.change(Change::By(0.5, None));
+        assert_eq!(zoom.scale, 1.);
+        zoom.change(Change::By(9., None));
+        assert_eq!(zoom.scale, 2.);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    this.update(cx, |this, cx| {
+        this.debugger.task_zoom.change(Change::Active);
+        assert_eq!(this.debugger.task_zoom.scale, 1.);
+        cx.notify();
+    });
     assert_eq!(show(View::Stacks, cx), ["threads", "stackTrace", "stackTrace"]);
     let place = this.read_with(cx, |this, _| this.debugger.place.clone());
     place.update_in(cx, |place, window, cx| place.set_value("point", window, cx));
@@ -1057,7 +1092,12 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     this.read_with(cx, |this, _| {
         let session = this.debugger.session.as_ref().unwrap();
         let found = &session.found;
-        assert_eq!((found.modules[0].name.as_str(), found.tasks[0].thread), ("App.dll", 8));
+        let modules = sorted_modules(&found.modules, "", this.debugger.module_sort);
+        assert_eq!((modules, &*found.modules[0].version, found.modules[1].symbols.is_none()), (vec![1, 0], "1.0.0.0", true));
+        assert_eq!((found.tasks[0].thread, parents(&found.tasks)), (8, vec![Some(1), None]));
+        // The task goes on in the one that waits for it.
+        let names: Vec<_> = found.ways[0].frames.iter().map(|frame| &*frame.name).collect();
+        assert_eq!((found.ways.len(), names), (1, vec!["Outer()", "Work()", "Lib.Hidden()"]));
         // Both threads stand at the same place.
         assert_eq!((found.stacks.len(), found.stacks[0].threads.len(), found.stacks[0].frames.len()), (1, 2, 2));
         assert_eq!((found.memory.start, &*found.memory.bytes), (0x3000, &[1, 2, 3][..]));
@@ -1072,7 +1112,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     assert_eq!(serve(&client, &sent, &program, cx), ["variables"]);
     this.read_with(cx, |this, _| {
         let heap = &this.debugger.session.as_ref().unwrap().heap;
-        assert_eq!(heap.text(), "string 9 +0, Point 1 +0");
+        assert_eq!(heap.text(), "System.String 9 +0, Point 1 +0");
         assert_eq!(heap.objects(), ["@0x10 = {Point}", "  X = 5"]);
     });
     this.update(cx, |this, cx| this.write_bytes(0x2000, "0f 10", cx));

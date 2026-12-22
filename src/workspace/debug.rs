@@ -29,6 +29,8 @@ use super::{
     breakpoints::{Gutter, SharedMarks},
     button,
     heap::Heap,
+    graph::Zoom,
+    tables::Sort,
     views::{Found, View, thread_name},
 };
 use crate::{
@@ -77,6 +79,13 @@ pub(super) struct Debugger {
     /// Which classes or modules to list.
     pub class_filter: Entity<InputState>,
     pub module_filter: Entity<InputState>,
+    pub module_sort: Sort,
+    pub task_sort: Sort,
+    /// Whether tasks are drawn, not listed.
+    pub task_graph: bool,
+    pub stack_zoom: Zoom,
+    pub task_zoom: Zoom,
+    pub graph_focus: FocusHandle,
     _filters: [Subscription; 2],
     input: Entity<InputState>,
     frame_scroll: UniformListScrollHandle,
@@ -185,6 +194,12 @@ impl Debugger {
             _filters: filters,
             class_filter,
             module_filter,
+            module_sort: Sort::new(3),
+            task_sort: Sort::new(0),
+            task_graph: false,
+            stack_zoom: Zoom::default(),
+            task_zoom: Zoom::default(),
+            graph_focus: cx.focus_handle(),
             _input: cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_string();

@@ -31,6 +31,9 @@ pub const BESIDE_AT: u32 = 0xc9b88f;
 pub const NAME: u32 = 0xe0956a;
 pub const STRING: u32 = 0xc9a26d;
 pub const NUMBER: u32 = 0xed94c0;
+/// Methods that are not the user's own.
+pub const OUTSIDE: u32 = 0x9876aa;
+pub const RUNS: u32 = 0x57965c;
 const PANEL: u32 = 0x191a1c;
 /// 0x202424 on a panel, and lets the colors of other lines through.
 const CURRENT_LINE: u32 = 0x90c4a40f;

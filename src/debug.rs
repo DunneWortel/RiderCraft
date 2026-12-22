@@ -25,7 +25,7 @@ use futures::channel::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::{dotnet, lsp};
+use crate::{dotnet, lsp, symbols::Symbols};
 
 /// The argument that makes this program a debugger.
 pub const SERVE: &str = "--debugger";
@@ -99,13 +99,21 @@ pub enum Target {
     Process { id: u32, greets: bool },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Module {
-    pub name: String,
+    pub id: i64,
+    /// Its name without the file's ending.
+    pub assembly: String,
     pub path: PathBuf,
-    /// Whether it is the user's own.
-    pub own: bool,
-    pub symbols: String,
+    /// Where its symbols are from, if they are loaded.
+    pub symbols: Option<PathBuf>,
+    pub version: String,
+    /// 1 for the one that was loaded first.
+    pub order: i64,
+    /// The application domain.
+    pub domain: String,
+    /// How to find its symbols elsewhere.
+    pub server: Option<Symbols>,
 }
 
 /// A class with objects on the heap.
@@ -119,18 +127,20 @@ pub struct Class {
 }
 
 /// A `Task` of the program.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
-    pub id: Option<i64>,
     pub address: String,
     pub status: String,
     /// The thread that it is on, or 0.
     pub thread: i64,
-    pub kind: String,
     pub name: String,
     pub path: Option<PathBuf>,
-    /// 0-based.
-    pub row: usize,
+    /// The address of the task that waits for this one as its child.
+    pub parent: Option<String>,
+    /// The addresses of the tasks that go on after it.
+    pub next: Vec<String>,
+    /// Innermost first. They have no ids.
+    pub frames: Vec<Frame>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +150,26 @@ pub struct Frame {
     pub path: Option<PathBuf>,
     /// 0-based.
     pub row: usize,
+}
+
+impl Frame {
+    fn read(frame: &Value) -> Self {
+        // Libraries can name the files they were built from, which are not here.
+        let own = frame["presentationHint"] != "subtle";
+        let path = frame["source"]["path"].as_str().filter(|path| !path.is_empty()).map(PathBuf::from);
+        Self {
+            id: number(&frame["id"]),
+            name: string(&frame["name"]),
+            path: path.filter(|path| own || path.is_file()),
+            row: (number(&frame["line"]) - 1).max(0) as usize,
+        }
+    }
+
+    /// Such as `Program.cs:12`.
+    pub fn place(&self) -> Option<String> {
+        let name = self.path.as_ref()?.file_name().unwrap_or_default().to_string_lossy();
+        Some(format!("{name}:{}", self.row + 1))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -367,42 +397,49 @@ impl Client {
         let ask = json!({ "threadId": thread, "startFrame": 0, "levels": 200, "waiting": waiting });
         let answer = self.request("stackTrace", ask).await?;
         let frames = answer["stackFrames"].as_array().context("no frames")?;
-        let frame = |frame: &Value| {
-            // Libraries can name the files they were built from, which are not here.
-            let own = frame["presentationHint"] != "subtle";
-            let path = frame["source"]["path"].as_str().filter(|path| !path.is_empty()).map(PathBuf::from);
-            Frame {
-                id: number(&frame["id"]),
-                name: string(&frame["name"]),
-                path: path.filter(|path| own || path.is_file()),
-                row: (number(&frame["line"]) - 1).max(0) as usize,
-            }
-        };
-        Ok(frames.iter().map(frame).collect())
+        Ok(frames.iter().map(Frame::read).collect())
     }
 
     pub async fn modules(&self) -> Result<Vec<Module>> {
         let answer = self.request("modules", json!({})).await?;
         let module = |module: &Value| Module {
-            name: string(&module["name"]),
+            id: number(&module["id"]),
+            assembly: string(&module["assembly"]),
             path: string(&module["path"]).into(),
-            own: module["isUserCode"] == true,
-            symbols: string(&module["symbolStatus"]),
+            symbols: module["symbolFilePath"].as_str().map(Into::into),
+            version: string(&module["version"]),
+            order: number(&module["loadOrder"]),
+            domain: string(&module["appDomain"]),
+            server: module["symbolServer"].as_object().map(|server| Symbols {
+                name: string(&server["name"]),
+                key: string(&server["key"]),
+                checksum: server["checksum"].as_str().map(Into::into),
+            }),
         };
         Ok(answer["modules"].as_array().context("no modules")?.iter().map(module).collect())
+    }
+
+    /// Loads a module's symbols from a file, or else from where they are
+    /// expected.
+    pub async fn load_symbols(&self, module: i64, path: Option<&Path>) -> Result<()> {
+        let mut ask = json!({ "moduleId": module });
+        if let Some(path) = path {
+            ask["path"] = json!(path);
+        }
+        self.request("loadSymbols", ask).await.map(|_| ())
     }
 
     pub async fn tasks(&self) -> Result<Vec<Job>> {
         let answer = self.request("tasks", json!({})).await?;
         let job = |task: &Value| Job {
-            id: task["id"].as_i64(),
             address: string(&task["address"]),
             status: string(&task["status"]),
             thread: number(&task["threadId"]),
-            kind: string(&task["type"]),
             name: string(&task["name"]),
             path: task["source"]["path"].as_str().filter(|path| !path.is_empty()).map(Into::into),
-            row: (number(&task["line"]) - 1).max(0) as usize,
+            parent: task["parent"].as_str().map(Into::into),
+            next: task["next"].as_array().into_iter().flatten().map(string).collect(),
+            frames: task["frames"].as_array().into_iter().flatten().map(Frame::read).collect(),
         };
         Ok(answer["tasks"].as_array().context("no tasks")?.iter().map(job).collect())
     }
@@ -927,7 +964,7 @@ fn member(zip: &[u8], name: &str) -> Result<Vec<u8>> {
 }
 
 /// The system's own.
-fn tool(name: &str) -> Command {
+pub(crate) fn tool(name: &str) -> Command {
     match std::env::var_os("SystemRoot") {
         Some(root) if cfg!(windows) => {
             Command::new(Path::new(&root).join("System32").join(format!("{name}.exe")))
@@ -936,7 +973,7 @@ fn tool(name: &str) -> Command {
     }
 }
 
-fn run(command: &mut Command) -> Result<()> {
+pub(crate) fn run(command: &mut Command) -> Result<()> {
     let name = Path::new(command.get_program()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let done = dotnet::hidden(command.stdin(Stdio::null())).output().with_context(|| format!("starting {name}"))?;
     let error = String::from_utf8_lossy(&done.stderr);
@@ -1075,7 +1112,13 @@ throw new InvalidOperationException("done for");
 
             // What the panel's other views ask for.
             let modules = client.modules().await.unwrap();
-            assert!(modules.iter().any(|module| module.own && module.symbols == "Symbols loaded"), "{modules:?}");
+            assert!(modules.iter().any(|module| module.symbols.is_some() && module.version == "1.0.0.0"), "{modules:?}");
+            let library = modules.iter().find(|module| module.assembly == "System.Runtime").unwrap();
+            let server = library.server.as_ref().expect("what its symbols are called");
+            assert_eq!((&*server.name, server.key.len()), ("System.Runtime.pdb", 40));
+            assert!(library.version.ends_with(".0.0.0") && library.order > 1, "{library:?}");
+            let missing = client.load_symbols(library.id, None).await.unwrap_err().to_string();
+            assert!(missing.contains("No symbols"), "{missing}");
             client.tasks().await.unwrap();
             assert!(!client.frames(thread, false).await.unwrap().is_empty());
             let address = client.address(frames[0].id, "names").await.unwrap();

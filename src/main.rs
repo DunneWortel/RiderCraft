@@ -10,6 +10,7 @@ mod lsp;
 mod processes;
 mod search;
 mod solution;
+mod symbols;
 mod testing;
 mod workspace;
 

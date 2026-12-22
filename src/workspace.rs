@@ -44,9 +44,11 @@ mod breakpoints;
 mod code;
 mod debug;
 mod find;
+mod graph;
 mod hint;
 mod testing;
 mod heap;
+mod tables;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,7 @@ use find::{
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
+use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use testing::{TestRun, Tests};
 use views::View;
@@ -103,6 +106,9 @@ pub fn bind_keys(cx: &mut App) {
     let editor = Some("Input && mode == editor");
     let find = Some("Find > Input");
     let hint = Some("Hint > Input");
+    let graph = Some("Graph");
+    let [larger, smaller, fit] =
+        if cfg!(target_os = "macos") { ["cmd-=", "cmd--", "cmd-0"] } else { ["ctrl-=", "ctrl--", "ctrl-0"] };
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, editor),
         KeyBinding::new("ctrl-f12", GoToImplementation, editor),
@@ -122,6 +128,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextMatch, find),
         KeyBinding::new("up", PreviousMatch, find),
         KeyBinding::new("escape", LeaveFind, find),
+        KeyBinding::new(larger, ZoomIn, graph),
+        KeyBinding::new(smaller, ZoomOut, graph),
+        KeyBinding::new(fit, ZoomToFit, graph),
+        KeyBinding::new("ctrl-space", ZoomToActive, graph),
     ]);
 }
 
