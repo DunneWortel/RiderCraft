@@ -101,7 +101,6 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
-pub use keymap::bind as bind_keys;
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
@@ -325,6 +324,8 @@ impl Workspace {
     pub fn new(target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Settings::start(cx);
         Installed::start(cx);
+        // Plugins bring keys too.
+        keymap::bind(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let this = cx.entity().downgrade();

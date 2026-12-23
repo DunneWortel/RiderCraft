@@ -65,7 +65,6 @@ impl Sample {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::look::apply(cx);
-            super::bind_keys(cx);
         });
         let target = self.path("Sample.slnx");
         let opened = cx.update(|cx| {

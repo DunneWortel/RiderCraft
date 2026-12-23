@@ -65,10 +65,29 @@ impl Fake {
 }
 
 fn install(sample: &Sample, cx: &mut VisualTestContext) {
+    write(sample);
+    cx.update(|_, cx| cx.set_global(Installed::at(Some(sample.path("plugins")))));
+}
+
+fn write(sample: &Sample) {
     let folder = sample.path("plugins/p");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("plugin.json"), manifest().to_string()).unwrap();
-    cx.update(|_, cx| cx.set_global(Installed::at(Some(sample.path("plugins")))));
+}
+
+#[gpui_kit::test]
+fn a_plugin_that_is_on_at_the_start_has_its_keys(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    write(&sample);
+    cx.update(|cx| {
+        Settings::start(cx);
+        cx.global_mut::<Settings>().plugins.insert("p".into());
+        cx.set_global(Installed::at(Some(sample.path("plugins"))));
+    });
+    let (_this, cx) = sample.open(cx);
+    let go = RunPluginCommand { plugin: "p".into(), command: "go".into() };
+    let keys = cx.update(|_, cx| crate::workspace::keymap::keys_of(&go, cx));
+    assert!(keys.is_some());
 }
 
 #[gpui_kit::test]
