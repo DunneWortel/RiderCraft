@@ -103,13 +103,13 @@ impl Workspace {
         let this = cx.entity();
         let running = self.busy();
         let idle = self.scan.is_some() && !running;
-        let runnable = self.scan.as_ref().map(|scan| &scan.runnable[..]).unwrap_or_default();
-        let startup = runnable.get(self.startup).map(|project| project.name.clone());
-        let projects: Vec<String> = runnable.iter().map(|project| project.name.clone()).collect();
-        let selected = self.startup;
+        let startup = self.configurations.chosen().map(|one| one.name.clone());
+        let configurations = self.configurations.all().iter().enumerate();
+        let configurations: Vec<(String, bool)> =
+            configurations.map(|(at, one)| (one.name.clone(), self.configurations.is_chosen(at))).collect();
         let session = self.debugger.session.as_ref();
         let stopped = session.is_some_and(|session| session.stopped);
-        let starts = idle && !runnable.is_empty();
+        let starts = idle && self.configurations.chosen().is_some();
         let loaded = self.scan.is_some();
 
         let solution = self.scan.as_ref().map(|scan| scan.solution.name.clone());
@@ -164,6 +164,7 @@ impl Workspace {
                         .menu_with_disabled("Run", Box::new(Run), !starts)
                         .menu_with_disabled("Debug", Box::new(Debug), !starts && !stopped)
                         .menu_with_disabled("Run all tests", Box::new(Test), !idle)
+                        .menu_with_disabled("Edit configurations…", Box::new(EditConfigurations), !loaded)
                         .menu("Attach to process…", Box::new(AttachToProcess))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
@@ -218,17 +219,16 @@ impl Workspace {
                         .child(icons::CHEVRON_DOWN.into_element().ml(px(-5.)).mr(px(-4.))),
                 )
                 .dropdown_menu(move |menu, _, _| {
-                    projects.iter().enumerate().fold(menu, |menu, (index, name)| {
+                    let menu = configurations.iter().enumerate().fold(menu, |menu, (index, (name, chosen))| {
                         let this = this.clone();
-                        menu.item(PopupMenuItem::new(name.clone()).checked(index == selected).on_click(
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.startup = index;
-                                    cx.notify();
-                                })
-                            },
-                        ))
-                    })
+                        menu.item(PopupMenuItem::new(name.clone()).checked(*chosen).on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.configurations.choose(index);
+                                cx.notify();
+                            })
+                        }))
+                    });
+                    menu.separator().menu("Edit Configurations…", Box::new(EditConfigurations))
                 })
         });
         let go = match session {

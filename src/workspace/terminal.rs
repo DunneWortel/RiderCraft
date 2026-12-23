@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::{Panel, Task, View, Workspace, chosen_tab, frame, lit};
 use crate::{
+    configuration::Configuration,
     debug::{self, Launch},
     icons, look,
     terminal::{Event, Terminal},
@@ -298,10 +299,10 @@ impl Workspace {
     // The program that was run
 
     /// Runs a project that was just built.
-    pub(super) fn run_program(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = project.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    pub(super) fn run_program(&mut self, starts: Configuration, window: &mut Window, cx: &mut Context<Self>) {
+        let name = starts.name.clone();
         self.set_status(format!("Starting {name}…"), cx);
-        let find = cx.background_spawn(async move { debug::target(&project) });
+        let find = cx.background_spawn(async move { debug::target(&starts) });
         self.starting = Some(cx.spawn_in(window, async move |this, cx| {
             let found = find.await;
             this.update_in(cx, |this, window, cx| {

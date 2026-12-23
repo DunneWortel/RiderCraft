@@ -23,7 +23,7 @@ roxmltree = "0.21"
 ropey = { version = "2.0.0-beta.1", features = ["metric_utf16"] }
 jiff = "1.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 similar = "2.7"
 url = "2"

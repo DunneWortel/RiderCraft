@@ -28,7 +28,11 @@ use sha2::{Digest as _, Sha256};
 
 use debugger::pty::Size;
 
-use crate::{dotnet, lsp, symbols::Symbols};
+use crate::{
+    configuration::{Configuration, Profile},
+    dotnet, lsp,
+    symbols::Symbols,
+};
 
 /// The argument that makes this program a debugger.
 pub const SERVE: &str = "--debugger";
@@ -693,8 +697,10 @@ fn string(value: &Value) -> String {
 // What to run
 
 /// Asks MSBuild what `dotnet run` would start. The project has to be built.
-pub fn target(project: &Path) -> Result<Launch> {
-    let mut found = properties(project, None)?;
+pub fn target(configuration: &Configuration) -> Result<Launch> {
+    let project = &*configuration.project;
+    let profile = configuration.profile()?;
+    let mut found = properties(project, configuration.framework.as_deref())?;
     if found["TargetFramework"] == "" {
         let several = string(&found["TargetFrameworks"]);
         let first = several.split(';').map(str::trim).find(|name| !name.is_empty());
@@ -702,17 +708,13 @@ pub fn target(project: &Path) -> Result<Launch> {
             found = properties(project, Some(first))?;
         }
     }
-    let settings = project.with_file_name("Properties").join("launchSettings.json");
-    let settings = std::fs::read(settings).ok().and_then(|text| {
-        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
-        serde_json::from_slice(text).inspect_err(|error| log::warn!("launchSettings.json: {error}")).ok()
-    });
-    let launch = read_target(&found, &settings.unwrap_or_default(), project)?;
+    let launch = read_target(&found, configuration, profile.unwrap_or_default())?;
     ensure!(
         launch.program == "dotnet" || Path::new(&launch.program).is_file(),
         "{} does not exist",
         launch.program
     );
+    ensure!(launch.dir.is_dir(), "the working directory {} does not exist", launch.dir.display());
     Ok(launch)
 }
 
@@ -735,7 +737,8 @@ fn properties(project: &Path, framework: Option<&str>) -> Result<Value> {
     Ok(found["Properties"].take())
 }
 
-fn read_target(found: &Value, settings: &Value, project: &Path) -> Result<Launch> {
+fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -> Result<Launch> {
+    let project = &*configuration.project;
     let (command, path) = (string(&found["RunCommand"]), string(&found["TargetPath"]));
     let mut args = split(&string(&found["RunArguments"]));
     let shared = Path::new(&command).file_stem().is_none_or(|name| name == "dotnet");
@@ -754,16 +757,15 @@ fn read_target(found: &Value, settings: &Value, project: &Path) -> Result<Launch
     if !dir.is_empty() {
         launch.dir = launch.dir.join(dir);
     }
-    let profiles = settings["profiles"].as_object().into_iter().flatten();
-    if let Some((name, profile)) = profiles.into_iter().find(|(_, p)| p["commandName"] == "Project") {
-        launch.env.push(("DOTNET_LAUNCH_PROFILE".into(), name.clone()));
-        if let Some(urls) = profile["applicationUrl"].as_str() {
-            launch.env.push(("ASPNETCORE_URLS".into(), urls.into()));
-        }
-        let variables = profile["environmentVariables"].as_object().into_iter().flatten();
-        launch.env.extend(variables.map(|(name, value)| (name.clone(), string(value))));
-        launch.args.extend(split(&string(&profile["commandLineArgs"])));
+    let given = |own: &str, profile: String| if own.trim().is_empty() { profile } else { own.trim().to_string() };
+    let dir = given(&configuration.dir, profile.dir);
+    if !dir.is_empty() {
+        launch.dir = project.parent().unwrap_or(project).join(dir);
     }
+    launch.args.extend(split(&given(&configuration.args, profile.args)));
+    launch.env = profile.env;
+    launch.env.retain(|(name, _)| !configuration.env.iter().any(|(own, _)| own == name));
+    launch.env.extend(configuration.env.iter().cloned());
     Ok(launch)
 }
 
@@ -1035,30 +1037,37 @@ mod tests {
     }
 
     #[test]
-    fn the_target_comes_from_msbuild_and_the_first_project_profile() {
-        let settings = json!({ "profiles": {
-            "IIS": { "commandName": "IISExpress", "commandLineArgs": "no" },
-            "http": {
-                "commandName": "Project",
-                "commandLineArgs": "--urls \"a b\"",
-                "applicationUrl": "http://localhost:5000",
-                "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" },
-            },
-        }});
+    fn the_target_comes_from_msbuild_the_profile_and_the_configuration() {
+        let variables = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+            all.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+        };
+        let profile = Profile {
+            name: "http".into(),
+            args: "--urls \"a b\"".into(),
+            env: variables(&[("ASPNETCORE_URLS", "http://localhost:5000"), ("LEVEL", "1")]),
+            ..Profile::default()
+        };
         let project = Path::new("Shop").join("Shop.csproj");
+        let mut plain = Configuration { project, ..Configuration::default() };
         let found = json!({ "RunCommand": "dotnet", "RunArguments": "exec \"/o p/Shop.dll\" -v", "TargetPath": "/o p/Shop.dll" });
-        let launch = read_target(&found, &settings, &project).unwrap();
+        let launch = read_target(&found, &plain, profile.clone()).unwrap();
         assert_eq!(launch.program, "dotnet");
         assert_eq!(launch.args, ["/o p/Shop.dll", "-v", "--urls", "a b"]);
         assert_eq!(launch.dir, Path::new("Shop"));
-        let env = |name: &str| launch.env.iter().find(|(n, _)| n == name).map(|(_, value)| value.as_str());
-        assert_eq!(env("ASPNETCORE_URLS"), Some("http://localhost:5000"));
-        assert_eq!(env("ASPNETCORE_ENVIRONMENT"), Some("Development"));
+        assert_eq!(launch.env, profile.env);
 
         let found = json!({ "RunCommand": "/out/Shop.exe", "TargetPath": "/out/Shop.dll" });
-        let launch = read_target(&found, &Value::Null, &project).unwrap();
+        let launch = read_target(&found, &plain, Profile::default()).unwrap();
         assert_eq!((launch.program.as_str(), launch.args.len(), launch.env.len()), ("/out/Shop.exe", 0, 0));
-        assert!(read_target(&json!({}), &Value::Null, &project).is_err());
+        assert!(read_target(&json!({}), &plain, Profile::default()).is_err());
+
+        plain.args = "one \"two three\"".into();
+        plain.dir = "data".into();
+        plain.env = variables(&[("LEVEL", "2")]);
+        let launch = read_target(&found, &plain, profile).unwrap();
+        assert_eq!(launch.args, ["one", "two three"]);
+        assert_eq!(launch.dir, Path::new("Shop").join("data"));
+        assert_eq!(launch.env, variables(&[("ASPNETCORE_URLS", "http://localhost:5000"), ("LEVEL", "2")]));
     }
 
     /// Builds and debugs a small program. Needs the .NET SDK, and the network
@@ -1106,7 +1115,7 @@ throw new InvalidOperationException("done for");
         assert!(cargo.status().unwrap().success());
 
         let shim = installed().map_or_else(install, Ok).unwrap();
-        let launch = Target::Program(target(&project).unwrap());
+        let launch = Target::Program(target(&Configuration { project, ..Default::default() }).unwrap());
         let (client, mut events) = Client::start(&shim, &launch).unwrap();
         let mut output = String::new();
         block_on(async {
@@ -1227,7 +1236,7 @@ throw new InvalidOperationException("done for");
         let projects = [app.clone(), lib.clone()];
         assert!(edited(&projects, since).is_empty());
         let shim = installed().map_or_else(install, Ok).unwrap();
-        let launch = target(&app).unwrap();
+        let launch = target(&Configuration { project: app.clone(), ..Default::default() }).unwrap();
         assert_eq!(launch.framework, "net11.0");
         let launch = Target::Program(launch);
         let (client, mut events) = Client::start(&shim, &launch).unwrap();

@@ -55,7 +55,7 @@ fn the_solution_follows_a_renamed_project(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(sample.read("Sample.slnx"), r#"<Solution><Project Path="Main/Shop.csproj" /></Solution>"#);
     this.read_with(cx, |this, _| {
-        assert_eq!(this.scan.as_ref().unwrap().runnable[this.startup].path, sample.path("Main/Shop.csproj"));
+        assert_eq!(this.configurations.chosen().unwrap().project, sample.path("Main/Shop.csproj"));
     });
 }
 

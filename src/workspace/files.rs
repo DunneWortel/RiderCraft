@@ -139,14 +139,15 @@ impl Workspace {
             }
             Row::Group(_) | Row::Need { .. } => Vec::new(),
             Row::Project(path) => {
-                let startup = self.scan.as_ref().and_then(|scan| scan.runnable.iter().position(|p| p.path == path));
+                let startup = self.configurations.all().iter().position(|one| one.project == path);
+                let starts = self.configurations.chosen().is_some_and(|one| one.project == path);
                 let first = item("Set as Startup Project", Rc::new(move |this, _, cx| {
-                    this.startup = startup.unwrap_or_default();
+                    this.configurations.choose(startup.unwrap_or_default());
                     cx.notify();
                 }));
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let mut items = vec![
-                    Some(first.disabled(startup.is_none()).checked(startup == Some(self.startup))),
+                    Some(first.disabled(startup.is_none()).checked(starts)),
                     Some(act(&format!("Edit {name}"), &path, |this, path, w, cx| this.open_file(&path, None, w, cx))),
                     None,
                     Some(act("Rename…", &path, Self::ask_rename)),
@@ -289,12 +290,7 @@ impl Workspace {
         match files::rename(from, name, &solution) {
             Ok(to) => {
                 self.moved(from, &to, window, cx);
-                let startup = self.scan.as_ref().and_then(|scan| scan.runnable.get(self.startup));
-                let startup = startup.map(|p| p.path.clone()).filter(|path| path.starts_with(from));
-                if let (Some(old), Some(scan)) = (startup, &mut self.scan) {
-                    // Found again by its path once the solution is read.
-                    scan.runnable[self.startup].path = moved(&old, from, &to).unwrap_or(old);
-                }
+                self.configurations.moved(|path| moved(path, from, &to));
                 self.set_status(format!("Renamed to {name}"), cx);
                 self.refresh(window, cx);
             }
@@ -553,7 +549,7 @@ impl Workspace {
         let (list, this, handle) = (templates.clone(), cx.entity().downgrade(), window.window_handle());
         // What the rest of the solution uses, so that projects can refer to each other.
         let usual = self.scan.as_ref().filter(|_| !fresh).and_then(|scan| {
-            let path = scan.runnable.get(self.startup).map(|project| &project.path);
+            let path = self.configurations.chosen().map(|one| &one.project);
             let at = scan.solution.projects.iter().position(|project| Some(&project.path) == path).unwrap_or(0);
             let name = scan.needs.get(at)?.frameworks.first()?;
             name.split('-').next().map(String::from) // without "-windows"

@@ -109,6 +109,13 @@ rename or delete what is there. The solution and the projects follow a rename. D
 recycle bin. New projects come from the templates that `dotnet new` knows; **New solution…** is in the
 main menu.
 
+### Running
+
+The list beside the run button has a configuration for each profile in `launchSettings.json`, or for
+each project that has none. **Edit Configurations…** in it changes their arguments, working directory,
+environment and framework, or makes your own. The program runs in a terminal, where it can ask you for
+input.
+
 ### Debugging
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition or a
@@ -148,7 +155,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 
 | Shortcut | |
 | --- | --- |
-| F5 | Debug the startup project, or go on after a stop |
+| F5 | Debug the chosen configuration, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |

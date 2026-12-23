@@ -32,6 +32,7 @@ use super::{
     views::{Found, View, thread_name},
 };
 use crate::{
+    configuration::Configuration,
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
     document, dotnet, icons, look, processes,
     settings::Settings,
@@ -59,7 +60,7 @@ pub(super) struct Debugger {
     pub paused: Paused,
     pub session: Option<Session>,
     /// What is being built to be debugged.
-    pub project: Option<PathBuf>,
+    pub starts: Option<Configuration>,
     /// When that started: what was saved since is not in the program.
     pub since: Option<SystemTime>,
     /// Test hosts that wait for the debugger while it is at another.
@@ -207,7 +208,7 @@ impl Debugger {
             marks: SharedMarks::default(),
             paused: Paused::default(),
             session: None,
-            project: None,
+            starts: None,
             since: None,
             hosts: VecDeque::new(),
             all_exceptions: false,
@@ -696,9 +697,8 @@ impl Workspace {
     }
 
     /// Starts a project that was just built.
-    pub(super) fn launch(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = project.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        self.debug_target(name, move || debug::target(&project).map(Target::Program), window, cx);
+    pub(super) fn launch(&mut self, starts: Configuration, window: &mut Window, cx: &mut Context<Self>) {
+        self.debug_target(starts.name.clone(), move || debug::target(&starts).map(Target::Program), window, cx);
     }
 
     /// Starts the debugger for what `find` returns, which may take a while.

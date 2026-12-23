@@ -30,6 +30,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Go to implementation, file structure | Yes | window, test, server |
 | Build, test | Through `dotnet`, as text output | window |
 | Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; one at a time | window, test |
+| Run configurations | One for each launch profile, and own ones with arguments, folder, environment and framework; for .NET projects only, not for several at once or for steps before the start | window, test |
 | Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |

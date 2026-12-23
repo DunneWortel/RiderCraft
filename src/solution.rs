@@ -7,6 +7,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 
+use crate::configuration::Profile;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub name: String,
@@ -92,6 +94,8 @@ pub struct Scan {
     /// What each project depends on, in the same order.
     pub needs: Vec<Needs>,
     pub runnable: Vec<Project>,
+    /// The ways to start each of those, in the same order.
+    pub profiles: Vec<Vec<Profile>>,
 }
 
 /// What a project file says the project depends on.
@@ -143,9 +147,10 @@ impl Scan {
     pub fn read(path: &Path) -> Result<Self> {
         let solution = Solution::open(path)?;
         let files = solution.projects.iter().map(|p| files(p.dir())).collect();
-        let runnable = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
+        let runnable: Vec<_> = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
+        let profiles = runnable.iter().map(|p| Profile::read(&p.path)).collect();
         let needs = solution.projects.iter().map(|p| Needs::read(&p.path)).collect();
-        Ok(Self { solution, files, needs, runnable })
+        Ok(Self { solution, files, needs, runnable, profiles })
     }
 }
 

@@ -169,12 +169,12 @@ fn file(name: &str) -> Option<PathBuf> {
     if cfg!(test) { None } else { Some(dirs::data_local_dir()?.join("RiderCraft").join(name)) }
 }
 
-fn read<T: DeserializeOwned>(name: &str) -> Option<T> {
+pub fn read<T: DeserializeOwned>(name: &str) -> Option<T> {
     let text = std::fs::read(file(name)?).ok()?;
     serde_json::from_slice(&text).inspect_err(|error| log::warn!("{name}: {error}")).ok()
 }
 
-fn write<T: Serialize>(name: &str, value: &T) {
+pub fn write<T: Serialize>(name: &str, value: &T) {
     let Some(path) = file(name) else { return };
     let text = serde_json::to_vec_pretty(value).expect("plain values");
     let done = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, text));

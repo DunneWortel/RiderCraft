@@ -33,6 +33,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::{
+    configuration::{Configuration, Configurations},
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
@@ -51,6 +52,7 @@ mod changes;
 mod code;
 mod commit;
 mod compare;
+mod configurations;
 mod debug;
 mod disk;
 mod files;
@@ -75,6 +77,7 @@ use attach::AttachToProcess;
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
+use configurations::{ConfigurationEditor, EditConfigurations};
 use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
 use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
@@ -297,7 +300,7 @@ impl Task {
 pub struct Workspace {
     focus: FocusHandle,
     scan: Option<Scan>,
-    startup: usize,
+    configurations: Configurations,
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
@@ -336,6 +339,7 @@ pub struct Workspace {
     notices: Notices,
     /// The settings, while they are open.
     preferences: WeakEntity<preferences::Preferences>,
+    editing_configurations: WeakEntity<ConfigurationEditor>,
     /// How many questions are open.
     asking: usize,
     stopped: bool,
@@ -361,7 +365,7 @@ impl Workspace {
         let mut this = Self {
             focus,
             scan: None,
-            startup: 0,
+            configurations: Configurations::default(),
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
             left: Some(Left::Explorer),
@@ -394,6 +398,7 @@ impl Workspace {
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
+            editing_configurations: WeakEntity::new_invalid(),
             asking: 0,
             stopped: false,
             status: SharedString::default(),
@@ -425,7 +430,7 @@ impl Workspace {
             let result = scan.await;
             this.update(cx, |this, cx| match result {
                 Ok(scan) => {
-                    this.startup = 0;
+                    this.configurations = Configurations::load(&scan);
                     this.usages = None;
                     this.find.clear();
                     this.tests = Tests::default();
@@ -498,9 +503,7 @@ impl Workspace {
                 if scan == *old || scan.solution.path != old.solution.path {
                     return;
                 }
-                let startup = old.runnable.get(this.startup).map(|p| p.path.clone());
-                this.startup =
-                    scan.runnable.iter().position(|p| Some(&p.path) == startup.as_ref()).unwrap_or(0);
+                this.configurations.follow(&scan);
                 if scan.solution != old.solution {
                     this.start_server(scan.solution.path.clone(), cx);
                 }
@@ -904,6 +907,11 @@ impl Workspace {
             return true;
         }
         let name = document.name();
+        // Projects and how they start are read from these.
+        let of_solution = ["csproj", "fsproj", "vbproj", "sln", "slnx", "props", "targets"]
+            .iter()
+            .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
+            || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
         let result = document.save(cx);
         let saved = matches!(result, Ok(true));
         let status = match result {
@@ -917,7 +925,9 @@ impl Workspace {
                 format!("Could not save {name}: {error}")
             }
         };
-        if saved {
+        if saved && of_solution {
+            self.refresh(window, cx);
+        } else if saved {
             self.reread_git(cx);
         }
         self.set_status(status, cx);
@@ -1152,7 +1162,7 @@ impl Workspace {
         if self.busy() {
             return self.set_status("A task is already running", cx);
         }
-        let Some(Scan { solution, runnable, .. }) = &self.scan else {
+        let Some(Scan { solution, .. }) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
         let (mut run, mut wait) = (None, None);
@@ -1168,10 +1178,16 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (command.args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug => match runnable.get(self.startup) {
-                Some(project) => {
-                    self.debugger.project = Some(project.path.clone());
-                    (vec!["build".to_string()], project.path.clone(), project.dir().to_path_buf())
+            Task::Run | Task::Debug => match self.configurations.chosen() {
+                Some(starts) => {
+                    let mut args = vec!["build".to_string()];
+                    if let Some(framework) = &starts.framework {
+                        args.extend(["--framework".to_string(), framework.clone()]);
+                    }
+                    let project = starts.project.clone();
+                    let dir = project.parent().unwrap_or(&project).to_path_buf();
+                    self.debugger.starts = Some(starts.clone());
+                    (args, project, dir)
                 }
                 None => return self.set_status("No project here can be run", cx),
             },
@@ -1280,9 +1296,9 @@ impl Workspace {
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
                 None if matches!(task, Task::Debug | Task::Run) && code == Some(0) && !self.stopped => {
-                    match self.debugger.project.take() {
-                        Some(project) if task == Task::Debug => self.launch(project, window, cx),
-                        Some(project) => self.run_program(project, window, cx),
+                    match self.debugger.starts.take() {
+                        Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
+                        Some(starts) => self.run_program(starts, window, cx),
                         None => {}
                     }
                 }
@@ -1744,6 +1760,7 @@ impl Render for Workspace {
             .bg(rgb(look::FRAME))
             .children(Settings::of(cx).tint.then(frame::glow))
             .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::edit_configurations))
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
