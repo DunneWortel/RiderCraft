@@ -1,7 +1,8 @@
 //! What was changed in an open file since the last commit: marks beside the
 //! code, and what was there before.
 
-use gpui_kit::component::input::Rope;
+use gpui_kit::StyledText;
+use gpui_kit::component::{highlighter::SyntaxHighlighter, input::Rope};
 
 use super::{compare::Source, *};
 use crate::git::{Change, Hunk, Kind};
@@ -181,7 +182,19 @@ impl Workspace {
                 )))
             });
         let code = (!old.is_empty()).then(|| {
-            let rows = old.lines().map(|line| div().h(px(20.)).child(SharedString::from(line.replace('\t', "    "))));
+            let old = old.replace('\t', "    ").replace('\r', "");
+            let mut syntax = SyntaxHighlighter::new(&document::language(&document.path));
+            syntax.update(None, &Rope::from(old.as_str()), None);
+            let styles = syntax.styles(&(0..old.len()), &*cx.theme().highlight_theme);
+            let mut start = 0;
+            let rows = old.split_terminator('\n').map(|line| {
+                let end = start + line.len();
+                let inside = styles.iter().filter(|(at, _)| at.start < end && at.end > start);
+                let inside = inside.map(|(at, style)| (at.start.max(start) - start..at.end.min(end) - start, *style));
+                let text = StyledText::new(line.to_string()).with_highlights(inside.collect::<Vec<_>>());
+                start = end + 1;
+                div().h(px(20.)).child(text)
+            });
             look::code(div(), cx)
                 .id("hunk-old")
                 .max_h(px(300.))

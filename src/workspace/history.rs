@@ -182,7 +182,7 @@ impl Workspace {
                         false => row.hover(|row| row.bg(cx.theme().list_hover)),
                     })
                     .when_some(of.as_ref(), |row, branch| {
-                        let icon = if branch.place == Place::Tag { icons::TAG } else { icons::BRANCH };
+                        let icon = vcs::icon(branch.place, branch.current);
                         row.pl(px(18.)).child(icon)
                     })
                     .when(current, |row| row.font_weight(FontWeight::SEMIBOLD))
@@ -292,10 +292,9 @@ impl Workspace {
         lanes: Option<Lanes>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let quiet = cx.theme().muted_foreground;
         let selected = self.log.selected.as_ref() == Some(&commit.id);
         let refs = commit.refs.iter().map(|(place, name, current)| {
-            let icon = if *place == Place::Tag { icons::TAG } else { icons::BRANCH };
+            let icon = vcs::icon(*place, *current);
             div()
                 .flex()
                 .flex_none()
@@ -325,8 +324,8 @@ impl Workspace {
             .children(lanes.map(graph))
             .child(div().flex_1().min_w_0().truncate().child(commit.subject.clone()))
             .children(refs)
-            .child(div().flex_none().w(px(130.)).truncate().text_color(quiet).child(commit.author.clone()))
-            .child(div().flex_none().w(px(120.)).truncate().text_color(quiet).child(when(commit.time)))
+            .child(div().flex_none().w(px(130.)).truncate().child(commit.author.clone()))
+            .child(div().flex_none().w(px(120.)).truncate().child(when(commit.time)))
             .on_click(cx.listener(move |this, _, _, cx| this.select_commit(clicked.clone(), cx)))
             .context_menu(move |menu: PopupMenu, _, _| {
                 let item = |label: &'static str, act: fn(&mut Self, Commit, &mut Window, &mut Context<Self>)| {

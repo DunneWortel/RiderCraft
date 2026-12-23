@@ -442,10 +442,7 @@ impl Workspace {
             })
             .child(icons::file(&change.path))
             .child(
-                div()
-                    .text_color(vcs::color(change.kind))
-                    .when(change.kind == Kind::Deleted, |name| name.line_through())
-                    .child(name),
+                div().text_color(vcs::color(change.kind)).child(name),
             )
             .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(folder))
             .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {

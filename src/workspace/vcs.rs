@@ -79,6 +79,14 @@ pub(super) fn color(kind: Kind) -> Rgba {
     })
 }
 
+pub(super) fn icon(place: Place, current: bool) -> icons::Glyph {
+    match place {
+        _ if current => icons::CURRENT,
+        Place::Tag => icons::LABEL,
+        _ => icons::BRANCH,
+    }
+}
+
 pub(super) fn count(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
@@ -598,7 +606,7 @@ impl Workspace {
             list.push(title.into_any_element());
             for branch in found.iter().take(LISTED) {
                 let chosen = self.vcs.chosen.as_ref() == Some(branch);
-                let icon = if place == Place::Tag { icons::TAG } else { icons::BRANCH };
+                let icon = icon(place, branch.current);
                 let to = branch.upstream.clone().map(|name| div().max_w(px(130.)).truncate().text_color(quiet).child(name));
                 let branch = Branch::clone(branch);
                 list.push(

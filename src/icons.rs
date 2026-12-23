@@ -56,6 +56,9 @@ glyphs! {
     COPY = 16. "own/copy",
     BRANCH = 16. "expui/general/vcs",
     TAG = 16. "expui/nodes/tag",
+    // In version control: a tag, and the branch that is checked out.
+    LABEL = 16. "own/tag",
+    CURRENT = 16. "own/current",
     FETCH = 16. "expui/vcs/fetch",
     UPDATE = 16. "expui/vcs/update",
     PUSH = 16. "expui/vcs/push",
@@ -182,11 +185,14 @@ pub fn load(path: &str) -> Option<String> {
 
 /// What stands for a file, by its name.
 pub fn file(path: &std::path::Path) -> Glyph {
-    let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    match &*extension {
+    // `.gitignore` is all name to the system.
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or_default();
+    match extension {
         "cs" | "csx" => CSHARP,
         "json" => JSON,
-        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "resx" | "slnx" => XML,
+        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "resx" => XML,
+        "sln" | "slnx" => SOLUTION,
         "txt" | "log" => TEXT,
         "md" => MARKDOWN,
         "config" | "editorconfig" | "gitignore" | "ini" | "toml" => CONFIG,

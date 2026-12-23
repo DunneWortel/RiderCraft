@@ -437,19 +437,19 @@ impl Render for Preferences {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
+                    .child(Button::new("accept").primary().small().label("OK").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.close_dialog(cx);
+                            this.save(window, cx);
+                        },
+                    )))
                     .child(
                         Button::new("cancel")
                             .outline()
                             .small()
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(Button::new("accept").primary().small().label("Save").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            window.close_dialog(cx);
-                            this.save(window, cx);
-                        },
-                    ))),
+                    ),
             )
     }
 }

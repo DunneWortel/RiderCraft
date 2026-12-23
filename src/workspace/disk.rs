@@ -109,7 +109,6 @@ fn list(dir: &Path) -> Listing {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name() != ".git")
         // `file_type` does not follow links, so nothing is listed inside itself.
         .map(|entry| (entry.path(), entry.file_type().is_ok_and(|kind| kind.is_dir())))
         .collect();

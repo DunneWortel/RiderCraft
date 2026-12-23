@@ -49,15 +49,15 @@ pub const ERROR: u32 = 0xdb5c5c;
 /// Text that does something when it is clicked.
 pub const LINK: u32 = 0x6b9bfa;
 /// Names of files, by what was done to them since the last commit.
-pub const MODIFIED: u32 = 0x70aeff;
-pub const ADDED: u32 = 0x73bd79;
-pub const DELETED: u32 = 0x6f737a;
-pub const CONFLICT: u32 = 0xde6a66;
-pub const UNVERSIONED: u32 = 0xde6a66;
+pub const MODIFIED: u32 = 0x6897bb;
+pub const ADDED: u32 = 0x629755;
+pub const DELETED: u32 = 0x6c6c6c;
+pub const CONFLICT: u32 = 0xd1675a;
+pub const UNVERSIONED: u32 = 0xd1675a;
 /// Marks beside the code, for the same.
-pub const MARK_MODIFIED: u32 = 0x375fad;
-pub const MARK_ADDED: u32 = 0x436946;
-pub const MARK_DELETED: u32 = 0x868a91;
+pub const MARK_MODIFIED: u32 = 0x293a5f;
+pub const MARK_ADDED: u32 = 0x2c4722;
+pub const MARK_DELETED: u32 = 0xbf3428;
 pub const WARNING: u32 = 0xd9b72b;
 /// On breakpoints that the debugger found code for.
 pub const CHECK: u32 = 0xdfe1e5;
@@ -255,11 +255,11 @@ pub fn apply(cx: &mut App) {
         colors.success = hsla(0x57955c);
         // Ticked boxes, and the one button that does what its dialog is for.
         for (color, to) in [
-            (&mut colors.primary, ACCENT),
+            (&mut colors.primary, 0x3574f0),
             (&mut colors.primary_foreground, 0xffffff),
-            (&mut colors.button_primary, ACCENT),
-            (&mut colors.button_primary_hover, 0x476bb3),
-            (&mut colors.button_primary_active, 0x3a5995),
+            (&mut colors.button_primary, 0x3871e1),
+            (&mut colors.button_primary_hover, 0x467ff2),
+            (&mut colors.button_primary_active, 0x2e5fc2),
             (&mut colors.button_primary_foreground, 0xffffff),
         ] {
             *color = hsla(to);

@@ -1360,6 +1360,9 @@ impl Workspace {
                     let arrow =
                         if entry.is_expanded() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
                     let quiet = cx.theme().muted_foreground;
+                    // What tools keep for themselves, and in Files where the solution is.
+                    let aside = files && [".git", ".idea", ".vs"].contains(&&*item.label);
+                    let root = (files && entry.depth() == 0).then(|| path.display().to_string());
                     let this = this.clone();
                     ListItem::new(ix)
                         .selected(selected)
@@ -1382,9 +1385,11 @@ impl Workspace {
                                 .child(icon)
                                 .child(
                                     div()
+                                        .when(aside, |name| name.text_color(quiet))
                                         .when_some(kinds.get(&path), |name, kind| name.text_color(vcs::color(*kind)))
                                         .child(item.label.clone()),
                                 )
+                                .children(root.map(|root| div().text_color(quiet).child(root)))
                                 .children(
                                     notes
                                         .get(&item.id)
