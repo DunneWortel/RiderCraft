@@ -258,11 +258,14 @@ impl Workspace {
         self.start_with(Task::Test, filter, window, cx);
     }
 
-    /// `task` says whether to debug them.
+    /// `task` says whether to debug or to cover them.
     pub(super) fn run_selected(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = &self.tests.selected else { return };
         let filter = testing::filter(self.tests.list.iter().filter(|t| key.holds(t)));
-        self.start_with(task, filter, window, cx);
+        match task {
+            Task::CoverTests => self.cover(task, filter, window, cx),
+            _ => self.start_with(task, filter, window, cx),
+        }
     }
 
     fn open_place(&mut self, place: &(PathBuf, u32), window: &mut Window, cx: &mut Context<Self>) {
@@ -281,7 +284,7 @@ impl Workspace {
         let idle = self.scan.is_some() && !self.busy();
         let counts = self.tests.counts();
         let summary = match self.job {
-            Some((Task::Test, _)) => "Running tests…".into(),
+            Some((Task::Test | Task::CoverTests, _)) => "Running tests…".into(),
             Some((Task::DebugTests, _)) => "Debugging tests…".into(),
             _ => counts.text(),
         };
@@ -314,6 +317,15 @@ impl Workspace {
             .child(
                 run("debug-selected", "Debug Selected", "Debug the selected test or class", self.tests.selected.is_some())
                     .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::DebugTests, w, cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(look::EDGE.rgb()))
+            .child(
+                run("cover-all", "Cover All", "Run all tests with coverage", true)
+                    .on_click(cx.listener(|this, _, w, cx| this.cover(Task::CoverTests, None, w, cx))),
+            )
+            .child(
+                run("cover-selected", "Cover Selected", "Run the selected test or class with coverage", self.tests.selected.is_some())
+                    .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::CoverTests, w, cx))),
             )
             .child(div().pl_2().text_sm().text_color(cx.theme().muted_foreground).child(summary))
     }

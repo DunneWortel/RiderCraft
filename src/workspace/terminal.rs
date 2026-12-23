@@ -64,7 +64,16 @@ pub(super) struct Running {
     pub view: Entity<Terminal>,
     pub live: bool,
     stopping: bool,
+    how: How,
     _events: Subscription,
+}
+
+/// How a program is run.
+#[derive(Clone)]
+pub(super) struct How {
+    pub task: Task,
+    /// Where it leaves what was measured.
+    pub report: Option<PathBuf>,
 }
 
 /// The shells on this computer, the usual one first.
@@ -298,8 +307,15 @@ impl Workspace {
 
     // The program that was run
 
-    /// Runs a project that was just built.
-    pub(super) fn run_program(&mut self, starts: Configuration, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs a project that was just built. `change` can start it in another way.
+    pub(super) fn run_program(
+        &mut self,
+        starts: Configuration,
+        how: How,
+        change: impl FnOnce(&mut Launch) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = starts.name.clone();
         self.set_status(format!("Starting {name}…"), cx);
         let find = cx.background_spawn(async move { debug::target(&starts) });
@@ -307,7 +323,10 @@ impl Workspace {
             let found = find.await;
             this.update_in(cx, |this, window, cx| {
                 this.starting = None;
-                let started = found.and_then(|launch| this.begin(&name, &launch, window, cx));
+                let started = found.and_then(|mut launch| {
+                    change(&mut launch);
+                    this.begin(&name, &launch, how, window, cx)
+                });
                 if let Err(error) = started {
                     this.set_status(format!("{name} did not start: {error:#}"), cx);
                 }
@@ -320,6 +339,7 @@ impl Workspace {
         &mut self,
         name: &str,
         launch: &Launch,
+        how: How,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -335,16 +355,24 @@ impl Workspace {
             },
             cx,
         )?;
-        self.watch_program(name.to_string().into(), view, window, cx);
+        self.watch_program(name.to_string().into(), view, how, window, cx);
         self.set_status(format!("Running {name}"), cx);
         Ok(())
     }
 
-    fn watch_program(&mut self, name: SharedString, view: Entity<Terminal>, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch_program(
+        &mut self,
+        name: SharedString,
+        view: Entity<Terminal>,
+        how: How,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let events = cx.subscribe_in(&view, window, |this, view, event, _, cx| {
             let Some(running) = this.running.as_mut().filter(|running| running.view == *view) else { return };
             if let Event::Ended(code) = event {
                 running.live = false;
+                let report = running.how.report.take();
                 let status = match running.stopping {
                     true => format!("{} was stopped", running.name),
                     false => format!("{} exited with code {code}", running.name),
@@ -352,6 +380,9 @@ impl Workspace {
                 let note = format!("Process finished with exit code {code}.");
                 view.update(cx, |view, cx| view.finish(&note, cx));
                 this.set_status(status, cx);
+                if let Some(file) = report {
+                    this.read_coverage(file, cx);
+                }
             }
         });
         // Whoever typed into the last one, or the debugged one, goes on here.
@@ -359,7 +390,7 @@ impl Workspace {
         if [old, self.debugger.console.as_ref()].into_iter().flatten().any(|old| old.read(cx).focus.is_focused(window)) {
             view.focus_handle(cx).focus(window, cx);
         }
-        self.running = Some(Running { name, view, live: true, stopping: false, _events: events });
+        self.running = Some(Running { name, view, live: true, stopping: false, how, _events: events });
         self.panel = Some(Panel::Run);
         cx.notify();
     }
@@ -379,9 +410,20 @@ impl Workspace {
         if std::mem::replace(&mut running.stopping, true) {
             return view.read(cx).end();
         }
-        view.update(cx, |view, _| view.interrupt());
+        // The tool that measures it would keep Ctrl+C to itself. It needs a
+        // moment to write what it found.
+        let patience = match running.how.report {
+            Some(_) => {
+                view.read(cx).end_inner();
+                PATIENCE * 10
+            }
+            None => {
+                view.update(cx, |view, _| view.interrupt());
+                PATIENCE
+            }
+        };
         cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(PATIENCE).await;
+            cx.background_executor().timer(patience).await;
             view.update(cx, |view, _| view.end());
         })
         .detach();
@@ -389,8 +431,9 @@ impl Workspace {
 
     /// Ends the program, then builds and runs it once more.
     fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.running.as_ref().map_or(Task::Run, |running| running.how.task);
         self.stop_job(cx);
-        self.start_when_idle(Task::Run, window, cx);
+        self.start_when_idle(task, window, cx);
     }
 
     /// The name of what was run, in the panel's header.

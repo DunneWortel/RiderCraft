@@ -257,6 +257,14 @@ impl Terminal {
         }
     }
 
+    /// Ends what the program started, and leaves the program itself.
+    pub fn end_inner(&self) {
+        if let Link::Program(pty) = &self.link {
+            let pty = pty.clone();
+            thread::spawn(move || pty.end_inner());
+        }
+    }
+
     /// Notes that nobody listens any more, and why.
     pub fn finish(&mut self, note: &str, cx: &mut Context<Self>) {
         self.link = Link::Nobody;

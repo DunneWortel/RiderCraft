@@ -14,7 +14,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow};
 use futures::channel::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     oneshot,
@@ -22,10 +22,13 @@ use futures::channel::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::dotnet;
+use crate::{dotnet, tools::Tool};
 
-const PACKAGE: &str = "roslyn-language-server";
-const VERSION: &str = "5.13.0-1.26514.10";
+const SERVER: Tool = Tool {
+    package: "roslyn-language-server",
+    version: "5.13.0-1.26514.10",
+    file: if cfg!(windows) { "roslyn-language-server.exe" } else { "roslyn-language-server" },
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -307,40 +310,12 @@ pub fn installed() -> Option<PathBuf> {
     if let Some(server) = std::env::var_os("RIDERCRAFT_CSHARP_SERVER") {
         return Some(server.into());
     }
-    let name = format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX);
-    find(&home()?.join(".store"), &name)
+    SERVER.installed()
 }
 
-/// Downloads the server from NuGet with `dotnet tool`. Takes a while.
+/// Downloads the server from NuGet. Takes a while.
 pub fn install() -> Result<PathBuf> {
-    let home = home().context("no folder for application data")?;
-    std::fs::create_dir_all(&home)?;
-    let mut command = Command::new("dotnet");
-    command
-        .args(["tool", "install", PACKAGE, "--version", VERSION, "--tool-path"])
-        .arg(&home)
-        .current_dir(&home)
-        .env("DOTNET_CLI_UI_LANGUAGE", "en")
-        .stdin(Stdio::null());
-    let done = dotnet::hidden(&mut command).output().context("starting dotnet")?;
-    if !done.status.success() {
-        let text = [done.stderr, done.stdout].concat();
-        let text = String::from_utf8_lossy(&text);
-        bail!("{}", text.lines().find(|l| !l.trim().is_empty()).unwrap_or("dotnet tool failed"));
-    }
-    let server = installed();
-    ensure!(server.is_some(), "the installed package holds no server for this system");
-    Ok(server.unwrap())
-}
-
-fn home() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("RiderCraft").join(PACKAGE).join(VERSION))
-}
-
-fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
-    let here = entries.iter().find(|p| p.is_file() && p.file_name().is_some_and(|n| n == name));
-    here.cloned().or_else(|| entries.iter().filter(|p| p.is_dir()).find_map(|p| find(p, name)))
+    SERVER.install()
 }
 
 #[cfg(test)]

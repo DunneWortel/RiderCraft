@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod configuration;
+mod coverage;
 mod csharp;
 mod debug;
 mod document;
@@ -21,6 +22,7 @@ mod solution;
 mod symbols;
 mod terminal;
 mod testing;
+mod tools;
 mod workspace;
 
 use std::path::PathBuf;

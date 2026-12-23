@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{Document, Task, Workspace, breakpoints, code::Place, frame};
-use crate::{csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -37,6 +37,8 @@ const USAGES_TEXT: f32 = 10.5;
 const MAX_COUNTED: usize = 200;
 /// The counts of problems stand above the scrollbar.
 const TALLY: f32 = 26.;
+/// How wide the marks are that say what was covered.
+const COVER: f32 = 4.;
 /// How many empty rows can be seen below the last.
 const BEYOND: usize = 6;
 
@@ -44,6 +46,8 @@ const BEYOND: usize = 6;
 #[derive(Default)]
 pub(super) struct Page {
     found: RefCell<Found>,
+    /// The rows with code that was measured.
+    covered: RefCell<Vec<(usize, State)>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -66,11 +70,20 @@ impl SpacerProvider for Page {
 }
 
 impl Page {
+    pub fn cover(&self, rows: Vec<(usize, State)>) {
+        *self.covered.borrow_mut() = rows;
+    }
+
+    pub fn covered(&self) -> Vec<(usize, State)> {
+        self.covered.borrow().clone()
+    }
+
     /// Keeps what is known with its lines.
     pub fn follow(&self, edit: &InputEdit, text: &Rope) {
         let mut found = self.found.borrow_mut();
         let old = std::mem::take(&mut *found);
         let moved = |row| breakpoints::moved(row, edit, text);
+        self.covered.borrow_mut().retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
         found.used = old.used.into_iter().filter_map(|(row, used)| Some((moved(row)?, used))).collect();
         found.entry = old.entry.and_then(moved);
         let ends = |rows: Range<usize>| Some(moved(rows.start)?..moved(rows.end - 1)? + 1);
@@ -384,6 +397,7 @@ impl Workspace {
         let hunks = if settings.changes { document.hunks.clone() } else { Rc::default() };
         let (editor, page) = (document.editor.clone(), document.page.clone());
         let inter = font(cx.theme().font_family.clone());
+        let covers = !self.coverage.hidden;
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let app: &App = cx;
             let state = editor.read(app);
@@ -393,6 +407,7 @@ impl Workspace {
                 return;
             };
             let found = page.found.borrow();
+            let covered = page.covered.borrow();
             let unused = BTreeMap::new();
             let used = if settings.usages { &found.used } else { &unused };
             // Every character of the code font is this wide.
@@ -473,6 +488,16 @@ impl Workspace {
                     if *bound {
                         stamp(window, at, 14., look::BREAKPOINT_CHECK, look::CHECK, app);
                     }
+                }
+                for (row, state_of) in covered.iter().filter(|(row, _)| covers && rows.contains(row)) {
+                    let Some(bounds) = state.row_bounds(*row) else { continue };
+                    let color = match state_of {
+                        State::Covered => look::COVERED,
+                        State::Partly => look::PARTLY_COVERED,
+                        State::Uncovered => look::UNCOVERED,
+                    };
+                    let bar = Bounds::from_corners(point(left, bounds.top()), point(left + px(COVER), bounds.bottom()));
+                    window.paint_quad(fill(bar, color.rgb()));
                 }
                 if let Some(y) = at.and_then(middle) {
                     let icon = icons::STATEMENT.path();

@@ -251,7 +251,7 @@ two</Message><StackTrace>   at N.C.Many() in C:\\a b\\C.cs:line 4&#xD;
         std::fs::write(dir.join("C.cs"), code).unwrap();
         let run = |filter| {
             let command = command(&project, filter);
-            let (_job, events) = Job::start(&command.args, &project, &dir, None).unwrap();
+            let (_job, events) = Job::start(&command.args, &project, &dir, &[]).unwrap();
             let lines: Vec<Event> = futures::executor::block_on_stream(events).collect();
             let folder = command.results.unwrap();
             let mut found = collect(&folder).unwrap();

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{ClipboardItem, Focusable as _, Modifiers, MouseButton, point, px};
 
 use super::*;
-use crate::{debug::Event, terminal::Terminal, workspace::Task};
+use crate::{debug::Event, terminal::Terminal, workspace::{How, Task}};
 
 /// What was typed for the program since the last time.
 fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
@@ -141,7 +141,7 @@ fn a_program_runs_and_is_stopped(cx: &mut TestAppContext) {
         debug::Launch { program, args: vec![flag.into(), script.into()], dir: sample.0.clone(), ..Default::default() }
     };
     let begin = |script: &str, cx: &mut VisualTestContext| {
-        this.update_in(cx, |this, window, cx| this.begin("App", &launch(script), window, cx)).unwrap();
+        this.update_in(cx, |this, window, cx| this.begin("App", &launch(script), How { task: Task::Run, report: None }, window, cx)).unwrap();
         this.read_with(cx, |this, _| {
             assert!(this.busy() && this.panel == Some(Panel::Run));
             this.running.as_ref().unwrap().view.clone()

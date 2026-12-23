@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod configurations;
+mod coverage;
 mod files;
 mod git;
 mod packages;

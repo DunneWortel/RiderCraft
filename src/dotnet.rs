@@ -43,12 +43,12 @@ pub struct Job {
 }
 
 impl Job {
-    /// `switch` is an environment variable to turn on.
+    /// `switches` are environment variables to turn on.
     pub fn start(
         args: &[impl AsRef<OsStr>],
         target: &Path,
         dir: &Path,
-        switch: Option<&str>,
+        switches: &[&str],
     ) -> Result<(Self, UnboundedReceiver<Event>)> {
         let mut command = Command::new("dotnet");
         command
@@ -57,7 +57,7 @@ impl Job {
             .current_dir(dir)
             .env("DOTNET_CLI_UI_LANGUAGE", "en")
             .env("DOTNET_NOLOGO", "1")
-            .envs(switch.map(|name| (name, "1")))
+            .envs(switches.iter().map(|name| (name, "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

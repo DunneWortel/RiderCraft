@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
@@ -56,6 +56,7 @@ mod code;
 mod commit;
 mod compare;
 mod configurations;
+mod coverage;
 mod debug;
 mod disk;
 mod files;
@@ -98,12 +99,13 @@ use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
 pub use keymap::bind as bind_keys;
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
 use page::Page;
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
-use terminal::{Running, Shells, ShowTerminal};
+use terminal::{How, Running, Shells, ShowTerminal};
 use testing::{TestRun, Tests};
 use vcs::Vcs;
 use views::View;
@@ -208,6 +210,7 @@ enum Panel {
     Run,
     /// Shells.
     Terminal,
+    Coverage,
 }
 
 /// What stands left of the code.
@@ -226,13 +229,16 @@ enum Task {
     Test,
     /// Tests whose hosts wait for the debugger.
     DebugTests,
+    /// The build before a run that is measured, and tests that are.
+    Cover,
+    CoverTests,
 }
 
 impl Task {
     fn label(self) -> &'static str {
         match self {
-            Task::Build | Task::Debug | Task::Run => "Build",
-            Task::Test | Task::DebugTests => "Test",
+            Task::Build | Task::Debug | Task::Run | Task::Cover => "Build",
+            Task::Test | Task::DebugTests | Task::CoverTests => "Test",
         }
     }
 }
@@ -273,6 +279,7 @@ pub struct Workspace {
     usages: Option<Rc<Usages>>,
     find: Find,
     tests: Tests,
+    coverage: Coverage,
     debugger: Debugger,
     shells: Shells,
     running: Option<Running>,
@@ -338,6 +345,7 @@ impl Workspace {
             usages: None,
             find: Find::new(window, cx),
             tests: Tests::default(),
+            coverage: Coverage::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
             running: None,
@@ -384,6 +392,7 @@ impl Workspace {
                     this.find.clear();
                     this.packages.clear();
                     this.tests = Tests::default();
+                    this.clear_coverage(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
@@ -809,6 +818,7 @@ impl Workspace {
         });
         let mut events = vec![changes, typed, moved];
         let page = Rc::<Page>::default();
+        let marked = self.open_at(path).map(|index| self.documents[index].page.covered());
         let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
             events.push(edits);
             editor.update(cx, page::stops)
@@ -843,6 +853,10 @@ impl Workspace {
         });
         self.active += comparing as usize;
         let index = self.documents.len() - 1;
+        match marked {
+            Some(rows) => self.documents[index].page.cover(rows),
+            None => self.mark_coverage(index),
+        }
         self.connect(index, cx);
         self.show_stops(&self.documents[index], cx);
         self.read_bases(cx);
@@ -894,6 +908,7 @@ impl Workspace {
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
+        self.mark_coverage(index);
         let document = &self.documents[index];
         if let Some(buffer) = &document.buffer {
             buffer.saved(document.editor.read(cx).text());
@@ -1181,20 +1196,32 @@ impl Workspace {
         let Some(Scan { solution, .. }) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
-        let (mut run, mut wait) = (None, None);
+        let (mut run, mut switches) = (None, Vec::new());
+        let mut covers = None;
         let (args, target, dir) = match task {
             Task::Build => {
                 (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Test | Task::DebugTests => {
+            Task::Test | Task::DebugTests | Task::CoverTests => {
                 let some = filter.is_some();
                 let command = crate::testing::command(&solution.path, filter);
-                wait = (task == Task::DebugTests).then_some(command.wait);
+                let mut args = command.args;
+                match task {
+                    Task::DebugTests => switches.push(command.wait),
+                    Task::CoverTests => {
+                        let Some(tool) = crate::coverage::installed() else { return };
+                        let report = crate::coverage::place();
+                        args = [crate::coverage::args(&tool, &report), vec!["dotnet".to_string()], args].concat();
+                        switches.extend(crate::coverage::SWITCHES);
+                        covers = Some(report);
+                    }
+                    _ => {}
+                }
                 let owner = solution.path.clone();
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
-                (command.args, solution.path.clone(), solution.dir().to_path_buf())
+                (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug => match self.configurations.chosen() {
+            Task::Run | Task::Debug | Task::Cover => match self.configurations.chosen() {
                 Some(starts) => {
                     let mut args = vec!["build".to_string()];
                     if let Some(framework) = &starts.framework {
@@ -1211,10 +1238,13 @@ impl Workspace {
         if !self.save_dirty(window, cx) {
             return;
         }
+        if matches!(task, Task::Cover | Task::CoverTests) {
+            self.coverage.began = Some(SystemTime::now());
+        }
         if task == Task::Debug {
             self.debugger.since = Some(std::time::SystemTime::now());
         }
-        let (job, mut events) = match Job::start(&args, &target, &dir, wait) {
+        let (job, mut events) = match Job::start(&args, &target, &dir, &switches) {
             Ok(started) => started,
             Err(error) => return self.set_status(format!("{error:#}"), cx),
         };
@@ -1224,14 +1254,14 @@ impl Workspace {
         let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
         self.checked.retain(|path, _| open.contains(path));
         self.list_problems();
-        if !(task == Task::Test && self.panel == Some(Panel::Tests)) {
+        if !(matches!(task, Task::Test | Task::CoverTests) && self.panel == Some(Panel::Tests)) {
             if Settings::of(cx).show_output {
                 self.panel = Some(Panel::Output);
             }
         }
         self.job = Some((task, job));
         self.debugger.hosts.clear();
-        if wait.is_some() && run.is_none() {
+        if task == Task::DebugTests && run.is_none() {
             self.look_for_hosts(window, cx);
         }
         self.stopped = false;
@@ -1246,7 +1276,7 @@ impl Workspace {
                     batch.push(event);
                 }
                 let received = this.update_in(cx, |this, window, cx| {
-                    this.receive(task, &mut run, batch, window, cx)
+                    this.receive(task, &mut run, &mut covers, batch, window, cx)
                 });
                 if received.is_err() {
                     break;
@@ -1260,6 +1290,7 @@ impl Workspace {
         &mut self,
         task: Task,
         run: &mut Option<TestRun>,
+        covers: &mut Option<PathBuf>,
         batch: Vec<Event>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1309,12 +1340,21 @@ impl Workspace {
             if Settings::of(cx).show_problems && self.problems.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
+            // Tests that did not come to run leave nothing.
+            if let Some(file) = covers.take().filter(|file| file.exists()) {
+                if self.stopped {
+                    let _ = std::fs::remove_file(file);
+                } else {
+                    self.read_coverage(file, cx);
+                }
+            }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if matches!(task, Task::Debug | Task::Run) && code == Some(0) && !self.stopped => {
+                None if matches!(task, Task::Debug | Task::Run | Task::Cover) && code == Some(0) && !self.stopped => {
                     match self.debugger.starts.take() {
                         Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
-                        Some(starts) => self.run_program(starts, window, cx),
+                        Some(starts) if task == Task::Cover => self.run_covered(starts, window, cx),
+                        Some(starts) => self.run_program(starts, How { task, report: None }, |_| {}, window, cx),
                         None => {}
                     }
                 }
@@ -1497,11 +1537,14 @@ impl Workspace {
             Panel::Packages => "NuGet",
             Panel::Run => "Run",
             Panel::Terminal => "Terminal",
+            Panel::Coverage => "Coverage",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal => self.render_output(),
+            Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage => {
+                self.render_output()
+            },
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1594,6 +1637,7 @@ impl Workspace {
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
+            .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
@@ -1604,6 +1648,7 @@ impl Workspace {
                     .map(|row| match shown == Panel::Debug && self.debugger.view != View::Frames {
                         _ if shown == Panel::Run => row.child(self.render_run(cx)),
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
+                        _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
                         true => row.child(self.render_view(cx)),
@@ -1696,6 +1741,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::show_log))
             .on_action(cx.listener(Self::show_packages))
+            .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
+            .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
+            .on_action(cx.listener(Self::toggle_coverage))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::update_project))

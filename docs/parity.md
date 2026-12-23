@@ -51,6 +51,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | NuGet | Search, install, update and remove, for a project or all; vulnerable and deprecated ones are marked; no settings for package sources, no cache view | window, test |
 | Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | window, test |
 | Themes, key maps | Dark, light or as the system; every command's keys can be changed, but there are no ready-made key maps to choose from | window, test |
+| Code coverage | Of a run or of tests, by project, type and method, with marks beside the code; measured with Microsoft's `dotnet-coverage`, downloaded after asking; no merging of runs, no filters | window, test |
 | Plugins | Not planned | |
 
 | Platform | State |

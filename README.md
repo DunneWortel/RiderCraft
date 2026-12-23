@@ -139,6 +139,10 @@ Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current fra
 Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
 that RiderCraft attached to lets it run on.
 
+**Run with Coverage**, and Cover All and Cover Selected in the Tests panel, say how much of the code
+ran: by project, type and method in the Coverage panel, and by colour beside the lines. It is measured
+with Microsoft's `dotnet-coverage`, which RiderCraft offers to download the first time.
+
 ### Version control
 
 Version control is git, through the `git` command. The button with the branch in the title bar has

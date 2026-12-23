@@ -292,7 +292,10 @@ impl Workspace {
             .child(
                 div().ml(px(7.)).flex().items_center().gap(px(6.)).child(go).child(debug).children(stop).child(
                     tool("run-more", icons::MORE, 28., "More", loaded).dropdown_menu(move |menu, _, _| {
-                        menu.menu("Attach to process…", Box::new(AttachToProcess))
+                        menu.menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
+                            .menu_with_disabled("Run all tests with coverage", Box::new(CoverTests), !idle)
+                            .separator()
+                            .menu("Attach to process…", Box::new(AttachToProcess))
                             .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                     }),
                 ),
@@ -340,6 +343,9 @@ impl Workspace {
                 cx,
             ))
             .child(self.toggle("toggle-packages", icons::PACKAGES_WINDOW, "NuGet".into(), Panel::Packages, cx))
+            .children((self.panel == Some(Panel::Coverage) || !self.coverage.rows.is_empty()).then(|| {
+                self.toggle("toggle-coverage", icons::COVERAGE_WINDOW, "Coverage".into(), Panel::Coverage, cx)
+            }))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems".into(), Panel::Problems, cx))
             .child(self.toggle("toggle-git", icons::GIT_WINDOW, keymap::tip("Git", &ShowLog, cx), Panel::Git, cx))
     }

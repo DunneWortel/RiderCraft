@@ -97,6 +97,13 @@ impl Pty {
             self.system.end();
         }
     }
+
+    /// Ends what the program started, and leaves the program itself.
+    pub fn end_inner(&self) {
+        if self.try_wait().is_none() {
+            self.system.end_inner();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -120,8 +127,8 @@ mod system {
 
     use anyhow::{Context as _, Result, ensure};
     use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
-        System::{Console::*, Threading::*},
+        Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        System::{Console::*, Diagnostics::ToolHelp::*, Threading::*},
     };
 
     use super::{Size, Start};
@@ -320,13 +327,43 @@ mod system {
         }
 
         pub fn end(&self) {
-            let mut command = Command::new("taskkill");
-            command.args(["/T", "/F", "/PID", &self.id.to_string()]).creation_flags(CREATE_NO_WINDOW);
-            command.stdin(Stdio::null());
-            if !command.output().is_ok_and(|done| done.status.success()) {
+            if !end_tree(self.id) {
                 unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
             }
         }
+
+        pub fn end_inner(&self) {
+            for id in children(self.id) {
+                end_tree(id);
+            }
+        }
+    }
+
+    fn end_tree(id: u32) -> bool {
+        let mut command = Command::new("taskkill");
+        command.args(["/T", "/F", "/PID", &id.to_string()]).creation_flags(CREATE_NO_WINDOW);
+        command.stdin(Stdio::null()).output().is_ok_and(|done| done.status.success())
+    }
+
+    fn children(id: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return found;
+            }
+            let list = OwnedHandle::from_raw_handle(list);
+            let mut entry: PROCESSENTRY32W = zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(list.as_raw_handle(), &mut entry);
+            while more != 0 {
+                if entry.th32ParentProcessID == id {
+                    found.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(list.as_raw_handle(), &mut entry);
+            }
+        }
+        found
     }
 }
 
@@ -447,6 +484,10 @@ mod system {
 
         pub fn end(&self) {
             unsafe { libc::kill(-(self.id as i32), libc::SIGKILL) };
+        }
+
+        pub fn end_inner(&self) {
+            let _ = Command::new("pkill").args(["-KILL", "-P", &self.id.to_string()]).status();
         }
     }
 }

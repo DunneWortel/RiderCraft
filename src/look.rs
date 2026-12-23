@@ -93,6 +93,10 @@ pub const UNVERSIONED: Shade = Shade(0xd1675a, 0xb23247);
 pub const MARK_MODIFIED: Shade = Shade(0x293a5f, 0x88adf7);
 pub const MARK_ADDED: Shade = Shade(0x2c4722, 0x7fc784);
 pub const MARK_DELETED: Shade = Shade(0xbf3428, 0x767a8a);
+/// Beside lines whose code ran, ran in part, or did not run.
+pub const COVERED: Shade = Shade(0x4a8a52, 0x62b543);
+pub const PARTLY_COVERED: Shade = Shade(0xc29a3a, 0xf0b81f);
+pub const UNCOVERED: Shade = Shade(0xb3474b, 0xe8686b);
 pub const WARNING: Shade = Shade(0xd9b72b, 0xe0a100);
 /// On breakpoints that the debugger found code for.
 pub const CHECK: Shade = Shade(0xdfe1e5, 0xffffff);
