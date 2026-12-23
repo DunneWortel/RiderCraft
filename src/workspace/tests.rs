@@ -25,6 +25,7 @@ mod coverage;
 mod files;
 mod git;
 mod packages;
+mod plugins;
 mod profiler;
 mod settings;
 mod snippets;

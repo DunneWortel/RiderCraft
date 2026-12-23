@@ -1,10 +1,10 @@
 //! Which keys do what, and the page of the settings that changes them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui_kit::component::{kbd::Kbd, scroll::ScrollableElement as _};
 
-use super::*;
+use super::{plugins::RunPluginCommand, *};
 
 /// Where the keys of a command work.
 #[derive(Clone, Copy, PartialEq)]
@@ -46,17 +46,27 @@ struct Command {
     place: Place,
     action: Box<dyn Action>,
     /// As it comes. `secondary` is Cmd on macOS and Ctrl elsewhere.
-    keys: &'static [&'static str],
+    keys: Vec<String>,
+    /// How a plugin calls it, and the name of that plugin.
+    brought: Option<(String, String)>,
 }
 
 impl Command {
     /// What it is called in the settings file.
-    fn id(&self) -> &'static str {
+    fn id(&self) -> String {
         id(&*self.action)
     }
 
+    fn name(&self) -> String {
+        self.brought.as_ref().map_or_else(|| words(&self.id()), |(title, _)| title.clone())
+    }
+
+    fn from(&self) -> SharedString {
+        self.brought.as_ref().map_or(self.place.name().into(), |(_, plugin)| plugin.clone().into())
+    }
+
     fn keys(&self, own: &Own, cx: &App) -> Vec<String> {
-        match own.get(self.id()) {
+        match own.get(&self.id()) {
             Some(keys) => keys.iter().filter_map(|keys| normal(keys, cx)).collect(),
             None => self.came(cx),
         }
@@ -70,15 +80,37 @@ impl Command {
 /// The keys of the commands that do not have those they came with.
 type Own = BTreeMap<String, Vec<String>>;
 
-fn id(action: &dyn Action) -> &'static str {
+fn id(action: &dyn Action) -> String {
+    if let Some(run) = action.as_any().downcast_ref::<RunPluginCommand>() {
+        return format!("{}/{}", run.plugin, run.command);
+    }
     let name = action.name();
-    name.rsplit("::").next().unwrap_or(name)
+    name.rsplit("::").next().unwrap_or(name).to_string()
+}
+
+/// Every command, those of plugins last.
+fn all(cx: &App) -> Vec<Command> {
+    let mut all = commands();
+    let own = &Settings::of(cx).keys;
+    let mut taken: HashSet<_> = all.iter().flat_map(|command| command.keys(own, cx)).collect();
+    for (plugin, command) in plugins::on(cx).flat_map(|p| p.commands.iter().map(move |c| (p, c))) {
+        // A plugin takes no keys away from another command.
+        let free = |keys: &&String| normal(keys, cx).is_some_and(|keys| taken.insert(keys));
+        all.push(Command {
+            place: Place::Anywhere,
+            action: Box::new(RunPluginCommand { plugin: plugin.id.clone(), command: command.id.clone() }),
+            keys: command.keys.iter().filter(free).cloned().collect(),
+            brought: Some((command.title.clone(), plugin.name.clone())),
+        });
+    }
+    all
 }
 
 fn commands() -> Vec<Command> {
     use Place::*;
     fn row<A: Action>(place: Place, action: A, keys: &'static [&'static str]) -> Command {
-        Command { place, action: Box::new(action), keys }
+        let keys = keys.iter().map(|keys| keys.to_string()).collect();
+        Command { place, action: Box::new(action), keys, brought: None }
     }
     vec![
         row(Anywhere, NewSolution, &[]),
@@ -190,7 +222,7 @@ fn shown(keys: &str, cx: &App) -> String {
 /// What was bound besides the commands, and what these have.
 struct Bound {
     others: Vec<KeyBinding>,
-    shown: HashMap<&'static str, SharedString>,
+    shown: HashMap<String, SharedString>,
 }
 
 impl Global for Bound {}
@@ -203,13 +235,13 @@ pub fn bind(cx: &mut App) {
     };
     let own = Settings::of(cx).keys.clone();
     let (mut bindings, mut first) = (Vec::new(), HashMap::new());
-    for command in commands() {
+    for command in all(cx) {
         let keys = command.keys(&own, cx);
         if let Some(keys) = keys.first() {
             first.insert(command.id(), shown(keys, cx).into());
         }
         // Chosen keys also count where a field would use them for itself.
-        let fields = command.place == Place::Anywhere && own.contains_key(command.id());
+        let fields = command.place == Place::Anywhere && own.contains_key(&command.id());
         let places = [command.place.context()].into_iter().chain(fields.then_some(Some("Input")));
         for place in places {
             let place = place.map(|place| Rc::new(KeyBindingContextPredicate::parse(place).expect("valid context")));
@@ -227,7 +259,7 @@ pub fn bind(cx: &mut App) {
 
 /// The keys of a command, if it has some.
 pub(super) fn keys_of(action: &dyn Action, cx: &App) -> Option<SharedString> {
-    cx.try_global::<Bound>()?.shown.get(id(action)).cloned()
+    cx.try_global::<Bound>()?.shown.get(&id(action)).cloned()
 }
 
 /// A name with the keys that do the same, for a tooltip.
@@ -270,8 +302,8 @@ pub(super) struct KeymapEditor {
 }
 
 impl KeymapEditor {
-    pub fn new(own: &Own) -> Self {
-        Self { commands: commands(), own: own.clone(), query: String::new(), recording: None, note: None }
+    pub fn new(own: &Own, cx: &App) -> Self {
+        Self { commands: all(cx), own: own.clone(), query: String::new(), recording: None, note: None }
     }
 
     pub fn own(&self) -> Own {
@@ -294,16 +326,17 @@ impl KeymapEditor {
     }
 
     fn matches(&self, command: &Command, query: &str, cx: &App) -> bool {
-        words(command.id()).to_lowercase().contains(query)
+        command.name().to_lowercase().contains(query)
+            || command.from().to_lowercase().contains(query)
             || command.keys(&self.own, cx).iter().any(|keys| shown(keys, cx).to_lowercase().contains(query))
     }
 
     fn put(&mut self, at: usize, keys: Vec<String>, cx: &App) {
         let command = &self.commands[at];
         if keys == command.came(cx) {
-            self.own.remove(command.id());
+            self.own.remove(&command.id());
         } else {
-            self.own.insert(command.id().to_string(), keys);
+            self.own.insert(command.id(), keys);
         }
     }
 
@@ -368,7 +401,7 @@ impl KeymapEditor {
             let command = &self.commands[other];
             let mut keys = command.keys(&self.own, cx);
             if other != at && command.place.meets(place) && keys.contains(pressed) {
-                losers.push(words(command.id()));
+                losers.push(command.name());
                 keys.retain(|keys| keys != pressed);
                 self.put(other, keys, cx);
             }
@@ -385,7 +418,7 @@ impl KeymapEditor {
     }
 
     fn restore(&mut self, at: usize, cx: &mut Context<Self>) {
-        self.own.remove(self.commands[at].id());
+        self.own.remove(&self.commands[at].id());
         self.leave(cx);
         let taken = self.commands[at].came(cx).iter().filter_map(|keys| self.take(at, keys, cx)).last();
         self.note = taken;
@@ -412,8 +445,8 @@ impl KeymapEditor {
         let command = &self.commands[at];
         let quiet = cx.theme().muted_foreground;
         let line = div().flex().items_center().gap(px(6.)).min_h(px(26.));
-        let name = div().w(px(210.)).flex_none().child(SharedString::from(words(command.id())));
-        let place = div().w(px(100.)).flex_none().text_xs().text_color(quiet).child(command.place.name());
+        let name = div().w(px(210.)).flex_none().child(SharedString::from(command.name()));
+        let place = div().w(px(100.)).flex_none().truncate().text_xs().text_color(quiet).child(command.from());
         let line = line.child(name).child(place);
         if let Some(recording) = self.recording.as_ref().filter(|recording| recording.command == at) {
             let pressed = recording.strokes.iter().map(Kbd::format).collect::<Vec<_>>().join(", ");
@@ -455,7 +488,7 @@ impl KeymapEditor {
         let keys = keys.collect::<Vec<_>>();
         let add = frame::tool(("add-keys", at), icons::ADD, 22., "Add keys", true)
             .on_click(cx.listener(move |this, _, window, cx| this.record(at, window, cx)));
-        let restore = self.own.contains_key(command.id()).then(|| {
+        let restore = self.own.contains_key(&command.id()).then(|| {
             Button::new(("restore-keys", at))
                 .ghost()
                 .xsmall()

@@ -1,7 +1,7 @@
 //! What the user can choose, kept in a file between runs.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +19,7 @@ pub enum Group {
     Git,
     Files,
     Server,
+    Plugins,
 }
 
 impl Group {
@@ -29,6 +30,7 @@ impl Group {
             Self::Git => "Version control",
             Self::Files => "Files",
             Self::Server => "C# support",
+            Self::Plugins => "Plugins",
         }
     }
 }
@@ -102,6 +104,8 @@ pub struct Settings {
     pub snippets: Vec<Snippet>,
     /// The keys of commands that do not have those they came with.
     pub keys: BTreeMap<String, Vec<String>>,
+    /// The ids of the plugins that are turned on.
+    pub plugins: BTreeSet<String>,
     pub balloons: bool,
     pub appears: BTreeMap<Group, Appears>,
 }
@@ -132,6 +136,7 @@ impl Default for Settings {
             show_problems: true,
             snippets: Vec::new(),
             keys: BTreeMap::new(),
+            plugins: BTreeSet::new(),
             balloons: true,
             appears: BTreeMap::new(),
         }

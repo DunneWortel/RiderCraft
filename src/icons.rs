@@ -47,6 +47,7 @@ glyphs! {
     TESTS_WINDOW = 20. "own/tests",
     PACKAGES_WINDOW = 20. "own/packages",
     COVERAGE_WINDOW = 20. "expui/toolwindows/coverage@20x20",
+    PLUGINS_WINDOW = 20. "own/plugins",
     PROFILER_WINDOW = 20. "expui/toolwindows/profiler@20x20",
     COVER = 16. "expui/run/runWithCoverage",
     PROFILE = 16. "expui/run/profile",

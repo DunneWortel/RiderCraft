@@ -171,6 +171,16 @@ can turn this off.
 
 Undo takes a rename back only in open files, and nothing warns about a new name that is already taken.
 
+### Plugins
+
+A plugin is a folder with a `plugin.json` and, mostly, a program in any language. It can add commands,
+live templates and lists of places, and change text. **Settings | Plugins** installs one from a folder.
+It does nothing until you turn it on there: its program can do on your computer whatever you can.
+
+[docs/plugins.md](docs/plugins.md) says how to write one, and
+[examples/plugins/todo](examples/plugins/todo) lists the TODO comments of a solution. Plugins made for
+Rider do not work.
+
 ## Shortcuts
 
 <details>
@@ -213,8 +223,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 
 ## Status
 
-RiderCraft is early work in progress. Plugins are missing, and so are parts of
-git such as stash and blame.
+RiderCraft is early work in progress. Parts of git such as stash and blame are missing.
 
 | Platform | State |
 | --- | --- |
@@ -235,6 +244,7 @@ cargo run --example gpu            # shows which GPU and driver are in use
 | `src/` | The IDE |
 | `debugger/` | The .NET debugger, a program of its own on ICorDebug |
 | `vendor/` | Patched gpui crates, for Vulkan on Windows and the look of text: [vendor/README.md](vendor/README.md) |
+| `examples/plugins/` | A plugin to start from |
 | `scripts/` | Tools that drive the window and compare pictures of it with Rider |
 
 ## License and credits

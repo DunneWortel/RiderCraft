@@ -157,12 +157,13 @@ impl Workspace {
     }
 
     /// Has a file's other tab know that it was saved.
-    pub(super) fn saved_at(&mut self, index: usize) {
+    pub(super) fn saved_at(&mut self, index: usize, cx: &App) {
         let (stamp, format) = (self.documents[index].stamp, self.documents[index].format);
         for other in self.all_at(&self.documents[index].path.clone()) {
             let document = &mut self.documents[other];
             (document.stamp, document.format, document.dirty) = (stamp, format, false);
         }
+        self.tell_plugins(Topic::Saved, || json!({ "file": self.documents[index].path }), cx);
     }
 
     // Commands

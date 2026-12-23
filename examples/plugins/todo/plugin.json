@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "id": "todo",
+  "name": "TODO List",
+  "version": "1.0.0",
+  "description": "Lists the TODO, FIXME and HACK comments of the solution.",
+  "author": "RiderCraft",
+  "run": ["uv", "run", "--no-project", "todo.py"],
+  "commands": [
+    { "id": "list", "title": "Show TODOs", "keys": ["ctrl-alt-shift-t"] },
+    { "id": "add", "title": "Add TODO Above…" }
+  ],
+  "events": ["solution", "saved"],
+  "snippets": [
+    { "name": "todo", "about": "a TODO comment", "place": "anywhere", "body": "// TODO: $0" }
+  ]
+}

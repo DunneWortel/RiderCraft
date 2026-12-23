@@ -14,6 +14,7 @@ mod look;
 mod lsp;
 mod packages;
 mod processes;
+mod plugins;
 mod profiler;
 mod recent;
 mod search;

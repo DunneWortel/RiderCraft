@@ -53,7 +53,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Themes, key maps | Dark, light or as the system; every command's keys can be changed, but there are no ready-made key maps to choose from | window, test |
 | Code coverage | Of a run or of tests, by project, type and method, with marks beside the code; measured with Microsoft's `dotnet-coverage`, downloaded after asking; no merging of runs, no filters | window, test |
 | Profiling | The time of each method, for a program from its start or one that already runs: as a call tree or as hot spots, with or without waiting, and with a jump to the source; by sampling only, no memory, timeline or saved snapshots | window, test |
-| Plugins | Not planned | |
+| Plugins | Programs in any language that add commands, templates and lists, hear of files and builds, and change text; Rider's own plugins do not work, there is no marketplace, and they cannot draw their own windows | window, test |
 
 | Platform | State |
 | --- | --- |

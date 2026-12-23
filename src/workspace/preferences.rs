@@ -6,7 +6,7 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
 };
 
-use super::{keymap::KeymapEditor, snippets::TemplateEditor, *};
+use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, *};
 use crate::settings::{Appears, Look, Update};
 
 actions!([ShowSettings]);
@@ -64,6 +64,7 @@ const LOOK: &str = "Appearance & Behavior";
 const EDITOR: &str = "Editor";
 const KEYMAP: usize = 3;
 const TEMPLATES: usize = 7;
+const PLUGINS: usize = 8;
 const SECTIONS: &[Section] = &[
     Section {
         under: LOOK,
@@ -96,6 +97,7 @@ const SECTIONS: &[Section] = &[
             row(Group::Git.name(), "", Kind::Appears(Group::Git)),
             row(Group::Files.name(), "", Kind::Appears(Group::Files)),
             row(Group::Server.name(), "", Kind::Appears(Group::Server)),
+            row(Group::Plugins.name(), "", Kind::Appears(Group::Plugins)),
         ],
     },
     Section { under: "", name: "Keymap", rows: &[] },
@@ -129,6 +131,7 @@ const SECTIONS: &[Section] = &[
         ],
     },
     Section { under: EDITOR, name: "Live Templates", rows: &[] },
+    Section { under: "", name: "Plugins", rows: &[] },
     Section {
         under: "",
         name: "Version Control",
@@ -156,6 +159,7 @@ pub(super) struct Preferences {
     numbers: [Entity<InputState>; NUMBERS.len()],
     pub(super) keys: Entity<KeymapEditor>,
     pub(super) templates: Entity<TemplateEditor>,
+    pub(super) plugins: Entity<PluginEditor>,
     workspace: WeakEntity<Workspace>,
     _typing: Vec<Subscription>,
 }
@@ -189,8 +193,9 @@ impl Preferences {
             }));
         }
         let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
-        let keys = cx.new(|_| KeymapEditor::new(&draft.keys));
-        Self { draft, shown: 0, search, numbers, keys, templates, workspace, _typing: typing }
+        let keys = cx.new(|cx| KeymapEditor::new(&draft.keys, cx));
+        let plugins = cx.new(|cx| PluginEditor::new(&draft.plugins, workspace.clone(), cx));
+        Self { draft, shown: 0, search, numbers, keys, templates, plugins, workspace, _typing: typing }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -204,6 +209,7 @@ impl Preferences {
         has(section.name)
             || section.rows.iter().any(|row| has(row.label) || has(row.note))
             || at == KEYMAP && self.keys.read(cx).finds(query, cx)
+            || at == PLUGINS && self.plugins.read(cx).finds(query, cx)
     }
 
     #[cfg(test)]
@@ -231,6 +237,7 @@ impl Preferences {
         let mut draft = self.draft.clone();
         draft.snippets = self.templates.read(cx).own();
         draft.keys = self.keys.read(cx).own();
+        draft.plugins = self.plugins.read(cx).on();
         self.workspace.update(cx, |this, cx| this.apply_settings(draft, window, cx)).ok();
     }
 
@@ -395,6 +402,8 @@ impl Render for Preferences {
                             div().flex_1().min_h_0().child(self.keys.clone()).into_any_element()
                         } else if self.shown == TEMPLATES {
                             div().flex_1().min_h_0().child(self.templates.clone()).into_any_element()
+                        } else if self.shown == PLUGINS {
+                            div().flex_1().min_h_0().child(self.plugins.clone()).into_any_element()
                         } else {
                             page.into_any_element()
                         }),
@@ -462,8 +471,10 @@ impl Workspace {
     /// Takes over what was chosen, everywhere it shows.
     pub(super) fn apply_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let wraps = settings.soft_wrap;
+        let before = Settings::of(cx).plugins.clone();
         settings.set(cx);
         keymap::bind(cx);
+        self.turn_plugins(&before, window, cx);
         look::resize(cx);
         self.repaint(window, cx);
         for document in &self.documents {
@@ -483,11 +494,12 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not everything: `test` is something else there.
-    use super::{KEYMAP, SECTIONS, TEMPLATES};
+    use super::{KEYMAP, PLUGINS, SECTIONS, TEMPLATES};
 
     #[test]
     fn the_keymap_has_its_place() {
         assert_eq!(SECTIONS[KEYMAP].name, "Keymap");
         assert_eq!(SECTIONS[TEMPLATES].name, "Live Templates");
+        assert_eq!(SECTIONS[PLUGINS].name, "Plugins");
     }
 }

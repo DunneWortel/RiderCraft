@@ -32,6 +32,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use serde_json::json;
 
 use crate::{
     configuration::{Configuration, Configurations},
@@ -42,6 +43,7 @@ use crate::{
     icons,
     look,
     lsp::{self, Client},
+    plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
     search::{Chosen, Search},
@@ -67,6 +69,7 @@ mod hint;
 mod keymap;
 mod packages;
 mod page;
+mod plugins;
 mod preferences;
 mod profiler;
 mod snippets;
@@ -103,6 +106,7 @@ use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
 use page::Page;
+use plugins::Plugins;
 use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
@@ -214,6 +218,7 @@ enum Panel {
     Terminal,
     Coverage,
     Profiler,
+    Plugins,
 }
 
 /// What stands left of the code.
@@ -290,6 +295,7 @@ pub struct Workspace {
     tests: Tests,
     coverage: Coverage,
     profiler: Profiler,
+    plugins: Plugins,
     debugger: Debugger,
     shells: Shells,
     running: Option<Running>,
@@ -318,6 +324,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Settings::start(cx);
+        Installed::start(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let this = cx.entity().downgrade();
@@ -357,6 +364,7 @@ impl Workspace {
             tests: Tests::default(),
             coverage: Coverage::default(),
             profiler: Profiler::default(),
+            plugins: Plugins::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
             running: None,
@@ -386,6 +394,7 @@ impl Workspace {
         if let Some(target) = target {
             this.load(target, cx);
         }
+        this.start_plugins(window, cx);
         this
     }
 
@@ -411,6 +420,7 @@ impl Workspace {
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
+                    this.tell_solution(cx);
                     this.set_status("", cx);
                 }
                 Err(error) => this.set_status(format!("{error:#}"), cx),
@@ -882,6 +892,7 @@ impl Workspace {
         match self.documents.get(index) {
             Some(document) => {
                 self.recent.opened(&document.path);
+                self.tell_plugins(Topic::Opened, || json!({ "file": document.path }), cx);
                 document.editor.update(cx, |editor, cx| editor.focus(window, cx))
             }
             None => self.focus.focus(window, cx),
@@ -948,7 +959,7 @@ impl Workspace {
         let result = document.save(cx);
         let saved = matches!(result, Ok(true));
         if saved {
-            self.saved_at(index);
+            self.saved_at(index, cx);
         }
         let status = match result {
             Ok(true) => format!("Saved {name}"),
@@ -985,7 +996,7 @@ impl Workspace {
             let name = document.name();
             match document.save(cx) {
                 Ok(true) => {
-                    self.saved_at(index);
+                    self.saved_at(index, cx);
                     saved = true;
                 }
                 Ok(false) => {
@@ -1349,6 +1360,11 @@ impl Workspace {
                 Some(code) => format!("{} failed (exit code {code})", task.label()),
                 None => format!("{} was ended by a signal", task.label()),
             };
+            if task.label() == Task::Build.label() {
+                let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
+                self.tell_plugins(Topic::Built, facts, cx);
+            }
             if Settings::of(cx).show_problems && self.problems.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
@@ -1552,12 +1568,13 @@ impl Workspace {
             Panel::Terminal => "Terminal",
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
+            Panel::Plugins => "Plugins",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler => self.render_output(),
+            | Panel::Profiler | Panel::Plugins => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1634,6 +1651,7 @@ impl Workspace {
                     .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
                     .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
+                    .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
                     .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
                         let count = self.problems.len().to_string();
                         row.child(div().text_sm().text_color(cx.theme().muted_foreground).child(count))
@@ -1664,6 +1682,7 @@ impl Workspace {
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
+                        _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
                         true => row.child(self.render_view(cx)),
@@ -1697,6 +1716,7 @@ impl Render for Workspace {
         self.debugger.filtering = focused(self.debugger.module_filter.focus_handle(cx));
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::new_solution))
             .on_action(cx.listener(Self::open_chosen))

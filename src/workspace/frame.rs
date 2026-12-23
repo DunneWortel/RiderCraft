@@ -182,8 +182,8 @@ impl Workspace {
             .items_center()
             .child(div().ml(px(10.)).child(img(look::LOGO).size(px(20.)).flex_none()))
             .child(
-                tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, _| {
-                    menu.menu("New solution…", Box::new(NewSolution))
+                tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, cx| {
+                    let menu = menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
                         .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
@@ -199,7 +199,8 @@ impl Workspace {
                         .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
-                        .menu("Settings…", Box::new(ShowSettings))
+                        .menu("Settings…", Box::new(ShowSettings));
+                    plugins::menu(menu, cx)
                 }),
             )
             .child(
@@ -350,6 +351,9 @@ impl Workspace {
             }))
             .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
                 self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
+            }))
+            .children((!self.plugins.pages.is_empty()).then(|| {
+                self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)
             }))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems".into(), Panel::Problems, cx))
             .child(self.toggle("toggle-git", icons::GIT_WINDOW, keymap::tip("Git", &ShowLog, cx), Panel::Git, cx))

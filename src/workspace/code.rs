@@ -260,6 +260,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.carry_out_and(answer, report, window, cx, |_| {});
+    }
+
+    /// The same, and tells whether something changed, or why it could not.
+    pub(super) fn carry_out_and(
+        &mut self,
+        answer: impl Future<Output = Result<Option<Edits>>> + 'static,
+        report: Report,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tell: impl FnOnce(Result<bool, String>) + 'static,
+    ) {
         let before = self.texts(cx);
         let open: Vec<PathBuf> = before.iter().map(|(path, _)| path.clone()).collect();
         // New files end their lines like the one they come from.
@@ -292,14 +304,18 @@ impl Workspace {
                         let s = if count == 1 { "" } else { "s" };
                         let done = format!("{done} in {count} file{s}");
                         match this.change_files(here, elsewhere, done, window, cx) {
-                            Ok(()) => return,
+                            Ok(()) => return tell(Ok(true)),
                             Err(error) => format!("{failed}: {error:#}"),
                         }
                     }
-                    Ok(None) => refused,
+                    Ok(None) => {
+                        this.set_status(refused, cx);
+                        return tell(Ok(false));
+                    }
                     Err(error) => format!("{failed}: {error:#}"),
                 };
-                this.set_status(status, cx);
+                this.set_status(status.clone(), cx);
+                tell(Err(status));
             })
             .ok();
         });

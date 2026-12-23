@@ -22,7 +22,12 @@ impl Workspace {
             return Vec::new();
         }
         let file = document.path.file_stem().unwrap_or_default().to_string_lossy();
-        snippets::offered(&Settings::of(cx).snippets, &text.to_string(), at, &file)
+        // What the user wrote goes before what a plugin brings under the same name.
+        let own = &Settings::of(cx).snippets;
+        let free = |one: &&Snippet| own.iter().all(|other| other.name != one.name);
+        let brought = plugins::on(cx).flat_map(|plugin| &plugin.snippets).filter(free);
+        let all: Vec<_> = own.iter().chain(brought).cloned().collect();
+        snippets::offered(&all, &text.to_string(), at, &file)
     }
 
     /// Keeps the places of a template where they are, and starts with those of
