@@ -202,7 +202,7 @@ impl Workspace {
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let detail = (!detail.is_empty()).then_some(detail);
-        let answer = window.prompt(PromptLevel::Warning, question, detail, &[yes, "Cancel"], cx);
+        let answer = self.prompt(PromptLevel::Warning, question, detail, &[yes, "Cancel"], window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |this, window, cx| then(this, window, cx)).ok();
@@ -396,7 +396,7 @@ impl Workspace {
         self.git(("Updating", "Update failed"), window, cx, work, |this, state, window, cx| {
             let Some(upstream) = state.upstream else { return };
             if state.behind == 0 {
-                return this.told("Everything is up to date", "", cx);
+                return this.notify(Notice::new(Group::Git, Level::Info, "Everything is up to date"), cx);
             }
             // Nothing is to be merged if there are no commits of our own.
             let how = match Settings::of(cx).update {
@@ -407,11 +407,12 @@ impl Workspace {
                 return this.bring_in(upstream, how == Update::Rebase, window, cx);
             }
             let (theirs, ours) = (count(state.behind, "commit"), count(state.ahead, "commit"));
-            let answer = window.prompt(
+            let answer = this.prompt(
                 PromptLevel::Info,
                 &format!("Update {}?", state.branch.unwrap_or_default()),
                 Some(&format!("{upstream} has {theirs} that are not here, and here are {ours} that it does not have.")),
                 &["Merge Incoming", "Rebase Current", "Cancel"],
+                window,
                 cx,
             );
             cx.spawn_in(window, async move |this, cx| {
@@ -442,7 +443,7 @@ impl Workspace {
                 return this.notify(notice.text("The repository has no remote."), cx);
             }
             if commits.is_empty() && upstream.is_some() {
-                return this.told("Nothing to push", "", cx);
+                return this.notify(Notice::new(Group::Git, Level::Info, "Nothing to push"), cx);
             }
             let (amount, new) = (commits.len(), upstream.is_none());
             let to = upstream.unwrap_or_else(|| format!("a new remote branch {branch}"));

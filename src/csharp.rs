@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::{
     lsp::{self, Client},
+    settings::Settings,
     workspace::Paused,
 };
 
@@ -692,6 +693,9 @@ impl InlayHintProvider for Buffer {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<InlayHint>>> {
+        if !Settings::of(cx).hints {
+            return Task::ready(Ok(Vec::new()));
+        }
         let params = json!({
             "range": { "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) },
         });

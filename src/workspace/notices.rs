@@ -76,6 +76,13 @@ pub(super) struct Notices {
     last: usize,
 }
 
+impl Notices {
+    pub fn forget(&mut self, title: &str) {
+        let gone: Vec<_> = self.list.extract_if(.., |notice| notice.title == title).map(|notice| notice.id).collect();
+        self.balloons.retain(|id| !gone.contains(id));
+    }
+}
+
 impl Workspace {
     pub(super) fn notify(&mut self, mut notice: Notice, cx: &mut Context<Self>) {
         let appears = Settings::of(cx).appears(notice.group);

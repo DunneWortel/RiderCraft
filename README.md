@@ -35,6 +35,14 @@ Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks ca
 as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
 Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
 
+Version control is git, through the `git` command. The button with the branch in the title bar has
+the branches and what can be done with them; the Commit panel stands where the explorer is. Coloured
+marks beside the line numbers show what changed since the last commit; click one to see what was
+there, or to take it back.
+
+Files are saved when you switch to another program, unless that program changed them; the settings
+can turn this off.
+
 Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
 that RiderCraft attached to lets it run on.
 
@@ -60,6 +68,11 @@ that RiderCraft attached to lets it run on.
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | Ctrl+K, Ctrl+D | Format the file |
+| Ctrl+Alt+K | Commit |
+| Ctrl+Shift+K | Push |
+| Alt+9 | The log of commits |
+| F7, Shift+F7 | Next and previous change in the differences |
+| Ctrl+Alt+S | Settings |
 
 The right-click menu has the last three too. Undo takes a rename back only in open files, and
 nothing warns about a new name that is already taken.

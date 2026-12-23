@@ -34,6 +34,7 @@ use super::{
 use crate::{
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
     document, dotnet, icons, look, processes,
+    settings::Settings,
 };
 
 actions!([
@@ -1156,7 +1157,9 @@ impl Workspace {
                         let line = line.or_else(|| text.trim().lines().next().map(Into::into)).unwrap_or_default();
                         if !problems.is_empty() {
                             this.built = problems;
-                            this.panel = Some(Panel::Problems);
+                            if Settings::of(cx).show_problems {
+                                this.panel = Some(Panel::Problems);
+                            }
                         }
                         format!("Changes not applied: {line}")
                     }
@@ -1335,7 +1338,7 @@ impl Workspace {
                     };
                     let line = window.text_system().shape_line(text, size, &[run], None);
                     let origin = point(place.right() + px(20.), place.top());
-                    line.paint(origin, px(look::CODE_LINE), TextAlign::Left, None, window, cx).ok();
+                    line.paint(origin, px(look::code_line(cx)), TextAlign::Left, None, window, cx).ok();
                 }
             });
         };

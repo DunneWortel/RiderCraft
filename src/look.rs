@@ -4,6 +4,8 @@ use gpui_kit::base::{ScrollbarStyles, ScrollbarThumbStyle};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, scroll::ScrollbarMode};
 use gpui_kit::*;
 
+use crate::settings::Settings;
+
 /// Behind and between the panels, and the lines on them.
 pub const FRAME: u32 = 0x26282c;
 /// Around tabs that are on, and popups.
@@ -75,14 +77,14 @@ pub const RUNS: u32 = 0x57965c;
 pub const PANEL: u32 = 0x191a1c;
 /// 0x202424 on a panel, and lets the colors of other lines through.
 pub const CURRENT_LINE: u32 = 0x90c4a40f;
-const SELECTED: u32 = 0x33353b;
+pub const SELECTED: u32 = 0x33353b;
 pub const PRESSED: u32 = 0x494b4e;
 const TEXT: u32 = 0xd1d3d9;
 const QUIET: u32 = 0x73767c;
 const ACCENT: u32 = 0x3c5d9f;
 
-const CODE_SIZE: f32 = 13.;
-pub const CODE_LINE: f32 = 22.;
+/// The size of code that everything around it is measured for.
+pub const CODE_SIZE: f32 = 13.;
 /// Small text, which nearly everything is, comes out at 13 px.
 const TEXT_SIZE: f32 = 13. / 0.875;
 
@@ -163,10 +165,28 @@ pub fn code<E: Styled>(element: E, cx: &App) -> E {
     element
         .font_family(theme.mono_font_family.clone())
         .text_size(theme.mono_font_size)
-        .font_features(FontFeatures::disable_ligatures())
+        .font_features(features(cx))
+}
+
+/// How high a line of code is.
+pub fn code_line(cx: &App) -> f32 {
+    let settings = Settings::of(cx);
+    (settings.code_size * settings.line_height).round()
+}
+
+pub fn features(cx: &App) -> FontFeatures {
+    if Settings::of(cx).ligatures { FontFeatures::default() } else { FontFeatures::disable_ligatures() }
+}
+
+/// Takes over the size that the user chose for code.
+pub fn resize(cx: &mut App) {
+    let size = px(Settings::of(cx).code_size);
+    Theme::update(cx, |theme| theme.mono_font_size = size);
 }
 
 pub fn apply(cx: &mut App) {
+    Settings::start(cx);
+    let code_size = px(Settings::of(cx).code_size);
     if let Err(error) = cx.text_system().add_fonts(FONTS.map(std::borrow::Cow::Borrowed).into()) {
         log::error!("fonts: {error:#}");
     }
@@ -176,7 +196,7 @@ pub fn apply(cx: &mut App) {
         theme.font_family = "Inter".into();
         theme.font_size = px(TEXT_SIZE);
         theme.mono_font_family = "JetBrains Mono".into();
-        theme.mono_font_size = px(CODE_SIZE);
+        theme.mono_font_size = code_size;
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));
         code.editor_foreground = Some(hsla(0xbdbdbd));

@@ -35,8 +35,9 @@ fn main() {
 
     gpui_kit::application().with_assets(look::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        settings::Settings::start(cx);
         look::apply(cx);
+        let reopens = settings::Settings::of(cx).reopen;
+        let target = target.or_else(|| settings::last_solution().filter(|_| reopens));
         workspace::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),

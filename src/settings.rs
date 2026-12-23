@@ -20,9 +20,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 5] = [Self::Build, Self::Tests, Self::Git, Self::Files, Self::Server];
-
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Build => "Build and run",
             Self::Tests => "Unit tests",

@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
+use futures::{
+    StreamExt as _,
+    channel::{mpsc::UnboundedReceiver, oneshot},
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
     WindowExt as _,
@@ -55,6 +58,7 @@ mod frame;
 mod graph;
 mod hint;
 mod page;
+mod preferences;
 mod testing;
 mod heap;
 mod history;
@@ -81,6 +85,7 @@ use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use page::Page;
+use preferences::ShowSettings;
 use testing::{TestRun, Tests};
 use vcs::Vcs;
 use views::View;
@@ -92,7 +97,7 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 28] = [
+    let keys: [(&str, Box<dyn Action>); 29] = [
         ("secondary-alt-left", Box::new(Back)),
         ("secondary-alt-right", Box::new(Forward)),
         ("secondary-shift-o", Box::new(OpenSolution)),
@@ -121,6 +126,7 @@ pub fn bind_keys(cx: &mut App) {
         ("alt-9", Box::new(ShowLog)),
         ("f7", Box::new(NextChange)),
         ("shift-f7", Box::new(PreviousChange)),
+        ("secondary-alt-s", Box::new(ShowSettings)),
     ];
     // `load` resolves `secondary` to Cmd on macOS and Ctrl elsewhere.
     let bindings: Vec<KeyBinding> = keys
@@ -312,6 +318,10 @@ pub struct Workspace {
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
     notices: Notices,
+    /// The settings, while they are open.
+    preferences: WeakEntity<preferences::Preferences>,
+    /// How many questions are open.
+    asking: usize,
     stopped: bool,
     status: SharedString,
     server: Option<Client>,
@@ -364,6 +374,8 @@ impl Workspace {
             hint: None,
             job: None,
             notices: Notices::default(),
+            preferences: WeakEntity::new_invalid(),
+            asking: 0,
             stopped: false,
             status: SharedString::default(),
             server: None,
@@ -374,6 +386,8 @@ impl Workspace {
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh(window, cx);
+                } else {
+                    this.save_by_itself(cx);
                 }
             }),
         };
@@ -746,7 +760,7 @@ impl Workspace {
                     EditorState::new(window, cx)
                         .language(document::language(path))
                         .line_number(true)
-                        .soft_wrap(false)
+                        .soft_wrap(Settings::of(cx).soft_wrap)
                         .searchable(true)
                         .default_value(text)
                 });
@@ -879,7 +893,10 @@ impl Workspace {
                 self.ask_which(index, window, cx);
                 format!("{name} was not saved: another program changed it")
             }
-            Err(error) => format!("Could not save {name}: {error}"),
+            Err(error) => {
+                self.tell_unsaved(&name, &error, cx);
+                format!("Could not save {name}: {error}")
+            }
         };
         if saved {
             self.reread_git(cx);
@@ -888,14 +905,85 @@ impl Workspace {
         saved
     }
 
+    /// Saves what can be saved without a question, as the window is left.
+    fn save_by_itself(&mut self, cx: &mut Context<Self>) {
+        // Questions are windows too, and may be about just this.
+        if self.asking > 0 || !Settings::of(cx).autosave {
+            return;
+        }
+        let mut saved = false;
+        for index in 0..self.documents.len() {
+            let document = &mut self.documents[index];
+            if !document.dirty || document.generated() {
+                continue;
+            }
+            let name = document.name();
+            match document.save(cx) {
+                Ok(true) => saved = true,
+                Ok(false) => {
+                    let path = document.path.clone();
+                    let notice = Notice::new(Group::Files, Level::Warning, format!("{name} was not saved"))
+                        .text("Another program changed it.")
+                        .action("Choose a version…", move |this, window, cx| {
+                            if let Some(index) = this.documents.iter().position(|d| d.path == path) {
+                                this.save_at(index, window, cx);
+                            }
+                        });
+                    self.notify_again(notice, cx);
+                }
+                Err(error) => self.tell_unsaved(&name, &error, cx),
+            }
+        }
+        if saved {
+            self.reread_git(cx);
+            cx.notify();
+        }
+    }
+
+    fn tell_unsaved(&mut self, name: &str, error: &dyn std::fmt::Display, cx: &mut Context<Self>) {
+        let notice = Notice::new(Group::Files, Level::Error, format!("Could not save {name}"));
+        self.notify_again(notice.text(error.to_string()), cx);
+    }
+
+    /// Takes the place of an earlier notification with the same title.
+    fn notify_again(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notices.forget(&notice.title);
+        self.notify(notice, cx);
+    }
+
+    /// Asks a question in a window of its own.
+    fn prompt<T: Clone + Into<PromptButton>>(
+        &mut self,
+        level: PromptLevel,
+        question: &str,
+        detail: Option<&str>,
+        answers: &[T],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<usize> {
+        let asked = window.prompt(level, question, detail, answers, cx);
+        let (tell, answer) = oneshot::channel();
+        self.asking += 1;
+        cx.spawn(async move |this, cx| {
+            let chosen = asked.await;
+            this.update(cx, |this, _| this.asking -= 1).ok();
+            if let Ok(chosen) = chosen {
+                tell.send(chosen).ok();
+            }
+        })
+        .detach();
+        answer
+    }
+
     fn ask_which(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let document = &self.documents[index];
         let path = document.path.clone();
-        let answer = window.prompt(
+        let answer = self.prompt(
             PromptLevel::Warning,
             &format!("Another program changed {}. Which version do you want?", document.name()),
             Some("The other one will be lost."),
             &["Keep Mine", "Load Theirs", "Cancel"],
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -950,11 +1038,12 @@ impl Workspace {
             return self.remove(index, window, cx);
         }
         let path = document.path.clone();
-        let answer = window.prompt(
+        let answer = self.prompt(
             PromptLevel::Warning,
             &format!("Save changes to {}?", document.name()),
             None,
             &["Save", "Don't Save", "Cancel"],
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -1000,11 +1089,12 @@ impl Workspace {
             self.stop_job(cx);
             return true;
         }
-        let answer = window.prompt(
+        let answer = self.prompt(
             PromptLevel::Warning,
             &format!("Save {unsaved} changed file{}?", if unsaved == 1 { "" } else { "s" }),
             None,
             &["Save All", "Don't Save", "Cancel"],
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -1088,7 +1178,9 @@ impl Workspace {
         self.checked.retain(|path, _| open.contains(path));
         self.list_problems();
         if !(task == Task::Test && self.panel == Some(Panel::Tests)) {
-            self.panel = Some(Panel::Output);
+            if Settings::of(cx).show_output {
+                self.panel = Some(Panel::Output);
+            }
         }
         self.job = Some((task, job));
         self.debugger.hosts.clear();
@@ -1167,7 +1259,7 @@ impl Workspace {
                 Some(code) => format!("{} failed (exit code {code})", task.label()),
                 None => format!("{} was ended by a signal", task.label()),
             };
-            if self.problems.iter().any(|p| p.severity == Severity::Error) {
+            if Settings::of(cx).show_problems && self.problems.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
             match run.take() {
@@ -1374,10 +1466,10 @@ impl Workspace {
                                     Editor::new(&document.editor)
                                         // The size without space above the code.
                                         .xsmall()
-                                        .gutter_style(page::gutter_style())
+                                        .gutter_style(page::gutter_style(cx))
                                         .h_full()
-                                        .line_height(px(look::CODE_LINE))
-                                        .font_features(FontFeatures::disable_ligatures())
+                                        .line_height(px(look::code_line(cx)))
+                                        .font_features(look::features(cx))
                                         .bordered(false)
                                         .readonly(document.generated())
                                         .when(document.buffer.is_some(), |editor| {
@@ -1601,7 +1693,8 @@ impl Render for Workspace {
             .flex_col()
             .text_color(cx.theme().foreground)
             .bg(rgb(look::FRAME))
-            .child(frame::glow())
+            .children(Settings::of(cx).tint.then(frame::glow))
+            .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::show_log))

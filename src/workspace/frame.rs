@@ -165,6 +165,8 @@ impl Workspace {
                         .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                         .menu("Attach to process…", Box::new(AttachToProcess))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
+                        .separator()
+                        .menu("Settings…", Box::new(ShowSettings))
                 }),
             )
             .child(
@@ -266,8 +268,13 @@ impl Workspace {
             .child(
                 tool("search", icons::SEARCH_LARGE, 30., "Search everywhere (Ctrl+T)", loaded)
                     .ml(px(if running { 24. } else { 58. }))
-                    .mr(px(49.))
+                    .mr(px(10.))
                     .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
+            )
+            .child(
+                tool("settings", icons::SETTINGS, 30., "Settings (Ctrl+Alt+S)", true)
+                    .mr(px(9.))
+                    .on_click(cx.listener(|this, _, w, cx| this.show_settings(&ShowSettings, w, cx))),
             )
             .children(controls(window, cx));
         TitleBar::new()
@@ -399,7 +406,7 @@ impl Workspace {
             .text_sm()
             .text_color(rgb(look::STATUS))
             .whitespace_nowrap()
-            .child(self.render_breadcrumb(cx))
+            .children(Settings::of(cx).breadcrumb.then(|| self.render_breadcrumb(cx)))
             .child(div().flex_1().min_w_0().flex().justify_end().child(div().truncate().child(self.status.clone())))
             .children(ready)
             .children(place)

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod git;
+mod settings;
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);

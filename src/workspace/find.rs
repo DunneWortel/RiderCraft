@@ -179,11 +179,12 @@ impl Workspace {
         } else {
             format!("Replace {count} in {files} with “{}”?", with.text)
         };
-        let answer = window.prompt(
+        let answer = self.prompt(
             PromptLevel::Warning,
             &question,
             Some("Files that are not open are changed on disk, without undo."),
             &[PromptButton::ok("Replace"), PromptButton::cancel("Cancel")],
+            window,
             cx,
         );
         self.find._asking = cx.spawn_in(window, async move |this, cx| {

@@ -29,10 +29,7 @@ const NUMBERS: f32 = 12.;
 const BREAKPOINT: f32 = 14.;
 const ICON: f32 = 35.;
 const EDGE: f32 = 3.;
-/// Every character of the code font is this wide.
-const ADVANCE: f32 = 8.;
 const INDENT: usize = 4;
-const LONGEST: f32 = 120.;
 /// The line that tells how often a member is used.
 const USAGES: f32 = 14.;
 const USAGES_TEXT: f32 = 10.5;
@@ -60,7 +57,10 @@ pub(super) struct Found {
 }
 
 impl SpacerProvider for Page {
-    fn spacers(&self, lines: Range<usize>, _: &App) -> Vec<Spacer> {
+    fn spacers(&self, lines: Range<usize>, cx: &App) -> Vec<Spacer> {
+        if !Settings::of(cx).usages {
+            return Vec::new();
+        }
         self.found.borrow().used.range(lines).map(|(row, _)| Spacer::above(*row, 1)).collect()
     }
 }
@@ -195,11 +195,17 @@ impl Stops {
     }
 }
 
-pub(super) fn gutter_style() -> GutterStyle {
-    GutterStyle::default()
+pub(super) fn gutter_style(cx: &App) -> GutterStyle {
+    let settings = Settings::of(cx);
+    let style = GutterStyle::default()
         .with_gap(px(GAP))
-        .with_line_number_font_size(px(NUMBERS))
-        .with_active_line_number_color(rgb(look::ACTIVE_NUMBER).into())
+        .with_line_number_font_size(px(NUMBERS * settings.code_size / look::CODE_SIZE))
+        .with_active_line_number_color(rgb(look::ACTIVE_NUMBER).into());
+    if settings.line_numbers {
+        return style;
+    }
+    // Their place stays, for breakpoints.
+    style.with_line_number_color(transparent_black()).with_active_line_number_color(transparent_black())
 }
 
 /// Sets an editor up to look like Rider's.
@@ -367,7 +373,10 @@ impl Workspace {
             .iter()
             .map(|p| (p.line.saturating_sub(1) as usize, if p.severity == Severity::Error { look::ERROR } else { look::WARNING }))
             .collect();
-        let hunks = if Settings::of(cx).changes { document.hunks.clone() } else { Rc::default() };
+        let settings = Settings::of(cx).clone();
+        let line_height = look::code_line(cx);
+        let mono = font(cx.theme().mono_font_family.clone());
+        let hunks = if settings.changes { document.hunks.clone() } else { Rc::default() };
         let (editor, page) = (document.editor.clone(), document.page.clone());
         let inter = font(cx.theme().font_family.clone());
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
@@ -379,12 +388,24 @@ impl Workspace {
                 return;
             };
             let found = page.found.borrow();
+            let unused = BTreeMap::new();
+            let used = if settings.usages { &found.used } else { &unused };
+            // Every character of the code font is this wide.
+            let run = TextRun {
+                len: 1,
+                font: mono.clone(),
+                color: transparent_black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let advance = window.text_system().shape_line("0".into(), px(settings.code_size), &[run], None).width;
             let (left, width) = (area.left(), state.line_number_width());
             let code = left + width;
             // Where the first column is, which may be scrolled out of sight.
             let first = text_area.left() + width;
             let text = state.text();
-            let middle = |row| state.row_bounds(row).map(|bounds| bounds.top() + px(look::CODE_LINE / 2.));
+            let middle = |row| state.row_bounds(row).map(|bounds| bounds.top() + px(line_height / 2.));
             let line = |x: Pixels, top: Pixels, bottom: Pixels| {
                 fill(Bounds::from_corners(point(x, top), point(x + px(1.), bottom)), rgb(look::GUIDE))
             };
@@ -416,12 +437,15 @@ impl Workspace {
                     let bar = Bounds::from_corners(point(code - px(EDGE), top.top()), point(code + px(1.), bottom));
                     window.paint_quad(fill(bar, rgb(color)).corner_radii(px(2.)));
                 }
-                let end = first + px(LONGEST * ADVANCE);
-                if end > code {
+                let end = first + advance * settings.margin_at as f32;
+                if settings.margin && end > code {
                     window.paint_quad(line(end, area.top(), area.bottom()));
                 }
                 for (column, passed) in guides(text, rows.clone()) {
-                    let x = first + px(column as f32 * ADVANCE - 2.);
+                    if !settings.guides {
+                        break;
+                    }
+                    let x = first + advance * column as f32 - px(2.);
                     let mut seen = passed.filter_map(|row| state.row_bounds(row));
                     if x > code && let Some(top) = seen.next() {
                         let bottom = seen.last().unwrap_or(top);
@@ -432,8 +456,8 @@ impl Workspace {
                     let Some(y) = middle(*row) else { continue };
                     // It takes the place of the number.
                     let back = Bounds::from_corners(
-                        point(left, y - px(look::CODE_LINE / 2.)),
-                        point(left + px(BREAKPOINT * 2. - 4.), y + px(look::CODE_LINE / 2.)),
+                        point(left, y - px(line_height / 2.)),
+                        point(left + px(BREAKPOINT * 2. - 4.), y + px(line_height / 2.)),
                     );
                     window.paint_quad(fill(back, rgb(look::PANEL)));
                     if state.cursor_position().line as usize == *row {
@@ -452,9 +476,9 @@ impl Workspace {
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
-                for (row, (count, _)) in found.used.range(rows.clone()) {
+                for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };
-                    let x = first + px(indent(text, *row).unwrap_or(0) as f32 * ADVANCE);
+                    let x = first + advance * indent(text, *row).unwrap_or(0) as f32;
                     let top = bounds.top() - px(USAGES);
                     let label = format!("{count} usage{}", if *count == 1 { "" } else { "s" });
                     labels.push((point(x, top), label));
@@ -462,9 +486,9 @@ impl Workspace {
             });
             // The cursor and every problem, on the scrollbar, as far down as in the file.
             let height =
-                |rows: usize| rows as f32 * look::CODE_LINE + found.used.range(..rows).count() as f32 * USAGES;
+                |rows: usize| rows as f32 * line_height + used.range(..rows).count() as f32 * USAGES;
             let track = whole_area.size.height - px(TALLY);
-            let whole = px(height(text.lines_len()) + BEYOND as f32 * look::CODE_LINE).max(track);
+            let whole = px(height(text.lines_len()) + BEYOND as f32 * line_height).max(track);
             let caret = (state.cursor_position().line as usize, look::CARET_MARK);
             for (row, color) in std::iter::once(&caret).chain(&problems) {
                 let y = whole_area.top() + px(TALLY) + track * (px(height(*row)) / whole);

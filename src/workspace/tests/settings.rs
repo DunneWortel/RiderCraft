@@ -1,0 +1,133 @@
+//! The settings and what each of them does.
+
+use super::*;
+use crate::{
+    settings::{Appears, Group, Settings},
+    workspace::{
+        notices::{Level, Notice},
+        preferences::ShowSettings,
+    },
+};
+
+fn choose(this: &Entity<Workspace>, cx: &mut VisualTestContext, change: impl FnOnce(&mut Settings)) {
+    this.update_in(cx, |this, window, cx| {
+        let mut settings = Settings::of(cx).clone();
+        change(&mut settings);
+        this.apply_settings(settings, window, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_dialog_saves_or_forgets(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let size = |cx: &mut VisualTestContext| cx.update(|_, cx| Settings::of(cx).code_size);
+
+    for (keys, expected) in [("escape", 13.), ("enter", 20.)] {
+        cx.dispatch_action(ShowSettings);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+        shown.update_in(cx, |shown, window, cx| shown.type_size("20", window, cx));
+        cx.run_until_parked();
+        assert_eq!(size(cx), 13., "nothing changes before it is saved");
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "{keys}");
+        assert_eq!(size(cx), expected, "{keys}");
+    }
+}
+
+#[gpui_kit::test]
+fn searching_goes_to_the_page_with_it(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    cx.dispatch_action(ShowSettings);
+    cx.run_until_parked();
+    let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+    for (query, section) in [("ligatures", "Font"), ("go to definition", "Keymap"), ("rebase", "Version Control")] {
+        shown.update_in(cx, |shown, window, cx| shown.search_for(query, window, cx));
+        cx.run_until_parked();
+        assert_eq!(shown.read_with(cx, |shown, _| shown.section()), section);
+    }
+}
+
+#[gpui_kit::test]
+fn the_size_of_code_changes_its_lines(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let height = |this: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        this.read_with(cx, |this, cx| this.documents[0].editor.read(cx).line_height().unwrap())
+    };
+    assert_eq!(height(&this, cx), gpui_kit::px(22.));
+    choose(&this, cx, |settings| {
+        settings.code_size = 20.;
+        settings.line_height = 1.5;
+    });
+    assert_eq!(height(&this, cx), gpui_kit::px(30.));
+}
+
+#[gpui_kit::test]
+fn leaving_the_window_saves_what_has_no_conflict(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("zero ");
+    switch_away_and_back(cx);
+    assert!(sample.read("App/Program.cs").starts_with("zero one"));
+    assert!(!dirty(&this, cx));
+
+    // Another program was first.
+    cx.simulate_input("mine ");
+    sample.write("App/Program.cs", "theirs\n");
+    switch_away_and_back(cx);
+    switch_away_and_back(cx);
+    assert_eq!(sample.read("App/Program.cs"), "theirs\n");
+    assert!(dirty(&this, cx));
+    this.read_with(cx, |this, _| {
+        let titles: Vec<_> = this.notices.list.iter().map(|notice| notice.title.clone()).collect();
+        assert_eq!(titles, ["Program.cs was not saved"], "told once");
+    });
+
+    sample.write("App/Program.cs", "zero one\ntwo\nthree\n");
+    choose(&this, cx, |settings| settings.autosave = false);
+    switch_away_and_back(cx);
+    assert!(dirty(&this, cx));
+}
+
+#[gpui_kit::test]
+fn a_question_does_not_save(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("zero ");
+    cx.simulate_keystrokes("secondary-w");
+    assert!(cx.has_pending_prompt());
+    switch_away_and_back(cx);
+    assert!(sample.read("App/Program.cs").starts_with("one"));
+    cx.simulate_prompt_answer("Don't Save");
+    cx.run_until_parked();
+    assert!(sample.read("App/Program.cs").starts_with("one"));
+    this.read_with(cx, |this, _| assert_eq!((this.documents.len(), this.asking), (0, 0)));
+}
+
+#[gpui_kit::test]
+fn notifications_appear_where_they_should(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| {
+        settings.appears.insert(Group::Git, Appears::List);
+        settings.appears.insert(Group::Tests, Appears::Nowhere);
+    });
+    this.update(cx, |this, cx| {
+        for group in [Group::Git, Group::Tests, Group::Build] {
+            this.notify(Notice::new(group, Level::Info, group.name()), cx);
+        }
+        let titles: Vec<_> = this.notices.list.iter().map(|notice| notice.title.clone()).collect();
+        assert_eq!(titles, [Group::Build.name(), Group::Git.name()]);
+        assert_eq!(this.notices.balloons.len(), 1);
+    });
+}

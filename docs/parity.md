@@ -38,9 +38,13 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
 | More debugging | Missing: input to the program | |
 | Terminal | Missing | |
-| Git | Missing | |
+| Git | Commit with amend, rollback, branches, tags, merge, rebase, conflicts by whole file, fetch, update, push, the log, differences, marks beside the code; no stash, blame, change lists, or merging within a file | test |
+| Files tab | The folder as it is on disk, with the colours of version control | test |
+| Notifications | Over the window and in a list; what appears where can be chosen | test |
+| Debug Output | What the program and the debugger write, apart from the console | test |
 | NuGet | Missing | |
-| Settings, themes, key maps | Missing; one dark theme | |
+| Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | test |
+| Themes, key maps | One dark theme; the keys are listed but cannot be changed | test |
 | Plugins | Not planned | |
 
 | Platform | State |
