@@ -5,6 +5,7 @@ mod debug;
 mod document;
 mod dotnet;
 mod find;
+mod git;
 mod icons;
 mod look;
 mod lsp;
