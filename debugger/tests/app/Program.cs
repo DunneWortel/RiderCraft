@@ -29,6 +29,7 @@ public static class Program
             case "values": Values(); break;
             case "steps": Steps(); break;
             case "loop": Loop(); break;
+            case "log": Logs(); break;
             case "async": Console.WriteLine(await Outer(1)); break; // @main
             case "twice": await Task.WhenAll(Twice(1), Twice(2)); break;
             case "quick": Console.WriteLine(await Quick()); break;
@@ -96,6 +97,22 @@ public static class Program
         {
             Double(i); // @loop
         }
+    }
+
+    static int Told(int x)
+    {
+        Debug.WriteLine("told " + x);
+        return x;
+    }
+
+    static void Logs()
+    {
+        Debug.WriteLine("counted");
+        Trace.Write("half ");
+        Trace.WriteLine("a line", "Sales");
+        Debugger.Log(2, "Stock", "é is low\n");
+        Told(1); // @log
+        Console.WriteLine("printed");
     }
 
     static async Task<int> Outer(int v)

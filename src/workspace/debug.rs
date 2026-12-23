@@ -67,6 +67,7 @@ pub(super) struct Debugger {
     pub watches: Vec<String>,
     /// Values that are unfolded, by path. Outlives steps.
     open: HashSet<String>,
+    pub log: Log,
     /// What the panel shows.
     pub view: View,
     /// Where to read memory, and how many pages after that.
@@ -90,6 +91,30 @@ pub(super) struct Debugger {
     input: Entity<InputState>,
     frame_scroll: UniformListScrollHandle,
     _input: Subscription,
+}
+
+/// What the program told only the debugger, in the last session.
+#[derive(Default)]
+pub(super) struct Log {
+    pub lines: Rc<Vec<SharedString>>,
+    /// Whether the last line has not ended yet.
+    partial: bool,
+    pub scroll: UniformListScrollHandle,
+}
+
+/// Adds text that may be parts of lines. `partial` is whether the last line is.
+fn append(lines: &mut Vec<SharedString>, partial: &mut bool, text: &str) {
+    for piece in text.split_inclusive('\n') {
+        let line = piece.trim_end_matches(['\r', '\n']);
+        match lines.last_mut() {
+            Some(last) if *partial => *last = format!("{last}{line}").into(),
+            _ => lines.push(line.to_string().into()),
+        }
+        *partial = !piece.ends_with('\n');
+    }
+    if lines.len() > MAX_OUTPUT_LINES {
+        lines.drain(..lines.len() - MAX_OUTPUT_LINES);
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +209,7 @@ impl Debugger {
             all_exceptions: false,
             watches: Vec::new(),
             open: HashSet::new(),
+            log: Log::default(),
             view: View::default(),
             pages: 0,
             memory_scroll: UniformListScrollHandle::new(),
@@ -711,6 +737,7 @@ impl Workspace {
     ) {
         let Some(session) = &mut self.debugger.session else { return };
         session.client = Some(client.clone());
+        self.debugger.log = Log::default();
         let line = match &target {
             Target::Program(launch) => {
                 session.framework = launch.framework.clone();
@@ -790,6 +817,7 @@ impl Workspace {
                 }
             }
             Event::Output(text) => self.print(&text),
+            Event::Log(text) => self.log(&text),
             Event::Stopped { thread, reason, text } => {
                 (session.stopped, session.thread) = (true, thread);
                 session.turn += 1;
@@ -840,19 +868,15 @@ impl Workspace {
     /// Adds what the program printed, which may be parts of lines.
     fn print(&mut self, text: &str) {
         let Some(session) = &mut self.debugger.session else { return };
-        let output = Rc::make_mut(&mut self.output);
-        for piece in text.split_inclusive('\n') {
-            let line = piece.trim_end_matches(['\r', '\n']);
-            match output.last_mut() {
-                Some(last) if session.partial => *last = format!("{last}{line}").into(),
-                _ => output.push(line.to_string().into()),
-            }
-            session.partial = !piece.ends_with('\n');
-        }
-        if output.len() > MAX_OUTPUT_LINES {
-            output.drain(..output.len() - MAX_OUTPUT_LINES);
-        }
+        append(Rc::make_mut(&mut self.output), &mut session.partial, text);
         self.output_scroll.scroll_to_item(self.output.len().max(1) - 1, ScrollStrategy::Bottom);
+    }
+
+    /// Adds what the program told only the debugger.
+    fn log(&mut self, text: &str) {
+        let log = &mut self.debugger.log;
+        append(Rc::make_mut(&mut log.lines), &mut log.partial, text);
+        log.scroll.scroll_to_item(log.lines.len().max(1) - 1, ScrollStrategy::Bottom);
     }
 
     fn end_session(&mut self, status: String, cx: &mut Context<Self>) {
@@ -868,7 +892,8 @@ impl Workspace {
         drop(marks);
         self.redraw(cx);
         let results = tests && self.job.is_none() && !self.tests.list.is_empty();
-        if self.panel == Some(Panel::Debug) {
+        // What was logged can be read afterwards too.
+        if self.panel == Some(Panel::Debug) && self.debugger.view != View::Log {
             self.panel = Some(if results { Panel::Tests } else { Panel::Output });
         }
         self.redraw(cx);

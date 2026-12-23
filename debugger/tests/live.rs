@@ -63,6 +63,8 @@ struct Session {
     messages: mpsc::Receiver<Value>,
     events: Vec<Value>,
     output: String,
+    /// What the program told only the debugger.
+    log: String,
     number: i64,
     thread: u64,
     frame: u64,
@@ -93,8 +95,17 @@ impl Session {
             }
         });
         let input = child.stdin.take().unwrap();
-        let mut session =
-            Self { child, input, messages, events: Vec::new(), output: String::new(), number: 0, thread: 0, frame: 0 };
+        let mut session = Self {
+            child,
+            input,
+            messages,
+            events: Vec::new(),
+            output: String::new(),
+            log: String::new(),
+            number: 0,
+            thread: 0,
+            frame: 0,
+        };
         session.ask("initialize", json!({}));
         session
     }
@@ -149,7 +160,8 @@ impl Session {
         let message = self.messages.recv_timeout(Duration::from_secs(20));
         let message = message.unwrap_or_else(|_| panic!("no {wait_for}; the program wrote {:?}", self.output));
         if message["event"] == "output" {
-            self.output += message["body"]["output"].as_str().unwrap();
+            let into = if message["body"]["category"] == "debug" { &mut self.log } else { &mut self.output };
+            *into += message["body"]["output"].as_str().unwrap();
         }
         message
     }
@@ -397,6 +409,21 @@ fn breakpoints_count_check_and_write() {
         let (none, output) = stops(json!({ "logMessage": "i is {i} {{x}}" }));
         assert_eq!(none, "");
         assert!(output.contains("i is 0 {x}\n") && output.contains("i is 5 {x}\n"), "{output}");
+    });
+}
+
+#[test]
+#[ignore]
+fn messages_for_the_debugger_arrive() {
+    each(&ALL, |net| {
+        let mut s = Session::start(net, &["log"], &["log"]);
+        assert_eq!(s.stop(), "breakpoint log");
+        assert_eq!(s.log.replace('\r', ""), "counted\nhalf Sales: a line\nStock: é is low\n");
+        assert_eq!(s.eval("Told(5)"), "5");
+        s.ask("continue", json!({ "threadId": s.thread }));
+        assert_eq!(s.stop(), "exited 7");
+        assert!(s.log.replace('\r', "").ends_with("low\ntold 5\ntold 1\n"), "{}", s.log);
+        assert!(s.output.contains("printed") && !s.output.contains("told"), "{}", s.output);
     });
 }
 

@@ -1290,12 +1290,7 @@ impl Workspace {
     }
 
     fn render_output(&self) -> UniformList {
-        let lines = self.output.clone();
-        uniform_list("output", lines.len(), move |range, _, _| {
-            let line = |i: usize| div().px_3().whitespace_nowrap().child(lines[i].clone());
-            range.map(line).collect()
-        })
-        .track_scroll(&self.output_scroll)
+        lines("output", self.output.clone()).track_scroll(&self.output_scroll)
     }
 
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1673,6 +1668,13 @@ fn keep_expanded(old: &TreeItem, new: &TreeItem) {
     let mut states = HashMap::new();
     note(old, &mut states);
     apply(new, &states);
+}
+
+/// A list of printed lines.
+fn lines(id: &'static str, lines: Rc<Vec<SharedString>>) -> UniformList {
+    uniform_list(id, lines.len(), move |range, _, _| {
+        range.map(|i| div().px_3().whitespace_nowrap().child(lines[i].clone())).collect()
+    })
 }
 
 /// The row at the top of a card, over a line.

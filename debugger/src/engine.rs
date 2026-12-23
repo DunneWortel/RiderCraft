@@ -253,6 +253,9 @@ impl Engine {
     fn attached(&mut self, attached: com::Result<(com::CorDebug, com::Process)>) {
         match attached {
             Ok((debugger, process)) => {
+                if let Err(error) = process.enable_log_messages(1) {
+                    log::warn!("messages of the program: {error}");
+                }
                 self.debugger = Some(debugger);
                 self.process = Some(process);
             }
@@ -279,6 +282,14 @@ impl Engine {
 
     pub fn output(&mut self, category: &str, text: &str) {
         self.wire.event("output", json!({ "category": category, "output": text }));
+    }
+
+    /// What the program tells debuggers only.
+    fn logged(&mut self, category: &str, text: &str) {
+        match category {
+            "" => self.output("debug", text),
+            _ => self.output("debug", &format!("{category}: {text}")),
+        }
     }
 
     /// Lets the program go on, once for each time it was stopped.
@@ -386,6 +397,10 @@ impl Engine {
                 self.callback(callback);
                 return Ok(());
             }
+            Callback::Logged { category, text } => {
+                self.logged(&category, &text);
+                None
+            }
             Callback::Exited => {
                 self.callback(callback);
                 bail!("the program has ended");
@@ -465,6 +480,10 @@ impl Engine {
                 if let Ok(id) = thread.id() {
                     self.held.retain(|(held, _)| *held != id);
                 }
+                self.go();
+            }
+            Callback::Logged { category, text } => {
+                self.logged(&category, &text);
                 self.go();
             }
             Callback::Exited => {

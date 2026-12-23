@@ -42,6 +42,8 @@ pub enum Event {
     Ready,
     Stopped { thread: i64, reason: String, text: String },
     Output(String),
+    /// What it told only the debugger.
+    Log(String),
     /// A breakpoint was bound to code, or lost it.
     Breakpoint { id: i64, verified: bool },
     /// A breakpoint that was to stop once has done so.
@@ -620,6 +622,7 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
         "output" => match body["category"].as_str() {
             // The debugger's own are what breakpoints print.
             Some("stdout" | "stderr" | "console") => Event::Output(string(&body["output"])),
+            Some("debug") => Event::Log(string(&body["output"])),
             _ => return log::debug!("debugger: {}", string(&body["output"]).trim_end()),
         },
         "breakpoint" if body["reason"] == "removed" => Event::Removed(number(&body["breakpoint"]["id"])),

@@ -38,6 +38,11 @@ pub enum Callback {
     ModuleLoaded(Module),
     ModuleUnloaded(Module),
     ThreadEnded(Thread),
+    /// `Debug.WriteLine()`, `Trace.WriteLine()` or `Debugger.Log()`
+    Logged {
+        category: String,
+        text: String,
+    },
     /// Old code is about to run a line that has new code.
     Remap {
         thread: Thread,
@@ -179,6 +184,19 @@ unsafe extern "system" fn thread_ended(this: Raw, _: Raw, thread: Raw) -> i32 {
     unsafe { send::<0>(this, lent(thread).map(Callback::ThreadEnded)) }
 }
 
+unsafe extern "system" fn logged(this: Raw, _: Raw, _: Raw, _: i32, category: *const u16, text: *const u16) -> i32 {
+    unsafe { send::<0>(this, Ok(Callback::Logged { category: string(category), text: string(text) })) }
+}
+
+/// Copies a string that ends with a zero.
+unsafe fn string(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let length = unsafe { (0..).take_while(|at| *text.add(*at) != 0).count() };
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
+}
+
 unsafe extern "system" fn failed(this: Raw, _: Raw, code: i32, _: u32) -> i32 {
     unsafe { send::<0>(this, Ok(Callback::Failed(code))) }
 }
@@ -211,6 +229,7 @@ fn tables() -> Tables {
     managed[13] = module_loaded as Method;
     managed[14] = module_unloaded as Method;
     managed[17] = failed as Method;
+    managed[18] = logged as Method;
     let mut second = vec![query::<1> as Method, add::<1> as Method, release::<1> as Method];
     second.resize(11, other::<1> as Method);
     second[3] = remap as Method;

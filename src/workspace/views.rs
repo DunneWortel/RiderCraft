@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{
-    Workspace, chosen_tab, frame, lit,
+    Workspace, chosen_tab, frame, lines, lit,
     graph::{Stack, Thread, merge, ways},
 };
 use crate::{
@@ -32,6 +32,8 @@ pub(super) enum View {
     Frames,
     /// What the program printed.
     Console,
+    /// What it told only the debugger.
+    Log,
     Stacks,
     /// The classes on the heap.
     Memory,
@@ -113,7 +115,7 @@ enum Answer {
 
 async fn ask(client: Client, view: View, place: Place) -> anyhow::Result<Answer> {
     Ok(match view {
-        View::Frames | View::Console | View::Memory => Answer::Nothing,
+        View::Frames | View::Console | View::Log | View::Memory => Answer::Nothing,
         View::Modules => Answer::Modules(client.modules().await?),
         View::Tasks => Answer::Tasks(client.tasks().await?),
         View::Stacks => {
@@ -240,6 +242,7 @@ impl Workspace {
         let tabs = [
             ("Threads & Variables", icons::THREADS, View::Frames),
             ("Console", icons::CONSOLE, View::Console),
+            ("Debug Output", icons::CONSOLE, View::Log),
             ("Parallel Stacks", icons::STACKS, View::Stacks),
             ("Memory", icons::MEMORY, View::Memory),
             ("Modules", icons::MODULES, View::Modules),
@@ -278,6 +281,14 @@ impl Workspace {
         let say = |text: SharedString| {
             div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(text).into_any_element()
         };
+        if self.debugger.view == View::Log {
+            let log = &self.debugger.log;
+            if log.lines.is_empty() {
+                return say("What the program writes with Debug and Trace appears here".into());
+            }
+            let list = lines("log", log.lines.clone()).track_scroll(&log.scroll);
+            return look::code(list.size_full().py(px(4.)), cx).into_any_element();
+        }
         let Some(session) = session else { return say("Nothing is being debugged".into()) };
         let (view, found) = (self.debugger.view, &session.found);
         if view == View::Memory {
@@ -287,7 +298,7 @@ impl Workspace {
             return look::code(self.render_output().size_full().py(px(4.)), cx).into_any_element();
         }
         let empty = match view {
-            View::Frames | View::Console | View::Memory | View::Bytes => false,
+            View::Frames | View::Console | View::Log | View::Memory | View::Bytes => false,
             View::Stacks => found.stacks.is_empty(),
             View::Modules => found.modules.is_empty(),
             View::Tasks => found.tasks.is_empty(),
