@@ -1094,7 +1094,7 @@ throw new InvalidOperationException("done for");
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
                     Event::Output(text) => output.push_str(&text),
-                    Event::Breakpoint { .. } | Event::Modules => {}
+                    Event::Breakpoint { .. } | Event::Modules | Event::Log(_) => {}
                     event => return event,
                 }
             };
@@ -1217,7 +1217,7 @@ throw new InvalidOperationException("done for");
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
                     Event::Output(text) => output.push_str(&text),
-                    Event::Breakpoint { .. } | Event::Changed | Event::Modules => {}
+                    Event::Breakpoint { .. } | Event::Changed | Event::Modules | Event::Log(_) => {}
                     event => return event,
                 }
             };

@@ -292,6 +292,26 @@ impl Engine {
         }
     }
 
+    fn tell_thread(&mut self, what: &str, thread: &com::Thread) {
+        if let Ok(id) = thread.id() {
+            self.output("debug", &format!("{what} thread {id}\n"));
+        }
+    }
+
+    /// Where a module came from, and whether its symbols were there.
+    fn tell_module(&mut self, at: usize) {
+        let unit = &self.units.all[at];
+        let (path, domain) = (unit.path.display(), unit.app_domain().unwrap_or_default());
+        let symbols = match &unit.pdb_path {
+            Some(pdb) if unit.pdb.is_some() => format!("were loaded from '{}'", pdb.display()),
+            _ if unit.pdb.is_some() => "were loaded".into(),
+            _ => "were not found".into(),
+        };
+        let text =
+            format!("Loaded module '{path}' in application domain {domain}\nSymbols for module '{path}' {symbols}\n");
+        self.output("debug", &text);
+    }
+
     /// Lets the program go on, once for each time it was stopped.
     pub fn go_on(&self) -> com::Result<()> {
         self.forget_frames();
@@ -401,6 +421,14 @@ impl Engine {
                 self.logged(&category, &text);
                 None
             }
+            Callback::ThreadStarted(thread) => {
+                self.tell_thread("Started", thread);
+                None
+            }
+            Callback::ThreadEnded(thread) => {
+                self.tell_thread("Ended", thread);
+                None
+            }
             Callback::Exited => {
                 self.callback(callback);
                 bail!("the program has ended");
@@ -476,7 +504,12 @@ impl Engine {
                     self.go();
                 }
             }
+            Callback::ThreadStarted(thread) => {
+                self.tell_thread("Started", &thread);
+                self.go();
+            }
             Callback::ThreadEnded(thread) => {
+                self.tell_thread("Ended", &thread);
                 if let Ok(id) = thread.id() {
                     self.held.retain(|(held, _)| *held != id);
                 }
@@ -639,6 +672,7 @@ impl Engine {
             }
         }
         self.wire.event("module", json!({ "reason": "new", "module": self.module(at) }));
+        self.tell_module(at);
     }
 
     /// Takes a module for the user's if its sources are here.

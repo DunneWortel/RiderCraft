@@ -172,7 +172,8 @@ impl Session {
                 true => self.message(names[0]),
                 false => self.events.remove(0),
             };
-            if names.iter().any(|name| event["event"] == *name) {
+            // What the debugger itself tells comes at any time, so nothing waits for it.
+            if names.iter().any(|name| event["event"] == *name) && event["body"]["category"] != "debug" {
                 return event;
             }
         }
@@ -418,11 +419,22 @@ fn messages_for_the_debugger_arrive() {
     each(&ALL, |net| {
         let mut s = Session::start(net, &["log"], &["log"]);
         assert_eq!(s.stop(), "breakpoint log");
-        assert_eq!(s.log.replace('\r', ""), "counted\nhalf Sales: a line\nStock: é is low\n");
+        let (own, told): (Vec<_>, Vec<_>) = s.log.lines().partition(|line| {
+            ["Loaded module '", "Symbols for module '", "Started thread ", "Ended thread "]
+                .iter()
+                .any(|start| line.starts_with(start))
+        });
+        assert_eq!(told, ["counted", "half Sales: a line", "Stock: é is low"]);
+        assert!(own.iter().any(|line| line.starts_with("Started thread ")), "{own:?}");
+        let about = |start: &str, end: &str| own.iter().any(|line| line.starts_with(start) && line.contains(end));
+        assert!(about("Loaded module '", "System.Private.CoreLib.dll' in application domain "), "{own:?}");
+        assert!(about("Symbols for module '", "System.Private.CoreLib.dll' were not found"), "{own:?}");
+        assert!(about("Symbols for module '", ".pdb'"), "{own:?}");
         assert_eq!(s.eval("Told(5)"), "5");
         s.ask("continue", json!({ "threadId": s.thread }));
         assert_eq!(s.stop(), "exited 7");
-        assert!(s.log.replace('\r', "").ends_with("low\ntold 5\ntold 1\n"), "{}", s.log);
+        let told: Vec<_> = s.log.lines().filter(|line| line.starts_with("told ")).collect();
+        assert_eq!(told, ["told 5", "told 1"], "{}", s.log);
         assert!(s.output.contains("printed") && !s.output.contains("told"), "{}", s.output);
     });
 }
