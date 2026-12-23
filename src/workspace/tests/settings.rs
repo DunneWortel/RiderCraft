@@ -115,6 +115,36 @@ fn a_question_does_not_save(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_question_inside_the_window_takes_the_keys(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    cx.update(|_, cx| crate::question::ask_inside(cx));
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("zero ");
+    let asked = |cx: &mut VisualTestContext| cx.update(|window, _| window.has_active_prompt());
+    let open = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents.len());
+
+    // Escape is Cancel, and what is typed does not get into the file.
+    cx.simulate_keystrokes("secondary-w");
+    assert!(asked(cx));
+    let before = text(&this, cx);
+    cx.simulate_keystrokes("x secondary-w escape");
+    cx.run_until_parked();
+    assert_eq!((asked(cx), open(cx), text(&this, cx)), (false, 1, before));
+
+    // A click beside it does nothing.
+    cx.simulate_keystrokes("secondary-w");
+    cx.simulate_click(gpui_kit::point(gpui_kit::px(5.), gpui_kit::px(5.)), gpui_kit::Modifiers::none());
+    assert!(asked(cx));
+
+    // Save, Don't Save, Cancel.
+    cx.simulate_keystrokes("tab right left shift-tab tab enter");
+    cx.run_until_parked();
+    assert_eq!((asked(cx), open(cx)), (false, 0));
+    assert!(sample.read("App/Program.cs").starts_with("one"));
+}
+
+#[gpui_kit::test]
 fn notifications_appear_where_they_should(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);

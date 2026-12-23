@@ -16,6 +16,7 @@ mod packages;
 mod processes;
 mod plugins;
 mod profiler;
+mod question;
 mod recent;
 mod search;
 mod settings;
@@ -67,6 +68,8 @@ fn main() {
     gpui_kit::application().with_assets(look::Assets).run(move |cx| {
         gpui_kit::init(cx);
         look::apply(cx);
+        #[cfg(target_os = "linux")]
+        question::ask_inside(cx);
         let reopens = settings::Settings::of(cx).reopen;
         let target = target.or_else(|| settings::last_solution().filter(|_| reopens));
         let options = WindowOptions {

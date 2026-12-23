@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use gpui_kit::component::{kbd::Kbd, scroll::ScrollableElement as _};
 
 use super::{plugins::RunPluginCommand, *};
+use crate::question::{NextAnswer, PreviousAnswer};
 
 /// Where the keys of a command work.
 #[derive(Clone, Copy, PartialEq)]
@@ -185,10 +186,11 @@ fn commands() -> Vec<Command> {
 }
 
 /// Keys that move within something open, which are always the same.
-fn fixed() -> [KeyBinding; 11] {
+fn fixed() -> [KeyBinding; 13] {
     let find = Some("Find > Input");
     let hint = Some("Hint > Input");
     let template = Some("Template > Input && mode == editor");
+    let question = Some("Question");
     let filling = Some("Filling > Input && mode == editor");
     [
         KeyBinding::new("tab", NextPlace, template),
@@ -202,6 +204,8 @@ fn fixed() -> [KeyBinding; 11] {
         KeyBinding::new("up", PreviousMatch, find),
         KeyBinding::new("escape", LeaveFind, find),
         KeyBinding::new("shift-escape", LeaveFind, find),
+        KeyBinding::new("tab", NextAnswer, question),
+        KeyBinding::new("shift-tab", PreviousAnswer, question),
     ]
 }
 
