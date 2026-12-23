@@ -628,6 +628,11 @@ fn expression_at(text: &Rope, offset: usize) -> Option<String> {
     (first.is_alphabetic() || first == '_').then_some(found)
 }
 
+/// Whether a text holds only the marks around code, as the server answers for a brace.
+fn says_nothing(text: &str) -> bool {
+    !text.lines().any(|line| !line.starts_with("```") && line.contains(char::is_alphanumeric))
+}
+
 impl HoverProvider for Buffer {
     fn hover(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
         let answer = self.ask_at("textDocument/hover", text, offset);
@@ -652,6 +657,9 @@ impl HoverProvider for Buffer {
                 let known = answer["contents"]["value"].as_str().unwrap_or_default();
                 let shown = format!("```csharp\n{} = {}\n```\n\n{known}", found.name, found.value);
                 answer["contents"] = json!({ "kind": "markdown", "value": shown });
+            }
+            if answer["contents"]["value"].as_str().is_some_and(says_nothing) {
+                return Ok(None);
             }
             let mut hover: Option<Hover> = serde_json::from_value(answer)?;
             if let Some(range) = hover.as_mut().and_then(|hover| hover.range.as_mut()) {
@@ -984,6 +992,12 @@ mod tests {
         assert_eq!(rank("rite", "WriteLine"), Some(4));
         assert_eq!(rank("wx", "WriteLine"), None);
         assert_eq!(matched("wl", "WriteLine").unwrap().1, [0..1, 5..6]);
+    }
+
+    #[test]
+    fn a_brace_has_nothing_to_tell() {
+        assert!(says_nothing("") && says_nothing("```csharp\n  \n```"));
+        assert!(!says_nothing("```csharp\nclass Cart\n```") && !says_nothing("A cart."));
     }
 
     #[test]
