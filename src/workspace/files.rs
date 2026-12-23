@@ -27,9 +27,9 @@ pub(super) enum Row {
 }
 
 /// `dotnet` with one list of arguments.
-type Step = Vec<OsString>;
+pub(super) type Step = Vec<OsString>;
 
-fn step(parts: &[&dyn AsRef<std::ffi::OsStr>]) -> Step {
+pub(super) fn step(parts: &[&dyn AsRef<std::ffi::OsStr>]) -> Step {
     parts.iter().map(|part| part.as_ref().to_os_string()).collect()
 }
 
@@ -119,11 +119,16 @@ impl Workspace {
             }
         }
         if let Some(project) = project.clone() {
+            let packages_of = project.clone();
             if !adds.is_empty() {
                 adds.push(None);
             }
             let act = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.ask_references(project.clone(), w, cx);
             adds.push(Some(item("Project Reference…", Rc::new(act))));
+            let act = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                this.show_packages_of(Some(packages_of.clone()), w, cx)
+            };
+            adds.push(Some(item("NuGet Package…", Rc::new(act))));
         }
         let act = |label: &str, path: &Path, act: fn(&mut Self, PathBuf, &mut Window, &mut Context<Self>)| {
             let path = path.to_path_buf();
@@ -136,6 +141,20 @@ impl Workspace {
                     this.remove_reference(project.clone(), &name, w, cx)
                 };
                 vec![Some(item("Remove Reference", Rc::new(remove)))]
+            }
+            Row::Need { kind, project, name } if kind == "package" => {
+                let of = project.clone();
+                let manage = item("Manage NuGet Packages", Rc::new(move |this, w, cx| {
+                    this.show_packages_of(Some(of.clone()), w, cx)
+                }));
+                let remove = name.map(|name| {
+                    let id = name.split('/').next().unwrap_or_default().to_string();
+                    let act = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                        this.remove_package(&id, vec![project.clone()], w, cx)
+                    };
+                    item("Remove Package", Rc::new(act))
+                });
+                std::iter::once(manage).chain(remove).map(Some).collect()
             }
             Row::Group(_) | Row::Need { .. } => Vec::new(),
             Row::Project(path) => {
@@ -409,6 +428,9 @@ impl Workspace {
                     Err(error) => {
                         this.failed(failed, &error, cx);
                         this.refresh(window, cx);
+                        if std::mem::take(&mut this.packages.working) {
+                            this.read_packages(cx); // Some may have gone well.
+                        }
                     }
                 }
             })

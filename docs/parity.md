@@ -45,7 +45,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Files tab | The folder as it is on disk, with the colours of version control | window, test |
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
-| NuGet | Missing | |
+| NuGet | Search, install, update and remove, for a project or all; vulnerable and deprecated ones are marked; no settings for package sources, no cache view | window, test |
 | Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | window, test |
 | Themes, key maps | One dark theme; the keys are listed but cannot be changed | window, test |
 | Plugins | Not planned | |

@@ -116,6 +116,12 @@ each project that has none. **Edit Configurations…** in it changes their argum
 environment and framework, or makes your own. The program runs in a terminal, where it can ask you for
 input.
 
+### Packages
+
+The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with
+their newer versions and known vulnerabilities. Search in it to install another, in one project or in
+all of them. It uses the package sources that `dotnet` is set up with.
+
 ### Debugging
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition or a
@@ -187,7 +193,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 
 ## Status
 
-RiderCraft is early work in progress. NuGet, plugins and rebinding of keys are missing, and
+RiderCraft is early work in progress. Plugins and rebinding of keys are missing, and
 so are parts of git such as stash and blame.
 
 | Platform | State |

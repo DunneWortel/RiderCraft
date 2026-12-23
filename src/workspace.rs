@@ -60,6 +60,7 @@ mod find;
 mod frame;
 mod graph;
 mod hint;
+mod packages;
 mod page;
 mod preferences;
 mod terminal;
@@ -90,6 +91,7 @@ use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use packages::{Packages, ShowPackages};
 use page::Page;
 use preferences::ShowSettings;
 use terminal::{Running, Shells, ShowTerminal};
@@ -264,6 +266,8 @@ enum Panel {
     Tests,
     Debug,
     Git,
+    /// NuGet.
+    Packages,
     /// The program that was run.
     Run,
     /// Shells.
@@ -313,6 +317,7 @@ pub struct Workspace {
     vcs: Vcs,
     committing: Committing,
     log: Log,
+    packages: Packages,
     peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
@@ -376,6 +381,7 @@ impl Workspace {
             vcs: Vcs::new(window, cx),
             committing: Committing::new(window, cx),
             log: Log::new(window, cx),
+            packages: Packages::new(window, cx),
             peek: None,
             trail: Trail::default(),
             panel: None,
@@ -433,6 +439,7 @@ impl Workspace {
                     this.configurations = Configurations::load(&scan);
                     this.usages = None;
                     this.find.clear();
+                    this.packages.clear();
                     this.tests = Tests::default();
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
@@ -503,11 +510,18 @@ impl Workspace {
                 if scan == *old || scan.solution.path != old.solution.path {
                     return;
                 }
+                let needs = scan.needs != old.needs;
                 this.configurations.follow(&scan);
                 if scan.solution != old.solution {
                     this.start_server(scan.solution.path.clone(), cx);
                 }
                 this.show(scan, cx);
+                if needs && !this.packages.working {
+                    this.packages.stale = true;
+                    if this.panel == Some(Panel::Packages) {
+                        this.read_packages(cx);
+                    }
+                }
             })
             .ok();
         });
@@ -1574,13 +1588,14 @@ impl Workspace {
             Panel::Tests => "Unit Tests",
             Panel::Debug => "Debug",
             Panel::Git => "Git",
+            Panel::Packages => "NuGet",
             Panel::Run => "Run",
             Panel::Terminal => "Terminal",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output | Panel::Git | Panel::Run | Panel::Terminal => self.render_output(),
+            Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1684,6 +1699,7 @@ impl Workspace {
                         _ if shown == Panel::Run => row.child(self.render_run(cx)),
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
+                        _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -1765,6 +1781,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::show_log))
+            .on_action(cx.listener(Self::show_packages))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::update_project))

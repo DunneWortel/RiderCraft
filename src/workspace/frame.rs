@@ -166,6 +166,7 @@ impl Workspace {
                         .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                         .menu_with_disabled("Edit configurations…", Box::new(EditConfigurations), !loaded)
                         .menu("Attach to process…", Box::new(AttachToProcess))
+                        .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings))
@@ -308,6 +309,7 @@ impl Workspace {
                 Panel::Terminal,
                 cx,
             ))
+            .child(self.toggle("toggle-packages", icons::PACKAGES_WINDOW, "NuGet", Panel::Packages, cx))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems", Panel::Problems, cx))
             .child(self.toggle("toggle-git", icons::GIT_WINDOW, "Git (Alt+9)", Panel::Git, cx))
     }
@@ -373,6 +375,9 @@ impl Workspace {
                 }
                 if this.panel == Some(Panel::Git) {
                     this.read_log(cx);
+                }
+                if this.panel == Some(Panel::Packages) && this.packages.stale {
+                    this.read_packages(cx);
                 }
                 cx.notify();
             }));

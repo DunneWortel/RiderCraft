@@ -42,6 +42,7 @@ glyphs! {
     PROBLEMS_WINDOW = 20. "expui/toolwindows/problems@20x20",
     FIND_WINDOW = 20. "expui/toolwindows/find@20x20",
     TESTS_WINDOW = 20. "own/tests",
+    PACKAGES_WINDOW = 20. "own/packages",
     MINIMIZE = 10. "own/minimize",
     MAXIMIZE = 10. "own/maximize",
     UNMAXIMIZE = 10. "own/unmaximize",

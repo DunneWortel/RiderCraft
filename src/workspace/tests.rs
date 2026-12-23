@@ -23,6 +23,7 @@ use crate::{
 mod configurations;
 mod files;
 mod git;
+mod packages;
 mod settings;
 mod terminal;
 

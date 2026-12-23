@@ -106,7 +106,10 @@ pub fn ask(args: &[impl AsRef<OsStr>], dir: &Path) -> Result<String> {
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
     if !done.status.success() {
         let error = String::from_utf8_lossy(&done.stderr).into_owned();
-        bail!("{}", if error.trim().is_empty() { out.trim() } else { error.trim() });
+        let said = if error.trim().is_empty() { out.trim() } else { error.trim() };
+        // Among notes of what it did, only what went wrong counts.
+        let wrong: Vec<&str> = said.lines().filter_map(|line| line.trim().strip_prefix("error: ")).collect();
+        bail!("{}", if wrong.is_empty() { said.to_string() } else { wrong.join("\n") });
     }
     Ok(out)
 }

@@ -11,6 +11,7 @@ mod git;
 mod icons;
 mod look;
 mod lsp;
+mod packages;
 mod processes;
 mod search;
 mod settings;
