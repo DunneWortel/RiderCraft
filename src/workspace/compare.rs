@@ -122,9 +122,12 @@ impl Workspace {
 
     pub(super) fn close_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.comparing();
+        let active = self.leave(self.documents.len());
         self.compare = None;
+        self.active = active;
+        self.settle();
         if shown {
-            self.activate(self.documents.len().saturating_sub(1), window, cx);
+            self.activate(active, window, cx);
         }
         cx.notify();
     }
@@ -158,7 +161,7 @@ impl Workspace {
         self.open_file(&path, at, window, cx);
     }
 
-    pub(super) fn render_change_tab(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(super) fn render_change_tab(&self, shown: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let compare = self.compare.as_ref()?;
         Some(
             chosen_tab(false)
@@ -166,8 +169,8 @@ impl Workspace {
                 .gap(px(5.))
                 .pl(px(7.))
                 .pr(px(2.))
-                .map(|tab| match self.comparing() {
-                    true => lit(tab, true),
+                .map(|tab| match shown {
+                    true => lit(tab, self.comparing()),
                     false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
                 })
                 .on_click(cx.listener(|this, _, w, cx| this.activate(this.documents.len(), w, cx)))

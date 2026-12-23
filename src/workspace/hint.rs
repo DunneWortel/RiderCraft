@@ -64,7 +64,8 @@ impl Workspace {
     /// Asks again when the cursor or the text is no longer what the popup is
     /// about.
     pub(super) fn follow(&mut self, editor: Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let document = self.documents.iter().find(|document| document.editor == editor);
+        // The other tab of the file changes too, but nobody types there.
+        let document = self.documents.get(self.active).filter(|document| document.editor == editor);
         if document.and_then(|document| document.buffer.as_ref()).is_some_and(|b| b.follow(editor.read(cx))) {
             editor.update(cx, |editor, cx| editor.show_completions(window, cx));
         }

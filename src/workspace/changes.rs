@@ -55,10 +55,11 @@ impl Workspace {
             let bases = read.await;
             this.update(cx, |this, cx| {
                 for (path, base) in bases {
-                    let Some(index) = this.documents.iter().position(|d| d.path == path) else { continue };
-                    if this.documents[index].base != base {
-                        this.documents[index].base = base;
-                        this.find_hunks(index, Duration::ZERO, cx);
+                    for index in this.all_at(&path) {
+                        if this.documents[index].base != base {
+                            this.documents[index].base = base.clone();
+                            this.find_hunks(index, Duration::ZERO, cx);
+                        }
                     }
                 }
             })

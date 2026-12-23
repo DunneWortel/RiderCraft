@@ -25,6 +25,7 @@ mod files;
 mod git;
 mod packages;
 mod settings;
+mod split;
 mod terminal;
 
 /// A solution of one project in a folder of its own, removed at the end.

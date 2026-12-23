@@ -376,7 +376,11 @@ impl Workspace {
             return None;
         }
         let path = path.to_path_buf();
-        let edits = cx.subscribe(editor, move |this, _, event: &InputEditsEvent, _| {
+        let edits = cx.subscribe(editor, move |this, editor, event: &InputEditsEvent, _| {
+            // The file's other tab changes in the same way.
+            if this.documents.iter().find(|document| document.path == path).is_some_and(|first| first.editor != editor) {
+                return;
+            }
             let mut marks = this.debugger.marks.borrow_mut();
             for (edit, text) in event.edits() {
                 marks.follow(&path, edit, text);
@@ -481,8 +485,10 @@ impl Workspace {
         for document in &self.documents {
             self.show_stops(document, cx);
         }
-        if let Some(document) = self.documents.get(self.active) {
-            document.editor.update(cx, |_, cx| cx.notify());
+        for index in [false, true].into_iter().filter_map(|right| self.front(right)) {
+            if let Some(document) = self.documents.get(index) {
+                document.editor.update(cx, |_, cx| cx.notify());
+            }
         }
         cx.notify();
     }

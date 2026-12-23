@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Result;
 use futures::{
     StreamExt as _,
     channel::{mpsc::UnboundedReceiver, oneshot},
@@ -63,6 +64,7 @@ mod hint;
 mod packages;
 mod page;
 mod preferences;
+mod split;
 mod terminal;
 mod testing;
 mod heap;
@@ -94,6 +96,7 @@ use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use packages::{Packages, ShowPackages};
 use page::Page;
 use preferences::ShowSettings;
+use split::Split;
 use terminal::{Running, Shells, ShowTerminal};
 use testing::{TestRun, Tests};
 use vcs::Vcs;
@@ -189,6 +192,10 @@ struct Document {
     stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
+    /// Whether it is on the second side of a split.
+    right: bool,
+    /// Whether its last change came from the file's other tab.
+    echo: bool,
     /// The language server's side of a C# file.
     buffer: Option<Rc<Buffer>>,
     page: Rc<Page>,
@@ -325,7 +332,7 @@ pub struct Workspace {
     output_scroll: UniformListScrollHandle,
     /// Whether keys go to the code.
     typing: bool,
-    tab_scroll: ScrollHandle,
+    split: Split,
     /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
@@ -388,7 +395,7 @@ impl Workspace {
             output: Rc::default(),
             output_scroll: UniformListScrollHandle::new(),
             typing: false,
-            tab_scroll: ScrollHandle::new(),
+            split: Split::default(),
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
@@ -657,6 +664,8 @@ impl Workspace {
 
     /// Hands an open C# file to the server.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.documents.get(index).map(|document| document.path.clone()) else { return };
+        let shared = self.all_at(&path).into_iter().find_map(|other| self.documents[other].buffer.clone());
         let (Some(client), Some(document)) = (&self.server, self.documents.get_mut(index)) else {
             return;
         };
@@ -666,8 +675,10 @@ impl Workspace {
         let Ok(uri) = lsp::uri(&document.path) else { return };
         let this = cx.entity().downgrade();
         let client = client.clone();
+        // The file's other tab may have told the server about it.
+        let shared = shared.filter(|_| document.buffer.is_none());
         document.buffer = Some(document.editor.update(cx, |editor, cx| {
-            let buffer = Buffer::open(client, uri, editor.text());
+            let buffer = shared.unwrap_or_else(|| Buffer::open(client, uri, editor.text()));
             buffer.attach(editor);
             buffer.show_values(self.debugger.paused.clone());
             editor.lsp_mut().code_action_providers = vec![Rc::new(Fixes::new(this.clone()))];
@@ -783,77 +794,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = match self.documents.iter().position(|d| d.path == path) {
+        let index = match self.open_at(path) {
             Some(index) => index,
-            None => {
-                let (text, format, stamp) = match document::load(path) {
-                    Ok(loaded) => loaded,
-                    Err(error) => {
-                        return self.set_status(format!("{}: {error:#}", path.display()), cx);
-                    }
-                };
-                let editor = cx.new(|cx| {
-                    EditorState::new(window, cx)
-                        .language(document::language(path))
-                        .line_number(true)
-                        .soft_wrap(Settings::of(cx).soft_wrap)
-                        .searchable(true)
-                        .default_value(text)
-                });
-                let typed = cx.subscribe(&editor, Self::typed);
-                let moved = cx.observe_in(&editor, window, Self::follow);
-                let changes = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Blur) {
-                        this.hint = None;
-                        cx.notify();
-                    }
-                    if matches!(event, InputEvent::Change)
-                        && let Some(document) =
-                            this.documents.iter_mut().find(|d| d.editor == editor)
-                    {
-                        document.dirty = true;
-                        cx.notify();
-                        let index = this.documents.iter().position(|d| d.editor == editor);
-                        this.check(index.unwrap_or_default(), CHECK_DELAY, cx);
-                        this.find_hunks(index.unwrap_or_default(), changes::HUNK_DELAY, cx);
-                        this.peek = None;
-                    }
-                });
-                let mut events = vec![changes, typed, moved];
-                let page = Rc::<Page>::default();
-                let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
-                    events.push(edits);
-                    editor.update(cx, page::stops)
-                });
-                editor.update(cx, |editor, cx| page::dress(editor, &page, window, cx));
-                let followed = page.clone();
-                events.push(cx.subscribe(&editor, move |_, editor, event: &InputEditsEvent, cx| {
-                    for (edit, text) in event.edits() {
-                        followed.follow(edit, text);
-                    }
-                    editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
-                }));
-                self.documents.push(Document {
-                    path: path.to_path_buf(),
-                    format,
-                    stamp,
-                    editor,
-                    dirty: false,
-                    buffer: None,
-                    page,
-                    stops,
-                    base: None,
-                    hunks: Rc::default(),
-                    _hunks: gpui_kit::Task::ready(()),
-                    _check: gpui_kit::Task::ready(()),
-                    _events: events,
-                });
-                let index = self.documents.len() - 1;
-                self.connect(index, cx);
-                self.show_stops(&self.documents[index], cx);
-                self.read_bases(cx);
-                index
-            }
+            None => match self.open_view(path, self.side(self.active), window, cx) {
+                Ok(index) => index,
+                Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
+            },
         };
         self.activate(index, window, cx);
         if let Some(at) = at {
@@ -866,10 +812,93 @@ impl Workspace {
         }
     }
 
+    /// Opens a tab, which starts as the file's other one if there is one.
+    fn open_view(&mut self, path: &Path, right: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
+        let (text, format, stamp, dirty) = match self.open_at(path).map(|index| &self.documents[index]) {
+            Some(other) => (other.editor.read(cx).value().to_string(), other.format, other.stamp, other.dirty),
+            None => {
+                let (text, format, stamp) = document::load(path)?;
+                (text, format, stamp, false)
+            }
+        };
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(document::language(path))
+                .line_number(true)
+                .soft_wrap(Settings::of(cx).soft_wrap)
+                .searchable(true)
+                .default_value(text)
+        });
+        let typed = cx.subscribe(&editor, Self::typed);
+        let moved = cx.observe_in(&editor, window, Self::follow);
+        let changes = cx.subscribe_in(&editor, window, |this, editor, event: &InputEvent, window, cx| {
+            let Some(index) = this.documents.iter().position(|d| d.editor == *editor) else { return };
+            match event {
+                InputEvent::Blur => {
+                    this.hint = None;
+                    cx.notify();
+                }
+                InputEvent::Focus if this.front(this.side(index)) == Some(index) && index != this.active => {
+                    this.turn_to(index);
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    if !std::mem::take(&mut this.documents[index].echo) {
+                        this.spread(index, window, cx);
+                    }
+                    cx.notify();
+                    this.check(index, CHECK_DELAY, cx);
+                    this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.peek = None;
+                }
+                _ => {}
+            }
+        });
+        let mut events = vec![changes, typed, moved];
+        let page = Rc::<Page>::default();
+        let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
+            events.push(edits);
+            editor.update(cx, page::stops)
+        });
+        editor.update(cx, |editor, cx| page::dress(editor, &page, window, cx));
+        let followed = page.clone();
+        events.push(cx.subscribe(&editor, move |_, editor, event: &InputEditsEvent, cx| {
+            for (edit, text) in event.edits() {
+                followed.follow(edit, text);
+            }
+            editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
+        }));
+        // The compared change comes after the documents.
+        let comparing = self.comparing();
+        self.documents.push(Document {
+            path: path.to_path_buf(),
+            format,
+            stamp,
+            editor,
+            dirty,
+            right,
+            echo: false,
+            buffer: None,
+            page,
+            stops,
+            base: None,
+            hunks: Rc::default(),
+            _hunks: gpui_kit::Task::ready(()),
+            _check: gpui_kit::Task::ready(()),
+            _events: events,
+        });
+        self.active += comparing as usize;
+        let index = self.documents.len() - 1;
+        self.connect(index, cx);
+        self.show_stops(&self.documents[index], cx);
+        self.read_bases(cx);
+        Ok(index)
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = index;
+        self.turn_to(index);
         self.peek = None;
-        self.tab_scroll.scroll_to_item(index);
+        self.show_tab(index);
         match self.documents.get(index) {
             Some(document) => document.editor.update(cx, |editor, cx| editor.focus(window, cx)),
             None => self.focus.focus(window, cx),
@@ -879,6 +908,12 @@ impl Workspace {
 
     /// Replaces an open file's text with what is on disk.
     fn reload(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        for index in self.all_at(&self.documents[index].path.clone()) {
+            self.reload_view(index, bytes.clone(), window, cx);
+        }
+    }
+
+    fn reload_view(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let document = &mut self.documents[index];
         let name = document.name();
         let stamp = Stamp::of(&bytes);
@@ -928,6 +963,9 @@ impl Workspace {
             || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
         let result = document.save(cx);
         let saved = matches!(result, Ok(true));
+        if saved {
+            self.saved_at(index);
+        }
         let status = match result {
             Ok(true) => format!("Saved {name}"),
             Ok(false) => {
@@ -962,7 +1000,10 @@ impl Workspace {
             }
             let name = document.name();
             match document.save(cx) {
-                Ok(true) => saved = true,
+                Ok(true) => {
+                    self.saved_at(index);
+                    saved = true;
+                }
                 Ok(false) => {
                     let path = document.path.clone();
                     let notice = Notice::new(Group::Files, Level::Warning, format!("{name} was not saved"))
@@ -1077,7 +1118,8 @@ impl Workspace {
         let Some(document) = self.documents.get(index) else {
             return;
         };
-        if !document.dirty {
+        // What is in another tab too is not lost.
+        if !document.dirty || self.all_at(&document.path).len() > 1 {
             return self.remove(index, window, cx);
         }
         let path = document.path.clone();
@@ -1111,23 +1153,26 @@ impl Workspace {
     }
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.leave(index);
         let document = self.documents.remove(index);
-        if let Some(buffer) = &document.buffer {
+        self.active = active;
+        self.settle();
+        let last = self.all_at(&document.path).is_empty();
+        if let Some(buffer) = document.buffer.as_ref().filter(|_| last) {
             buffer.close();
         }
-        if document.dirty {
+        if document.dirty && last {
             // They were about text that is gone now.
             self.checked.remove(&document.path);
             self.list_problems();
         }
-        let active = if index < self.active { self.active - 1 } else { self.active };
-        let last = if self.compare.is_some() { self.documents.len() } else { self.documents.len().saturating_sub(1) };
-        self.activate(active.min(last), window, cx);
+        self.activate(active, window, cx);
     }
 
     /// Asks about unsaved files; closes the window itself once answered.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.documents.iter().filter(|d| d.dirty).count();
+        let unsaved: HashSet<_> = self.documents.iter().filter(|d| d.dirty).map(|d| &d.path).collect();
+        let unsaved = unsaved.len();
         if unsaved == 0 {
             self.stop_job(cx);
             return true;
@@ -1467,102 +1512,6 @@ impl Workspace {
             })))
     }
 
-    fn render_editors(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let tabs = self.documents.iter().enumerate().map(|(index, document)| {
-            let this = this.clone();
-            let active = index == self.active;
-            chosen_tab(false)
-                .id(index)
-                .gap(px(5.))
-                .pl(px(7.))
-                .pr(px(2.))
-                .map(|tab| match active {
-                    true => lit(tab, self.typing),
-                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
-                })
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    let here = this.here(cx);
-                    this.activate(index, w, cx);
-                    this.trail.left(here, this.here(cx));
-                }))
-                .child(icons::file(&document.path))
-                .child(
-                    div()
-                        .pt(px(1.))
-                        .when_some(self.vcs.kinds.get(&document.path), |name, kind| {
-                            name.text_color(vcs::color(*kind))
-                        })
-                        .child(match document.dirty {
-                            true => format!("{} •", document.name()),
-                            false => document.name(),
-                        }),
-                )
-                .child(
-                    frame::tool(("close", index), icons::CLOSE, 18., "Close (Ctrl+W)", true)
-                        .ml(px(-3.))
-                        .rounded(px(4.))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            this.update(cx, |this, cx| this.close(index, window, cx)).ok();
-                        }),
-                )
-        });
-        let tabs: Vec<_> = tabs.collect();
-        let tabs = header()
-            .id("documents")
-            .gap(px(4.))
-            .px(px(6.))
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll)
-            .children(tabs)
-            .children(self.render_change_tab(cx));
-        card(cx)
-            .map(|area| match self.documents.get(self.active) {
-                Some(document) => area
-                    .child(tabs)
-                    .child(
-                        self.with_hint(div(), &document.editor, cx)
-                            .flex_1()
-                            .min_h_0()
-                            .relative()
-                            .capture_any_mouse_down(cx.listener(Self::click_page))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(
-                                div().h_full().ml(px(-page::INSET)).child(
-                                    Editor::new(&document.editor)
-                                        // The size without space above the code.
-                                        .xsmall()
-                                        .gutter_style(page::gutter_style(cx))
-                                        .h_full()
-                                        .line_height(px(look::code_line(cx)))
-                                        .font_features(look::features(cx))
-                                        .bordered(false)
-                                        .readonly(document.generated())
-                                        .when(document.buffer.is_some(), |editor| {
-                                            let state = document.editor.clone();
-                                            let readonly = document.generated();
-                                            editor.context_menu(move |menu, _, cx| {
-                                                code::menu(menu, &state, readonly, cx)
-                                            })
-                                        }),
-                                ),
-                            )
-                            .child(self.render_page(document, cx))
-                            .children(self.render_beside(document, cx))
-                            .children(self.render_tally(document, cx))
-                            .children(self.render_peek(cx)),
-                    ),
-                None if let Some(compare) = &self.compare => area.child(tabs).child(self.render_change(compare, cx)),
-                None => area
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(shortcuts(self.scan.is_some(), cx)),
-            })
-            .child(corners())
-    }
-
     fn render_output(&self) -> UniformList {
         lines("output", self.output.clone()).track_scroll(&self.output_scroll)
     }
@@ -1752,6 +1701,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::close_others))
+            .on_action(cx.listener(Self::close_every))
+            .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::split_and_move))
+            .on_action(cx.listener(Self::unsplit))
+            .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
             .on_action(cx.listener(|this, _: &Run, w, cx| this.start(Task::Run, w, cx)))
             .on_action(cx.listener(Self::debug))
