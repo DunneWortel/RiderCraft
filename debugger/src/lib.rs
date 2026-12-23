@@ -31,6 +31,7 @@ mod waiters;
 
 pub use memory::{decode, encode};
 pub use nearby::names;
+pub use pdb::source;
 use serde_json::Value;
 
 /// Everything the engine waits for comes through one queue.

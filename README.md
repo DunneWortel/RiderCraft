@@ -143,6 +143,11 @@ that RiderCraft attached to lets it run on.
 ran: by project, type and method in the Coverage panel, and by colour beside the lines. It is measured
 with Microsoft's `dotnet-coverage`, which RiderCraft offers to download the first time.
 
+**Run with Profiler** says where a program spends its time, and **Profile Process…** does so for one
+that already runs. The Profiler panel shows it as a tree of calls, or as a list with the slowest
+methods first; double-click a method to go to its source. Time in which a thread only waits is left
+out until you ask for it with Waiting. Nothing has to be installed for it.
+
 ### Version control
 
 Version control is git, through the `git` command. The button with the branch in the title bar has

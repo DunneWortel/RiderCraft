@@ -101,12 +101,17 @@ fn endpoints() -> Vec<(u32, String)> {
 }
 
 #[cfg(windows)]
-fn connect(place: &str) -> std::io::Result<std::fs::File> {
+pub type Stream = std::fs::File;
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+fn connect(place: &str) -> std::io::Result<Stream> {
     std::fs::OpenOptions::new().read(true).write(true).open(place)
 }
 
 #[cfg(unix)]
-fn connect(place: &str) -> std::io::Result<std::os::unix::net::UnixStream> {
+fn connect(place: &str) -> std::io::Result<Stream> {
     let stream = std::os::unix::net::UnixStream::connect(place)?;
     stream.set_read_timeout(Some(PATIENCE))?;
     Ok(stream)
@@ -119,10 +124,23 @@ fn ask(place: &str) -> Result<Process> {
 }
 
 fn exchange(place: &str, command: u8) -> Result<Process> {
+    let (_, body) = send(place, [4, command], &[])?;
+    parse(&body).context("an answer that is too short")
+}
+
+/// Where a program listens, once it does.
+pub fn endpoint(id: u32) -> Option<String> {
+    endpoints().into_iter().find(|(of, _)| *of == id).map(|(_, place)| place)
+}
+
+/// Sends a command. Returns the connection with the answer.
+pub fn send(place: &str, command: [u8; 2], body: &[u8]) -> Result<(Stream, Vec<u8>)> {
     let mut stream = connect(place)?;
     let mut question = MAGIC.to_vec();
-    question.extend((HEADER as u16).to_le_bytes());
-    question.extend([4, command, 0, 0]);
+    question.extend(u16::try_from(HEADER + body.len())?.to_le_bytes());
+    question.extend(command);
+    question.extend([0, 0]);
+    question.extend(body);
     stream.write_all(&question)?;
     let mut header = [0; HEADER];
     stream.read_exact(&mut header)?;
@@ -130,7 +148,7 @@ fn exchange(place: &str, command: u8) -> Result<Process> {
     let size = u16::from_le_bytes([header[14], header[15]]) as usize;
     let mut body = vec![0; size.saturating_sub(HEADER)];
     stream.read_exact(&mut body)?;
-    parse(&body).context("an answer that is too short")
+    Ok((stream, body))
 }
 
 /// Reads the answer: the process, a cookie, and then texts.

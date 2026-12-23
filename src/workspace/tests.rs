@@ -25,6 +25,7 @@ mod coverage;
 mod files;
 mod git;
 mod packages;
+mod profiler;
 mod settings;
 mod snippets;
 mod split;
@@ -1272,7 +1273,7 @@ fn running_programs_are_listed_and_narrowed(cx: &mut TestAppContext) {
         runtime: "10.0.1".into(),
     };
     let programs = this.update_in(cx, |_, window, cx| {
-        cx.new(|cx| super::attach::Programs::new(None, window, cx))
+        cx.new(|cx| super::attach::Programs::new(None, "Attach", window, cx))
     });
     let shown = |cx: &mut VisualTestContext| -> Vec<u32> {
         programs.read_with(cx, |programs, _| programs.shown.iter().map(|process| process.id).collect())

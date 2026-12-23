@@ -355,8 +355,12 @@ impl Workspace {
             },
             cx,
         )?;
+        let measured = view.read(cx).process().filter(|_| how.task == Task::Profile);
         self.watch_program(name.to_string().into(), view, how, window, cx);
         self.set_status(format!("Running {name}"), cx);
+        if let Some(process) = measured {
+            self.measure(name.to_string().into(), process, true, cx);
+        }
         Ok(())
     }
 
@@ -410,18 +414,32 @@ impl Workspace {
         if std::mem::replace(&mut running.stopping, true) {
             return view.read(cx).end();
         }
+        let (profiled, covered) = (running.how.task == Task::Profile, running.how.report.is_some());
+        if profiled && self.measures_before_end(cx) {
+            return;
+        }
         // The tool that measures it would keep Ctrl+C to itself. It needs a
         // moment to write what it found.
-        let patience = match running.how.report {
-            Some(_) => {
+        let patience = match covered {
+            true => {
                 view.read(cx).end_inner();
                 PATIENCE * 10
             }
-            None => {
-                view.update(cx, |view, _| view.interrupt());
-                PATIENCE
-            }
+            false => return self.interrupt_program(cx),
         };
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(patience).await;
+            view.update(cx, |view, _| view.end());
+        })
+        .detach();
+    }
+
+    /// Ends the program as Ctrl+C does, and if that does nothing, at once.
+    pub(super) fn interrupt_program(&mut self, cx: &mut Context<Self>) {
+        let Some(running) = self.running.as_ref().filter(|running| running.live) else { return };
+        let view = running.view.clone();
+        view.update(cx, |view, _| view.interrupt());
+        let patience = PATIENCE;
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(patience).await;
             view.update(cx, |view, _| view.end());

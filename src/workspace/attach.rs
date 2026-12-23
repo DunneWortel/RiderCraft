@@ -21,6 +21,7 @@ pub(super) struct Programs {
     all: Vec<Process>,
     pub shown: Vec<Process>,
     asking: bool,
+    hint: &'static str,
     _ask: gpui_kit::Task<()>,
 }
 
@@ -31,7 +32,7 @@ impl EventEmitter<Picked> for Programs {}
 
 impl Programs {
     /// `folder` is the solution's; its programs come first.
-    pub fn new(folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(folder: Option<PathBuf>, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.set_loading(true, window, cx));
         let look = cx.background_spawn(async { processes::list(&HashSet::new()) });
@@ -43,7 +44,7 @@ impl Programs {
             })
             .ok();
         });
-        Self { state, all: Vec::new(), shown: Vec::new(), asking: true, _ask }
+        Self { state, all: Vec::new(), shown: Vec::new(), asking: true, hint, _ask }
     }
 
     pub fn take(&mut self, mut found: Vec<Process>, folder: Option<&std::path::Path>, cx: &mut Context<Self>) {
@@ -95,7 +96,7 @@ impl Render for Programs {
         let palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
-            .placeholder("Attach to a running .NET program")
+            .placeholder(self.hint)
             .group(CommandGroup::new().label("Running .NET programs").items(self.shown.iter().map(item)))
             .empty(move |_, _, _| {
                 let text = if asking { "Looking…" } else { "No such program runs" };
@@ -121,19 +122,28 @@ impl Workspace {
         if self.debugger.session.is_some() {
             return self.set_status("Something is being debugged already", cx);
         }
+        self.choose_process("Attach to a running .NET program", window, cx, |this, process, window, cx| {
+            let target = Target::Process { id: process.id, greets: false };
+            this.debug_target(process.name, move || Ok(target), window, cx);
+        });
+    }
+
+    /// Lets the user choose a running program, and goes on with it.
+    pub(super) fn choose_process(
+        &mut self,
+        hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, Process, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if window.has_active_dialog(cx) {
             return;
         }
         let folder = self.scan.as_ref().map(|scan| scan.solution.dir().to_path_buf());
-        let programs = cx.new(|cx| Programs::new(folder, window, cx));
-        self.show_programs(programs, window, cx);
-    }
-
-    pub(super) fn show_programs(&mut self, programs: Entity<Programs>, window: &mut Window, cx: &mut Context<Self>) {
-        cx.subscribe_in(&programs, window, |this, _, Picked(process), window, cx| {
+        let programs = cx.new(|cx| Programs::new(folder, hint, window, cx));
+        cx.subscribe_in(&programs, window, move |this, _, Picked(process), window, cx| {
             window.close_dialog(cx);
-            let target = Target::Process { id: process.id, greets: false };
-            this.debug_target(process.name.clone(), move || Ok(target), window, cx);
+            then(this, process.clone(), window, cx);
         })
         .detach();
         let opening = std::cell::Cell::new(true);

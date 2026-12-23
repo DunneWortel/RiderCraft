@@ -249,6 +249,14 @@ impl Terminal {
         self.link.resize(self.size);
     }
 
+    /// The number of the program's process.
+    pub fn process(&self) -> Option<u32> {
+        match &self.link {
+            Link::Program(pty) => Some(pty.id()),
+            _ => None,
+        }
+    }
+
     /// Ends the program and what it started.
     pub fn end(&self) {
         if let Link::Program(pty) = &self.link {

@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 
 use crate::{
-    metadata::{Metadata, Reader, Sig, Symbols, row_of, table::*, token},
+    metadata::{Image, Metadata, Reader, Sig, Symbols, row_of, table::*, token},
     model::type_token,
     units::{prim, size_of},
 };
@@ -100,6 +100,14 @@ pub fn moved(offsets: &[(u32, u32)], offset: u32) -> u32 {
         Some(at) => offsets[at].1 + (offset - offsets[at].0),
         None => offset,
     }
+}
+
+/// The file and the line, from 1, where a method of an assembly starts.
+pub fn source(assembly: &Path, method: u32) -> Option<(PathBuf, u32)> {
+    let data = std::fs::read(assembly).ok()?;
+    let (pdb, _) = Pdb::find(assembly, &Image::parse(&data, false).ok()?.symbols())?;
+    let first = pdb.line_at(method, 0)?;
+    Some((pdb.document(first.document)?.to_path_buf(), first.line))
 }
 
 pub struct Pdb {

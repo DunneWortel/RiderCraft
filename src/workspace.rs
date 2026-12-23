@@ -68,6 +68,7 @@ mod keymap;
 mod packages;
 mod page;
 mod preferences;
+mod profiler;
 mod snippets;
 mod split;
 mod terminal;
@@ -102,6 +103,7 @@ use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
 use page::Page;
+use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
@@ -211,6 +213,7 @@ enum Panel {
     /// Shells.
     Terminal,
     Coverage,
+    Profiler,
 }
 
 /// What stands left of the code.
@@ -232,12 +235,18 @@ enum Task {
     /// The build before a run that is measured, and tests that are.
     Cover,
     CoverTests,
+    Profile,
 }
 
 impl Task {
+    /// Whether a program starts once it is built.
+    fn runs(self) -> bool {
+        matches!(self, Task::Debug | Task::Run | Task::Cover | Task::Profile)
+    }
+
     fn label(self) -> &'static str {
         match self {
-            Task::Build | Task::Debug | Task::Run | Task::Cover => "Build",
+            Task::Build | Task::Debug | Task::Run | Task::Cover | Task::Profile => "Build",
             Task::Test | Task::DebugTests | Task::CoverTests => "Test",
         }
     }
@@ -280,6 +289,7 @@ pub struct Workspace {
     find: Find,
     tests: Tests,
     coverage: Coverage,
+    profiler: Profiler,
     debugger: Debugger,
     shells: Shells,
     running: Option<Running>,
@@ -346,6 +356,7 @@ impl Workspace {
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
+            profiler: Profiler::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
             running: None,
@@ -393,6 +404,7 @@ impl Workspace {
                     this.packages.clear();
                     this.tests = Tests::default();
                     this.clear_coverage(cx);
+                    this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
@@ -1221,7 +1233,7 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug | Task::Cover => match self.configurations.chosen() {
+            Task::Run | Task::Debug | Task::Cover | Task::Profile => match self.configurations.chosen() {
                 Some(starts) => {
                     let mut args = vec!["build".to_string()];
                     if let Some(framework) = &starts.framework {
@@ -1350,10 +1362,11 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if matches!(task, Task::Debug | Task::Run | Task::Cover) && code == Some(0) && !self.stopped => {
+                None if task.runs() && code == Some(0) && !self.stopped => {
                     match self.debugger.starts.take() {
                         Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
                         Some(starts) if task == Task::Cover => self.run_covered(starts, window, cx),
+                        Some(starts) if task == Task::Profile => self.run_profiled(starts, window, cx),
                         Some(starts) => self.run_program(starts, How { task, report: None }, |_| {}, window, cx),
                         None => {}
                     }
@@ -1538,13 +1551,13 @@ impl Workspace {
             Panel::Run => "Run",
             Panel::Terminal => "Terminal",
             Panel::Coverage => "Coverage",
+            Panel::Profiler => "Profiler",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage => {
-                self.render_output()
-            },
+            Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
+            | Panel::Profiler => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1638,6 +1651,7 @@ impl Workspace {
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
+            .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))
             .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
@@ -1649,6 +1663,7 @@ impl Workspace {
                         _ if shown == Panel::Run => row.child(self.render_run(cx)),
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
+                        _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
                         true => row.child(self.render_view(cx)),
@@ -1744,6 +1759,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))
+            .on_action(cx.listener(Self::profile))
+            .on_action(cx.listener(Self::profile_process))
+            .on_action(cx.listener(|this, _: &StopProfiler, _, cx| this.stop_measuring(cx)))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::update_project))

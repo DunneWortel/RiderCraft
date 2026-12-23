@@ -14,6 +14,7 @@ mod look;
 mod lsp;
 mod packages;
 mod processes;
+mod profiler;
 mod recent;
 mod search;
 mod settings;
@@ -39,11 +40,25 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     Some(image::load_from_memory(png).ok()?.into_rgba8().into())
 }
 
+/// A script that starts this in the background makes it ignore Ctrl+C, and
+/// with it all programs that are run from here.
+#[cfg(windows)]
+fn hear_interrupts() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+    }
+    // SAFETY: without a handler this only sets a flag of the process.
+    unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) };
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if std::env::args_os().nth(1).is_some_and(|argument| argument == debug::SERVE) {
         return debugger::serve();
     }
+    #[cfg(windows)]
+    hear_interrupts();
     // `ridercraft App.sln`, a project, or a folder that holds one.
     let target: Option<PathBuf> =
         std::env::args_os().nth(1).and_then(|a| std::path::absolute(a).ok());

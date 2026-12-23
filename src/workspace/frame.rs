@@ -294,6 +294,8 @@ impl Workspace {
                     tool("run-more", icons::MORE, 28., "More", loaded).dropdown_menu(move |menu, _, _| {
                         menu.menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
                             .menu_with_disabled("Run all tests with coverage", Box::new(CoverTests), !idle)
+                            .menu_with_disabled("Run with profiler", Box::new(RunWithProfiler), !starts)
+                            .menu("Profile process…", Box::new(ProfileProcess))
                             .separator()
                             .menu("Attach to process…", Box::new(AttachToProcess))
                             .menu_with_disabled("Run all tests", Box::new(Test), !idle)
@@ -345,6 +347,9 @@ impl Workspace {
             .child(self.toggle("toggle-packages", icons::PACKAGES_WINDOW, "NuGet".into(), Panel::Packages, cx))
             .children((self.panel == Some(Panel::Coverage) || !self.coverage.rows.is_empty()).then(|| {
                 self.toggle("toggle-coverage", icons::COVERAGE_WINDOW, "Coverage".into(), Panel::Coverage, cx)
+            }))
+            .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
+                self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
             }))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems".into(), Panel::Problems, cx))
             .child(self.toggle("toggle-git", icons::GIT_WINDOW, keymap::tip("Git", &ShowLog, cx), Panel::Git, cx))
