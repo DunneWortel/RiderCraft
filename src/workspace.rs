@@ -1,7 +1,7 @@
 //! The main window: solution explorer, editor tabs, and the build panel.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
@@ -53,6 +53,7 @@ mod commit;
 mod compare;
 mod debug;
 mod disk;
+mod files;
 mod find;
 mod frame;
 mod graph;
@@ -80,6 +81,7 @@ use find::{
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use disk::Disk;
+use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
@@ -140,6 +142,7 @@ pub fn bind_keys(cx: &mut App) {
     let find = Some("Find > Input");
     let hint = Some("Hint > Input");
     let graph = Some("Graph");
+    let explorer = Some("Explorer > Tree");
     let [larger, smaller, fit] =
         if cfg!(target_os = "macos") { ["cmd-=", "cmd--", "cmd-0"] } else { ["ctrl-=", "ctrl--", "ctrl-0"] };
     cx.bind_keys([
@@ -165,6 +168,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(smaller, ZoomOut, graph),
         KeyBinding::new(fit, ZoomToFit, graph),
         KeyBinding::new("ctrl-space", ZoomToActive, graph),
+        KeyBinding::new("enter", OpenFile, explorer),
+        KeyBinding::new("delete", DeleteFile, explorer),
+        KeyBinding::new("f2", RenameFile, explorer),
     ]);
 }
 
@@ -1321,8 +1327,13 @@ impl Workspace {
 
     // Rendering
 
+    fn shown_tree(&self) -> Entity<TreeState> {
+        if self.disk.shown { self.disk.tree.clone() } else { self.tree.clone() }
+    }
+
     fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
+        let owner = this.clone();
         let notes = self.notes.clone();
         let files = self.disk.shown;
         let kinds = self.vcs.kinds.clone();
@@ -1340,8 +1351,8 @@ impl Workspace {
                         }))
                 },
             )))
-            .child(div().flex_1().min_h_0().pt(px(5.)).child(Tree::new(
-                if self.disk.shown { &self.disk.tree } else { &self.tree },
+            .child(div().key_context("Explorer").flex_1().min_h_0().pt(px(5.)).child(Tree::new(
+                &self.shown_tree(),
                 move |ix, entry, selected, _, cx| {
                     let item = entry.item();
                     let path = PathBuf::from(item.id.to_string());
@@ -1397,12 +1408,21 @@ impl Workspace {
                                 ),
                         )
                         .when(is_file && !need, |row| {
-                            row.on_click(move |_, window, cx| {
-                                this.update(cx, |this, cx| this.open_file(&path, None, window, cx))
+                            row.on_click(move |click, window, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.open_file(&path, None, window, cx);
+                                    if click.click_count() < 2 {
+                                        // The next key is still about the file, not its text.
+                                        this.shown_tree().update(cx, |tree, cx| tree.focus(window, cx));
+                                    }
+                                })
                             })
                         })
                 },
-            )))
+            )
+            .context_menu(move |_, entry, menu, window, cx| {
+                Self::row_menu(&owner, &entry.item().id, entry.is_folder(), menu, window, cx)
+            })))
     }
 
     fn render_editors(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1660,6 +1680,10 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_solution))
+            .on_action(cx.listener(Self::new_solution))
+            .on_action(cx.listener(Self::open_chosen))
+            .on_action(cx.listener(Self::delete_chosen))
+            .on_action(cx.listener(Self::rename_chosen))
             .on_action(cx.listener(Self::search))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))

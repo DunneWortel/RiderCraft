@@ -102,6 +102,13 @@ There are no ready-made downloads yet. Two parts from Microsoft are fetched when
 
 ## Using it
 
+### Files and projects
+
+Right-click in the explorer to add a class, another file, a folder, a project or a reference, and to
+rename or delete what is there. The solution and the projects follow a rename. Deleted files go to the
+recycle bin. New projects come from the templates that `dotnet new` knows; **New solution…** is in the
+main menu.
+
 ### Debugging
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition or a
@@ -160,6 +167,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 | Shift+F12 | Find usages |
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
+| F2, Delete in the explorer | Rename or delete the selected file, folder or project |
 | Ctrl+K, Ctrl+D | Format the file |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |

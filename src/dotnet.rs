@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,19 @@ impl Job {
     pub fn stop(&self) {
         end(&mut self.child.lock().unwrap());
     }
+}
+
+/// Runs `dotnet` to its end and returns what it printed.
+pub fn ask(args: &[impl AsRef<OsStr>], dir: &Path) -> Result<String> {
+    let mut command = Command::new("dotnet");
+    command.args(args).current_dir(dir).env("DOTNET_CLI_UI_LANGUAGE", "en").env("DOTNET_NOLOGO", "1");
+    let done = hidden(command.stdin(Stdio::null())).output().context("starting dotnet; is the .NET SDK installed?")?;
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    if !done.status.success() {
+        let error = String::from_utf8_lossy(&done.stderr).into_owned();
+        bail!("{}", if error.trim().is_empty() { out.trim() } else { error.trim() });
+    }
+    Ok(out)
 }
 
 /// Ends a process and what it started. On Unix it has to lead its group.

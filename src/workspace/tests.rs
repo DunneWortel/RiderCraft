@@ -20,6 +20,7 @@ use crate::{
     lsp::{self, Client},
 };
 
+mod files;
 mod git;
 mod settings;
 

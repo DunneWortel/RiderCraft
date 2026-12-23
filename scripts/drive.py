@@ -7,7 +7,7 @@
 uv run scripts/drive.py shot out.png | click X Y | move X Y | type TEXT
     | dclick X Y | rclick X Y | wheel X Y NOTCHES | wheel X Y ctrl+NOTCHES
     | key NAME | key ctrl+shift+f | wait SECONDS
-    | size W H | window TITLE | menu ITEM | dialog BUTTON
+    | size W H | place X Y | window TITLE | menu ITEM | dialog BUTTON
     | activate | close   (chainable)
 `window` picks another program, such as Rider's window for a comparison.
 `menu` and `dialog` read the native one that is open, or answer it: `menu Rename…`,
@@ -40,7 +40,7 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 title = "RiderCraft"
-KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28,
+KEYS = {"backspace": 0x08, "enter": 0x0D, "escape": 0x1B, "delete": 0x2E, "tab": 0x09, "left": 0x25, "right": 0x27, "end": 0x23, "home": 0x24, "up": 0x26, "down": 0x28,
         "break": 0x03, **{f"f{n}": 0x6F + n for n in range(1, 13)}, "space": 0x20, "\\": 0xDC, "=": 0xBB, "-": 0xBD}
 MODIFIERS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12}
 
@@ -183,6 +183,8 @@ for verb in args:
         time.sleep(float(next(args)))
     elif verb == "window":
         title = next(args)
+    elif verb == "place":  # on the desktop; left of the main screen is negative
+        u.SetWindowPos(find(), None, int(next(args)), int(next(args)), 0, 0, 0x15)
     elif verb == "size":
         u.SetWindowPos(find(), None, 0, 0, int(next(args)), int(next(args)), 0x16)  # keep place, order and focus
     elif verb == "activate":  # as if coming back from another program

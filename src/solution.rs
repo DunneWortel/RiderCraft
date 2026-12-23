@@ -149,6 +149,17 @@ impl Scan {
     }
 }
 
+/// The projects that a project refers to.
+pub fn references(project: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(project).unwrap_or_default();
+    let Ok(file) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let base = project.parent().unwrap_or(Path::new("."));
+    let nodes = file.descendants().filter(|node| node.tag_name().name() == "ProjectReference");
+    nodes.filter_map(|node| node.attribute("Include")).map(|path| resolve(base, path)).collect()
+}
+
 fn find_in(dir: &Path) -> Result<PathBuf> {
     let mut entries: Vec<PathBuf> =
         std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())).collect();
@@ -160,7 +171,7 @@ fn find_in(dir: &Path) -> Result<PathBuf> {
 }
 
 /// Solution files use backslashes on every platform.
-fn resolve(base: &Path, relative: &str) -> PathBuf {
+pub fn resolve(base: &Path, relative: &str) -> PathBuf {
     relative.split(['\\', '/']).fold(base.to_path_buf(), |mut path, part| {
         match part {
             "" | "." => {}

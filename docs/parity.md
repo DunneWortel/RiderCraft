@@ -11,6 +11,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | --- | --- | --- |
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
+| Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file does not rename its class, and files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |
 | Look | Rider's dark colours, its fonts and text sizes; own icons | window |
 | Completion | Yes; no icons for kinds | window, test |
