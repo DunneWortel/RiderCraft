@@ -24,6 +24,13 @@ use gpui_kit::*;
 
 use workspace::Workspace;
 
+/// For X11. Windows takes the icon from the program, see `build.rs`.
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/app-icon/ridercraft.png");
+    Some(image::load_from_memory(png).ok()?.into_rgba8().into())
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if std::env::args_os().nth(1).is_some_and(|argument| argument == debug::SERVE) {
@@ -42,6 +49,9 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
             window_min_size: Some(size(px(640.), px(400.))),
+            #[cfg(target_os = "linux")]
+            icon: window_icon(),
+            app_id: Some("ridercraft".into()),
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, |window, cx| {

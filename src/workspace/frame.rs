@@ -151,7 +151,7 @@ impl Workspace {
         let left = div()
             .flex()
             .items_center()
-            .child(div().ml(px(10.)).child(icons::LOGO.into_element().size(px(20.))))
+            .child(div().ml(px(10.)).child(img(look::LOGO).size(px(20.)).flex_none()))
             .child(
                 tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, _| {
                     menu.menu("Open solution…", Box::new(OpenSolution))

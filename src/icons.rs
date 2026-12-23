@@ -24,7 +24,6 @@ macro_rules! glyphs {
 
 glyphs! {
     // The title bar and the strip.
-    LOGO = 16. "own/logo",
     MENU = 20. "expui/general/windowsMenu@20x20",
     BACK = 20. "own/back",
     FORWARD = 20. "own/forward",

@@ -107,6 +107,9 @@ pub const BREAKPOINT_CHECK: &str = "ridercraft/breakpoint-check.svg";
 pub const BREAKPOINT_CONDITION: &str = "ridercraft/breakpoint-condition.svg";
 pub const BREAKPOINT_UNBOUND: &str = "ridercraft/breakpoint-unbound.svg";
 
+/// RiderCraft's own icon, at twice the size it has in the title bar.
+pub const LOGO: &str = "ridercraft/app-icon.png";
+
 /// gpui-kit's icons, and a few of our own.
 pub struct Assets;
 
@@ -118,6 +121,7 @@ impl AssetSource for Assets {
             BREAKPOINT_CHECK => include_bytes!("../assets/icons/breakpoint-check.svg"),
             BREAKPOINT_CONDITION => include_bytes!("../assets/icons/breakpoint-condition.svg"),
             BREAKPOINT_UNBOUND => include_bytes!("../assets/icons/breakpoint-unbound.svg"),
+            LOGO => include_bytes!("../assets/app-icon/ridercraft-40.png"),
             _ => match crate::icons::load(path) {
                 Some(icon) => return Ok(Some(icon.into_bytes().into())),
                 None => return gpui_kit::assets::AllAssets.load(path),
