@@ -146,6 +146,15 @@ the branches and what can be done with them; the Commit panel stands where the e
 marks beside the line numbers show what changed since the last commit; click one to see what was
 there, or to take it back.
 
+### Editor
+
+**Split Right** and **Split Down** on a tab show two files, or two places of one. Ctrl+E lists the files
+that were open last. Type the name of a live template, such as `foreach` or `prop`, and press Tab to
+fill it in; Tab goes on to its next place. The settings have the list of templates, where you can
+change them and add your own.
+
+The settings also have a light theme, and the Keymap page, where every command can get other keys.
+
 ### Files
 
 Files are saved when you switch to another program, unless that program changed them; the settings
@@ -156,7 +165,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 ## Shortcuts
 
 <details>
-<summary><b>All of them</b></summary>
+<summary><b>As they come; the settings can change them</b></summary>
 <br>
 
 | Shortcut | |
@@ -172,6 +181,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 | Ctrl+Shift+F10 | Go on from the cursor, without running what is between |
 | Alt+F10 | Apply code changes to the running program |
 | Ctrl+T | Search everywhere: types, members and files |
+| Ctrl+E | Files that were open last |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |
 | Alt+Enter | Fixes and refactorings for the cursor or selection |
@@ -183,6 +193,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |
 | Ctrl+K, Ctrl+D | Format the file |
+| Tab, Shift+Tab | Fill in a live template, and go between its places |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |
 | Alt+9 | The log of commits |
@@ -193,8 +204,8 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 
 ## Status
 
-RiderCraft is early work in progress. Plugins and rebinding of keys are missing, and
-so are parts of git such as stash and blame.
+RiderCraft is early work in progress. Plugins are missing, and so are parts of
+git such as stash and blame.
 
 | Platform | State |
 | --- | --- |

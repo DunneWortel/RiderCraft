@@ -13,7 +13,10 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Solution explorer | Yes; follows the disk | window, test |
 | Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file does not rename its class, and files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |
-| Look | Rider's dark colours, its fonts and text sizes; own icons | window |
+| Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
+| Recent files | Yes, with the last solutions in the menu | window, test |
+| Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
+| Look | Rider's dark and light colours, its fonts and text sizes; own icons | window |
 | Completion | Yes; no icons for kinds | window, test |
 | Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |
@@ -47,7 +50,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
 | NuGet | Search, install, update and remove, for a project or all; vulnerable and deprecated ones are marked; no settings for package sources, no cache view | window, test |
 | Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | window, test |
-| Themes, key maps | One dark theme; the keys are listed but cannot be changed | window, test |
+| Themes, key maps | Dark, light or as the system; every command's keys can be changed, but there are no ready-made key maps to choose from | window, test |
 | Plugins | Not planned | |
 
 | Platform | State |
