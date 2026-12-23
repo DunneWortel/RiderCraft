@@ -42,6 +42,7 @@ use crate::{
     icons,
     look,
     lsp::{self, Client},
+    recent::Recent,
     search::{Chosen, Search},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
@@ -102,18 +103,19 @@ use testing::{TestRun, Tests};
 use vcs::Vcs;
 use views::View;
 
-actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
+actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 30] = [
+    let keys: [(&str, Box<dyn Action>); 31] = [
         ("secondary-alt-left", Box::new(Back)),
         ("secondary-alt-right", Box::new(Forward)),
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
+        ("secondary-e", Box::new(RecentFiles)),
         ("secondary-shift-f", Box::new(FindInFiles)),
         ("secondary-shift-h", Box::new(ReplaceInFiles)),
         ("secondary-p", Box::new(ParameterInfo)),
@@ -333,6 +335,7 @@ pub struct Workspace {
     /// Whether keys go to the code.
     typing: bool,
     split: Split,
+    recent: Recent,
     /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
@@ -396,6 +399,7 @@ impl Workspace {
             output_scroll: UniformListScrollHandle::new(),
             typing: false,
             split: Split::default(),
+            recent: Recent::read(),
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
@@ -452,6 +456,7 @@ impl Workspace {
                     this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
                     crate::settings::opened(&scan.solution.path);
+                    this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
                     this.set_status("", cx);
                 }
@@ -557,6 +562,22 @@ impl Workspace {
         };
         let client = self.server.clone();
         let search = cx.new(|cx| Search::new(scan, client, window, cx));
+        self.show_search(search, window, cx);
+    }
+
+    fn show_recent(&mut self, _: &RecentFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scan) = &self.scan else {
+            return self.set_status("Open a solution first", cx);
+        };
+        let mut files = self.recent.files();
+        // Without an open file there is none to go back from.
+        if let Some(open) = self.documents.get(self.active).filter(|open| files.first() != Some(&open.path)) {
+            files.insert(0, open.path.clone());
+        }
+        if files.is_empty() {
+            return self.set_status("No file was opened yet", cx);
+        }
+        let search = cx.new(|cx| Search::recent(files, scan.solution.dir(), window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -900,7 +921,10 @@ impl Workspace {
         self.peek = None;
         self.show_tab(index);
         match self.documents.get(index) {
-            Some(document) => document.editor.update(cx, |editor, cx| editor.focus(window, cx)),
+            Some(document) => {
+                self.recent.opened(&document.path);
+                document.editor.update(cx, |editor, cx| editor.focus(window, cx))
+            }
             None => self.focus.focus(window, cx),
         }
         cx.notify();
@@ -1686,6 +1710,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::delete_chosen))
             .on_action(cx.listener(Self::rename_chosen))
             .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(Self::show_recent))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))
             .on_action(cx.listener(Self::replace_all))

@@ -126,6 +126,24 @@ impl Search {
         }
     }
 
+    /// Lists files as they are given, with the second one selected: the first
+    /// is the one that is open.
+    pub fn recent(paths: Vec<PathBuf>, base: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let symbols: Vec<_> = paths.into_iter().map(|path| file(path, base)).collect();
+        let mut this = Self {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            files: Vec::new(),
+            client: None,
+            select: (symbols.len() > 1).then_some(1),
+            symbols,
+            one_file: true,
+            listed: Default::default(),
+            _ask: Task::ready(()),
+        };
+        this.list("");
+        this
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -194,6 +212,7 @@ impl Render for Search {
             });
         }
         let one_file = self.one_file;
+        let recent = self.symbols.first().is_some_and(|hit| hit.kind == Kind::File);
         let quiet = cx.theme().muted_foreground;
         let marked = cx.theme().primary;
         let [symbols, files] = &self.listed;
@@ -204,7 +223,9 @@ impl Render for Search {
         let palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
-            .placeholder(if one_file {
+            .placeholder(if recent {
+                "Search recent files"
+            } else if one_file {
                 "Search this file"
             } else if self.client.is_some() {
                 "Search types, members and files"
@@ -213,7 +234,7 @@ impl Render for Search {
             })
             // Both groups are always there, so that a late answer about
             // symbols leaves a selected file selected.
-            .group(group(if one_file { "In this file" } else { "Types and members" }, symbols))
+            .group(group(if recent { "Recent files" } else if one_file { "In this file" } else { "Types and members" }, symbols))
             .when(!one_file, |list| list.group(group("Files", files)))
             .empty(move |_, _, _| {
                 div().py_4().text_center().text_color(quiet).when(typed || one_file, |e| e.child("Nothing found"))
@@ -292,15 +313,19 @@ fn files(scan: &Scan) -> Vec<Hit> {
     let base = scan.solution.dir();
     paths(scan)
         .into_iter()
-        .map(|path| Hit {
-            name: file_name(&path).into(),
-            note: folder(&path, base).into(),
-            path,
-            at: None,
-            kind: Kind::File,
-            depth: 0,
-        })
+        .map(|path| file(path, base))
         .collect()
+}
+
+fn file(path: PathBuf, base: &Path) -> Hit {
+    Hit {
+        name: file_name(&path).into(),
+        note: folder(&path, base).into(),
+        path,
+        at: None,
+        kind: Kind::File,
+        depth: 0,
+    }
 }
 
 fn file_name(path: &Path) -> String {
@@ -383,14 +408,20 @@ pub fn members(answer: &Value, path: &Path, cursor: Position) -> (Vec<Hit>, Opti
 /// The whole tree, or the best matches with what they are in.
 fn rank_members(typed: &str, members: &[Hit]) -> Vec<Listed> {
     if typed.is_empty() {
-        let plain = |hit: &Hit| Hit { note: SharedString::default(), ..hit.clone() };
+        let plain = |hit: &Hit| match hit.kind {
+            Kind::File => hit.clone(),
+            _ => Hit { note: SharedString::default(), ..hit.clone() },
+        };
         return members.iter().map(|hit| (plain(hit), Vec::new())).collect();
     }
     let mut ranked: Vec<_> = members
         .iter()
         .filter_map(|hit| {
             // Not the types behind the name.
-            let name = hit.name.split(['(', '<', '[']).next()?.split(" : ").next()?;
+            let name = match hit.kind {
+                Kind::File => &hit.name,
+                _ => hit.name.split(['(', '<', '[']).next()?.split(" : ").next()?,
+            };
             let (rank, ranges) = matched(typed, name)?;
             Some((rank, (Hit { depth: 0, ..hit.clone() }, ranges)))
         })

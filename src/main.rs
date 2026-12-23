@@ -13,6 +13,7 @@ mod look;
 mod lsp;
 mod packages;
 mod processes;
+mod recent;
 mod search;
 mod settings;
 mod solution;

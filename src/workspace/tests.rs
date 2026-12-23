@@ -1304,3 +1304,27 @@ fn notifications_appear_and_are_listed(cx: &mut TestAppContext) {
     assert_eq!(this.read_with(cx, |this, _| count(this)), (2, 0, false));
     this.read_with(cx, |this, _| assert_eq!(this.notices.list[0].title, "Two"));
 }
+
+#[gpui_kit::test]
+fn recent_files_start_at_the_one_before(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    for name in ["App/App.csproj", "App/Program.cs", "App/Models/User.cs"] {
+        open_file(&this, sample.path(name), cx);
+    }
+    let active = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents[this.active].path.clone());
+    cx.simulate_keystrokes("ctrl-e enter");
+    cx.run_until_parked();
+    assert_eq!(active(cx), sample.path("App/Program.cs"));
+    // And back again.
+    cx.simulate_keystrokes("ctrl-e enter");
+    cx.run_until_parked();
+    assert_eq!(active(cx), sample.path("App/Models/User.cs"));
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
+    cx.simulate_input("app.c");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(active(cx), sample.path("App/App.csproj"));
+}

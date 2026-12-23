@@ -147,7 +147,34 @@ impl Workspace {
                     .child(solution.unwrap_or_else(|| "RiderCraft".into()))
                     .child(icons::CHEVRON_DOWN.into_element().ml(px(-4.))),
             )
-            .on_click(cx.listener(|this, _, w, cx| this.open_solution(&OpenSolution, w, cx)));
+            .dropdown_menu({
+                let this = this.clone();
+                let others = self.recent.others();
+                move |menu, _, _| {
+                    let menu = menu
+                        .menu("New Solution…", Box::new(NewSolution))
+                        .menu("Open…", Box::new(OpenSolution));
+                    if others.is_empty() {
+                        return menu;
+                    }
+                    others.iter().fold(menu.separator().label("Recent Solutions"), |menu, path| {
+                        let (this, path) = (this.clone(), path.clone());
+                        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        let folder = path.parent().unwrap_or(&path).display().to_string();
+                        let item = PopupMenuItem::element(move |_, cx| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(name.clone())
+                                .child(div().text_color(cx.theme().muted_foreground).child(folder.clone()))
+                        });
+                        menu.item(item.on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.load(path.clone(), cx))
+                        }))
+                    })
+                }
+            });
         let left = div()
             .flex()
             .items_center()
@@ -157,6 +184,7 @@ impl Workspace {
                     menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
+                        .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
                         .menu_with_disabled("Find in files", Box::new(FindInFiles), !loaded)
                         .menu("Save all", Box::new(SaveAll))
                         .separator()
