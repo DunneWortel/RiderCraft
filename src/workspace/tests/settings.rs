@@ -104,11 +104,14 @@ fn a_question_does_not_save(cx: &mut TestAppContext) {
     let (this, cx) = sample.open(cx);
     open_file(&this, sample.path("App/Program.cs"), cx);
     cx.simulate_input("zero ");
+    sample.write("App/Program.cs", "theirs\n");
     cx.simulate_keystrokes("secondary-w");
     assert!(cx.has_pending_prompt());
+    // It could be saved by now.
+    sample.write("App/Program.cs", "one\ntwo\nthree\n");
     switch_away_and_back(cx);
     assert!(sample.read("App/Program.cs").starts_with("one"));
-    cx.simulate_prompt_answer("Don't Save");
+    cx.simulate_prompt_answer("Close Without Saving");
     cx.run_until_parked();
     assert!(sample.read("App/Program.cs").starts_with("one"));
     this.read_with(cx, |this, _| assert_eq!((this.documents.len(), this.asking), (0, 0)));
@@ -121,6 +124,7 @@ fn a_question_inside_the_window_takes_the_keys(cx: &mut TestAppContext) {
     cx.update(|_, cx| crate::question::ask_inside(cx));
     open_file(&this, sample.path("App/Program.cs"), cx);
     cx.simulate_input("zero ");
+    sample.write("App/Program.cs", "theirs\n");
     let asked = |cx: &mut VisualTestContext| cx.update(|window, _| window.has_active_prompt());
     let open = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents.len());
 
@@ -128,6 +132,8 @@ fn a_question_inside_the_window_takes_the_keys(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-w");
     assert!(asked(cx));
     let before = text(&this, cx);
+    let shut = cx.update(|window, cx| this.update(cx, |this, cx| this.may_close(window, cx)));
+    assert!(!shut, "the question comes first");
     cx.simulate_keystrokes("x secondary-w escape");
     cx.run_until_parked();
     assert_eq!((asked(cx), open(cx), text(&this, cx)), (false, 1, before));
@@ -137,11 +143,44 @@ fn a_question_inside_the_window_takes_the_keys(cx: &mut TestAppContext) {
     cx.simulate_click(gpui_kit::point(gpui_kit::px(5.), gpui_kit::px(5.)), gpui_kit::Modifiers::none());
     assert!(asked(cx));
 
-    // Save, Don't Save, Cancel.
-    cx.simulate_keystrokes("tab right left shift-tab tab enter");
+    // Close Without Saving, Cancel.
+    cx.simulate_keystrokes("tab right left shift-tab tab left enter");
     cx.run_until_parked();
     assert_eq!((asked(cx), open(cx)), (false, 0));
-    assert!(sample.read("App/Program.cs").starts_with("one"));
+    assert_eq!(sample.read("App/Program.cs"), "theirs\n");
+}
+
+#[gpui_kit::test]
+fn closing_saves_without_a_question(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| settings.autosave = false);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("tab ");
+    cx.simulate_keystrokes("secondary-w");
+    cx.run_until_parked();
+    assert!(sample.read("App/Program.cs").starts_with("tab one"));
+    this.read_with(cx, |this, _| assert!(this.documents.is_empty()));
+
+    // The window, with a file that can be saved and one that is gone with its folder.
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("window ");
+    let shut = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| this.update(cx, |this, cx| this.may_close(window, cx)))
+    };
+    assert!(shut(cx));
+    assert!(sample.read("App/Program.cs").starts_with("window tab one"));
+    open_file(&this, sample.path("App/Models/User.cs"), cx);
+    cx.simulate_input("lost ");
+    std::fs::remove_dir_all(sample.path("App/Models")).unwrap();
+    assert!(!shut(cx));
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(dirty(&this, cx));
+    cx.simulate_keystrokes("secondary-w");
+    cx.simulate_prompt_answer("Close Without Saving");
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| assert_eq!(this.documents.len(), 1));
 }
 
 #[gpui_kit::test]

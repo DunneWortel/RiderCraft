@@ -91,7 +91,7 @@ impl Workspace {
         if self.coverage.getting.is_some() {
             return self.set_status("dotnet-coverage is still being downloaded", cx);
         }
-        self.confirm("Download dotnet-coverage?", ASK, "Download", window, cx, move |this, window, cx| {
+        self.confirm(PromptLevel::Info, "Download dotnet-coverage", ASK, "Download", window, cx, move |this, window, cx| {
             this.set_status("Downloading dotnet-coverage (once, about 95 MB)…", cx);
             let work = cx.background_spawn(async { coverage::TOOL.install() });
             this.coverage.getting = Some(cx.spawn_in(window, async move |this, cx| {

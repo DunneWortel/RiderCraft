@@ -200,18 +200,18 @@ impl Workspace {
         self.notify(Notice::new(Group::Git, Level::Success, title).text(text), cx);
     }
 
-    /// Asks before something that cannot be taken back.
+    /// Asks before something that is not taken back easily.
     pub(super) fn confirm(
         &mut self,
+        level: PromptLevel,
+        title: &str,
         question: &str,
-        detail: &str,
         yes: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let detail = (!detail.is_empty()).then_some(detail);
-        let answer = self.prompt(PromptLevel::Warning, question, detail, &[yes, "Cancel"], window, cx);
+        let answer = self.prompt(level, title, Some(question), &[yes, "Cancel"], window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |this, window, cx| then(this, window, cx)).ok();
@@ -317,8 +317,11 @@ impl Workspace {
             if gone {
                 return this.deleted(branch, at, cx);
             }
-            let question = format!("Delete {}, which has commits that are not merged?", branch.name);
-            this.confirm(&question, "They can be lost for good.", "Delete", window, cx, move |this, window, cx| {
+            let question = format!(
+                "Delete {}, which has commits that are not merged?\nThey can be lost for good.",
+                branch.name
+            );
+            this.confirm(PromptLevel::Warning, "Delete Branch", &question, "Delete", window, cx, move |this, window, cx| {
                 let work = move |repo: &Repo| repo.delete(&branch, true).map(|()| branch);
                 this.git(("Deleting", "It was not deleted"), window, cx, work, |this, branch, _, cx| {
                     this.deleted(branch, at, cx);
@@ -375,9 +378,12 @@ impl Workspace {
         if !give_up {
             return go(self, window, cx);
         }
-        let name = if what == Unfinished::Merge { "merge" } else { "rebase" };
-        let question = format!("Give up the {name}?");
-        self.confirm(&question, "What was done to resolve conflicts is lost.", "Give Up", window, cx, go);
+        let (title, name) = match what {
+            Unfinished::Merge => ("Give Up Merge", "merge"),
+            Unfinished::Rebase => ("Give Up Rebase", "rebase"),
+        };
+        let question = format!("Give up the {name}?\nWhat was done to resolve conflicts is lost.");
+        self.confirm(PromptLevel::Warning, title, &question, "Give Up", window, cx, go);
     }
 
     // The remote
@@ -418,8 +424,11 @@ impl Workspace {
             let (theirs, ours) = (count(state.behind, "commit"), count(state.ahead, "commit"));
             let answer = this.prompt(
                 PromptLevel::Info,
-                &format!("Update {}?", state.branch.unwrap_or_default()),
-                Some(&format!("{upstream} has {theirs} that are not here, and here are {ours} that it does not have.")),
+                "Update Branch",
+                Some(&format!(
+                    "{upstream} has {theirs} that are not here, and here are {ours} that it does not have.\nHow should {} be updated?",
+                    state.branch.unwrap_or_default()
+                )),
                 &["Merge Incoming", "Rebase Current", "Cancel"],
                 window,
                 cx,
@@ -459,15 +468,16 @@ impl Workspace {
             if !Settings::of(cx).ask_push {
                 return this.send(branch, amount, to, window, cx);
             }
-            let mut detail: Vec<String> = commits.iter().take(15).map(|commit| commit.subject.clone()).collect();
-            if amount > detail.len() {
-                detail.push(format!("… and {} more", amount - detail.len()));
-            }
             let question = match (amount, new) {
                 (0, true) => format!("Push {branch} to {to}?"),
                 _ => format!("Push {} to {to}?", count(amount, "commit")),
             };
-            this.confirm(&question, &detail.join("\n"), "Push", window, cx, move |this, window, cx| {
+            let mut lines = vec![question];
+            lines.extend(commits.iter().take(15).map(|commit| commit.subject.clone()));
+            if amount > 15 {
+                lines.push(format!("… and {} more", amount - 15));
+            }
+            this.confirm(PromptLevel::Info, "Push Commits", &lines.join("\n"), "Push", window, cx, move |this, window, cx| {
                 this.send(branch, amount, to, window, cx);
             });
         });

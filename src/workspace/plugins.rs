@@ -550,10 +550,10 @@ impl PluginEditor {
 
     fn ask_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plugin) = self.shown.as_ref().and_then(|id| Installed::of(cx).get(id)) else { return };
-        let (id, question, this) = (plugin.id.clone(), format!("Remove {}?", plugin.name), cx.entity());
+        let (id, question, this) = (plugin.id.clone(), format!("Remove {}?\nIts folder goes to the recycle bin.", plugin.name), cx.entity());
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.confirm(&question, "Its folder goes to the recycle bin.", "Remove", window, cx, move |_, _, cx| {
+                workspace.confirm(PromptLevel::Info, "Remove Plugin", &question, "Remove", window, cx, move |_, _, cx| {
                     // Not from within the workspace, which it changes.
                     cx.defer(move |cx| this.update(cx, |this, cx| this.remove(&id, cx)));
                 });

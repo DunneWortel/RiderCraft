@@ -181,8 +181,8 @@ impl Workspace {
         };
         let answer = self.prompt(
             PromptLevel::Warning,
-            &question,
-            Some("Files that are not open are changed on disk, without undo."),
+            "Replace All",
+            Some(&format!("{question}\nFiles that are not open are changed on disk, without undo.")),
             &[PromptButton::ok("Replace"), PromptButton::cancel("Cancel")],
             window,
             cx,

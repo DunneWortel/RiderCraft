@@ -261,7 +261,7 @@ impl Workspace {
         self.close_all((0..self.documents.len()).collect(), window, cx);
     }
 
-    /// Closes several tabs, with one question about what is unsaved.
+    /// Closes several tabs, and saves what is in them.
     fn close_all(&mut self, tabs: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let editors: Vec<_> = tabs.iter().map(|index| self.documents[*index].editor.clone()).collect();
         // What stays open in another tab is not lost.
@@ -269,7 +269,7 @@ impl Workspace {
             let document = &self.documents[**index];
             document.dirty && self.all_at(&document.path).iter().all(|other| tabs.contains(other))
         };
-        let unsaved: HashSet<PathBuf> = tabs.iter().filter(lost).map(|i| self.documents[*i].path.clone()).collect();
+        let mut unsaved: Vec<PathBuf> = tabs.iter().filter(lost).map(|i| self.documents[*i].path.clone()).collect();
         let close = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             for editor in &editors {
                 if let Some(index) = this.documents.iter().position(|document| document.editor == *editor) {
@@ -277,35 +277,10 @@ impl Workspace {
                 }
             }
         };
-        if unsaved.is_empty() {
-            return close(self, window, cx);
-        }
-        let answer = self.prompt(
-            PromptLevel::Warning,
-            &format!("Save {}?", vcs::count(unsaved.len(), "changed file")),
-            None,
-            &["Save All", "Don't Save", "Cancel"],
-            window,
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            this.update_in(cx, |this, window, cx| {
-                let go = match answer {
-                    Ok(0) => unsaved.iter().all(|path| match this.open_at(path) {
-                        Some(index) => !this.documents[index].dirty || this.save_at(index, window, cx),
-                        None => true,
-                    }),
-                    Ok(1) => true,
-                    _ => false,
-                };
-                if go {
-                    close(this, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        unsaved.sort();
+        unsaved.dedup();
+        let lost = self.save_closing(unsaved, window, cx);
+        self.if_lost(lost, window, cx, close);
     }
 
     // Drawing

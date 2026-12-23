@@ -161,12 +161,12 @@ impl Workspace {
         if changes.is_empty() {
             return;
         }
-        let question = match &changes[..] {
-            [change] => format!("Roll back {}?", self.within(&change.path)),
-            _ => format!("Roll back {}?", count(changes.len(), "file")),
+        let what = match &changes[..] {
+            [change] => self.within(&change.path).to_string(),
+            _ => count(changes.len(), "file"),
         };
-        let detail = "What was changed since the last commit is lost.";
-        self.confirm(&question, detail, "Rollback", window, cx, move |this, window, cx| {
+        let question = format!("Roll back {what}?\nWhat was changed since the last commit is lost.");
+        self.confirm(PromptLevel::Warning, "Rollback", &question, "Rollback", window, cx, move |this, window, cx| {
             let work = move |repo: &git::Repo| repo.rollback(&changes).map(|()| changes.len());
             this.git_files(("Rolling back", "Rollback failed"), window, cx, work, |this, files, _, cx| {
                 this.told(format!("Rolled back {}", count(files, "file")), "", cx);

@@ -361,10 +361,13 @@ impl Workspace {
 
     fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let kind = if path.is_dir() { "The folder and everything in it" } else { "The file" };
+        let (title, kind) = match path.is_dir() {
+            true => ("Delete Folder", "The folder and everything in it"),
+            false => ("Delete File", "The file"),
+        };
         let bin = if cfg!(windows) { "recycle bin" } else { "trash" };
-        let detail = format!("{kind} will go to the {bin}.");
-        self.confirm(&format!("Delete {name}?"), &detail, "Delete", window, cx, move |this, window, cx| {
+        let question = format!("Delete {name}?\n{kind} will go to the {bin}.");
+        self.confirm(PromptLevel::Info, title, &question, "Delete", window, cx, move |this, window, cx| {
             this.delete_path(path, window, cx)
         });
     }
@@ -444,8 +447,8 @@ impl Workspace {
         let Some(scan) = self.scan.as_ref().filter(|scan| !solution::is_project(&scan.solution.path)) else { return };
         let steps = vec![step(&[&"sln", &scan.solution.path, &"remove", &path])];
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let question = format!("Remove {name} from the solution?");
-        self.confirm(&question, "Its files stay where they are.", "Remove", window, cx, move |this, window, cx| {
+        let question = format!("Remove {name} from the solution?\nIts files stay where they are.");
+        self.confirm(PromptLevel::Info, "Remove Project", &question, "Remove", window, cx, move |this, window, cx| {
             this.dotnet("Removing the project", "The project was not removed", steps, window, cx, |this, window, cx| {
                 this.refresh(window, cx)
             });

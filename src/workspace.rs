@@ -945,23 +945,12 @@ impl Workspace {
 
     /// Asks which version to keep if another program changed the file.
     fn save_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(document) = self.documents.get_mut(index) else {
+        let Some(document) = self.documents.get(index).filter(|document| !document.generated()) else {
             return true;
         };
-        if document.generated() {
-            return true;
-        }
         let name = document.name();
-        // Projects and how they start are read from these.
-        let of_solution = ["csproj", "fsproj", "vbproj", "sln", "slnx", "props", "targets"]
-            .iter()
-            .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
-            || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
-        let result = document.save(cx);
+        let result = self.try_save(index, window, cx);
         let saved = matches!(result, Ok(true));
-        if saved {
-            self.saved_at(index, cx);
-        }
         let status = match result {
             Ok(true) => format!("Saved {name}"),
             Ok(false) => {
@@ -973,13 +962,31 @@ impl Workspace {
                 format!("Could not save {name}: {error}")
             }
         };
-        if saved && of_solution {
-            self.refresh(window, cx);
-        } else if saved {
-            self.reread_git(cx);
-        }
         self.set_status(status, cx);
         saved
+    }
+
+    /// False if another program changed the file.
+    fn try_save(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> std::io::Result<bool> {
+        let document = &mut self.documents[index];
+        if document.generated() {
+            return Ok(true);
+        }
+        // Projects and how they start are read from these.
+        let of_solution = ["csproj", "fsproj", "vbproj", "sln", "slnx", "props", "targets"]
+            .iter()
+            .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
+            || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
+        let saved = document.save(cx)?;
+        if saved {
+            self.saved_at(index, cx);
+            if of_solution {
+                self.refresh(window, cx);
+            } else {
+                self.reread_git(cx);
+            }
+        }
+        Ok(saved)
     }
 
     /// Saves what can be saved without a question, as the window is left.
@@ -1031,17 +1038,17 @@ impl Workspace {
         self.notify(notice, cx);
     }
 
-    /// Asks a question in a window of its own.
+    /// Asks a question, under a short title.
     fn prompt<T: Clone + Into<PromptButton>>(
         &mut self,
         level: PromptLevel,
-        question: &str,
-        detail: Option<&str>,
+        title: &str,
+        question: Option<&str>,
         answers: &[T],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<usize> {
-        let asked = window.prompt(level, question, detail, answers, cx);
+        let asked = window.prompt(level, title, question, answers, cx);
         let (tell, answer) = oneshot::channel();
         self.asking += 1;
         cx.spawn(async move |this, cx| {
@@ -1060,8 +1067,11 @@ impl Workspace {
         let path = document.path.clone();
         let answer = self.prompt(
             PromptLevel::Warning,
-            &format!("Another program changed {}. Which version do you want?", document.name()),
-            Some("The other one will be lost."),
+            "File Changed on Disk",
+            Some(&format!(
+                "Another program changed {}.\nWhich version do you want? The other one will be lost.",
+                document.name()
+            )),
             &["Keep Mine", "Load Theirs", "Cancel"],
             window,
             cx,
@@ -1119,33 +1129,44 @@ impl Workspace {
             return self.remove(index, window, cx);
         }
         let path = document.path.clone();
-        let answer = self.prompt(
-            PromptLevel::Warning,
-            &format!("Save changes to {}?", document.name()),
-            None,
-            &["Save", "Don't Save", "Cancel"],
-            window,
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            this.update_in(cx, |this, window, cx| {
-                // Tabs may have moved while the prompt was open.
-                let Some(index) = this.documents.iter().position(|d| d.path == path) else {
-                    return;
-                };
-                let close = match answer {
-                    Ok(0) => this.save_at(index, window, cx),
-                    Ok(1) => true,
-                    _ => false,
-                };
-                if close {
-                    this.remove(index, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        let lost = self.save_closing(vec![path.clone()], window, cx);
+        self.if_lost(lost, window, cx, move |this, window, cx| {
+            // Tabs may have moved while the question was open.
+            if let Some(index) = this.documents.iter().position(|d| d.path == path) {
+                this.remove(index, window, cx);
+            }
+        });
+    }
+
+    /// Saves files that are about to close, and tells why some could not be.
+    fn save_closing(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+        let mut lost = Vec::new();
+        for path in paths {
+            let Some(index) = self.documents.iter().position(|d| d.path == path) else { continue };
+            let name = self.documents[index].name();
+            match self.try_save(index, window, cx) {
+                Ok(true) => {}
+                Ok(false) => lost.push(format!("{name}: another program changed it.")),
+                Err(error) => lost.push(format!("{name}: {error}")),
+            }
+        }
+        lost
+    }
+
+    /// Goes on at once if nothing is lost by it, and asks otherwise.
+    fn if_lost(
+        &mut self,
+        lost: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if lost.is_empty() {
+            return then(self, window, cx);
+        }
+        let title = if lost.len() == 1 { "File Not Saved" } else { "Files Not Saved" };
+        let question = format!("{}\n\nClose anyway? What you changed is lost.", lost.join("\n"));
+        self.confirm(PromptLevel::Warning, title, &question, "Close Without Saving", window, cx, then);
     }
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1165,38 +1186,24 @@ impl Workspace {
         self.activate(active, window, cx);
     }
 
-    /// Asks about unsaved files; closes the window itself once answered.
+    /// Saves everything first. If that fails it asks, and closes the window itself once answered.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let unsaved: HashSet<_> = self.documents.iter().filter(|d| d.dirty).map(|d| &d.path).collect();
-        let unsaved = unsaved.len();
-        if unsaved == 0 {
+        // A question that is open wants its answer first.
+        if self.asking > 0 {
+            return false;
+        }
+        let mut unsaved: Vec<_> = self.documents.iter().filter(|d| d.dirty).map(|d| d.path.clone()).collect();
+        unsaved.sort();
+        unsaved.dedup();
+        let lost = self.save_closing(unsaved, window, cx);
+        if lost.is_empty() {
             self.stop_job(cx);
             return true;
         }
-        let answer = self.prompt(
-            PromptLevel::Warning,
-            &format!("Save {unsaved} changed file{}?", if unsaved == 1 { "" } else { "s" }),
-            None,
-            &["Save All", "Don't Save", "Cancel"],
-            window,
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            this.update_in(cx, |this, window, cx| {
-                let close = match answer {
-                    Ok(0) => this.save_dirty(window, cx),
-                    Ok(1) => true,
-                    _ => false,
-                };
-                if close {
-                    this.stop_job(cx);
-                    window.remove_window();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.if_lost(lost, window, cx, |this, window, cx| {
+            this.stop_job(cx);
+            window.remove_window();
+        });
         false
     }
 
