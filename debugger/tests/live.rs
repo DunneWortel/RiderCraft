@@ -274,6 +274,32 @@ macro_rules! check {
 
 #[test]
 #[ignore]
+fn a_program_in_a_terminal_reads_what_is_typed() {
+    for net in [Ten, Eleven] {
+        let mut s = Session::new();
+        let terminal = json!({ "columns": 80, "rows": 24 });
+        s.ask("launch", json!({ "program": program(net), "args": ["read"], "terminal": terminal }));
+        s.set("Program.cs", vec![json!({ "line": line("read") })]);
+        s.ask("configurationDone", json!({}));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !s.output.contains("name?") {
+            assert!(std::time::Instant::now() < end, "{:?}", s.output);
+            let message = s.message("question");
+            s.events.push(message);
+        }
+        s.ask("resize", json!({ "columns": 100, "rows": 30 }));
+        s.ask("type", json!({ "text": "Ada\r" }));
+        assert_eq!(s.stop(), "breakpoint read");
+        assert_eq!(s.eval("name"), "\"Ada\"");
+        assert_eq!(s.go("continue"), "exited 7");
+        // The terminal may skip a blank instead of writing it.
+        let output = s.output.replace("\u{1b}[1C", " ");
+        assert!(output.contains("Hello Ada €") && output.contains("done"), "{output:?}");
+    }
+}
+
+#[test]
+#[ignore]
 fn values_are_shown_and_expressions_evaluated() {
     each(&ALL, |net| {
         let mut s = Session::start(net, &["values"], &["values", "primary", "print"]);

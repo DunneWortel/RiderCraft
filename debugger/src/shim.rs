@@ -8,18 +8,76 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::Sender,
-    thread,
+    thread::{self, JoinHandle},
 };
 
 use anyhow::{Context as _, Result, ensure};
 
-use crate::{Message, callback, com::*};
+use crate::{
+    Message, callback,
+    com::*,
+    pty::{self, Pty},
+};
 
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub dir: Option<PathBuf>,
     pub env: Vec<(String, Option<String>)>,
+    /// The size of the terminal it gets. Without one it writes to pipes.
+    pub terminal: Option<pty::Size>,
+}
+
+/// A program that was started here.
+pub enum Program {
+    Piped(Child),
+    Terminal(Pty),
+}
+
+impl Program {
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Piped(child) => child.id(),
+            Self::Terminal(pty) => pty.id(),
+        }
+    }
+
+    pub fn has_ended(&mut self) -> bool {
+        match self {
+            Self::Piped(child) => child.try_wait().is_ok_and(|code| code.is_some()),
+            Self::Terminal(pty) => pty.try_wait().is_some(),
+        }
+    }
+
+    pub fn wait(&mut self) -> i32 {
+        match self {
+            Self::Piped(child) => child.wait().map_or(0, exit_code),
+            Self::Terminal(pty) => pty.wait(),
+        }
+    }
+
+    pub fn end(&mut self) {
+        match self {
+            Self::Piped(child) => _ = child.kill(),
+            Self::Terminal(pty) => pty.end(),
+        }
+    }
+
+    /// Lets it go on after it was started.
+    pub fn resume(&self) -> Result<()> {
+        match self {
+            Self::Piped(child) => resume(child),
+            Self::Terminal(pty) => pty.resume(),
+        }
+    }
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(-1)
 }
 
 /// Keeps dbgshim and the wait for the runtime.
@@ -38,15 +96,34 @@ impl Shim {
     }
 
     /// Starts the program, which waits for `resume`. The answer about the
-    /// runtime comes to `out` once there is one.
-    pub fn launch(&mut self, launch: &Launch, out: &Sender<Message>) -> Result<Child> {
-        let mut child = start(launch)?;
-        if let Err(error) = self.wait(child.id(), out) {
-            let _ = child.kill();
-            let _ = child.wait();
+    /// runtime comes to `out` once there is one, and so does what it writes.
+    pub fn launch(&mut self, launch: &Launch, out: &Sender<Message>) -> Result<(Program, Vec<JoinHandle<()>>)> {
+        let (mut program, readers) = match launch.terminal {
+            Some(size) => {
+                let start = pty::Start {
+                    program: launch.program.as_os_str(),
+                    args: &launch.args,
+                    dir: launch.dir.as_deref(),
+                    env: &launch.env,
+                    size,
+                    held: true,
+                };
+                let (pty, output) = Pty::start(&start)?;
+                (Program::Terminal(pty), vec![read("terminal", output, out)])
+            }
+            None => {
+                let mut child = start(launch)?;
+                let out_pipe = child.stdout.take().map(|pipe| read("stdout", pipe, out));
+                let error_pipe = child.stderr.take().map(|pipe| read("stderr", pipe, out));
+                (Program::Piped(child), out_pipe.into_iter().chain(error_pipe).collect())
+            }
+        };
+        if let Err(error) = self.wait(program.id(), out) {
+            program.end();
+            program.wait();
             return Err(error);
         }
-        Ok(child)
+        Ok((program, readers))
     }
 
     /// Whether a process that is running has a .NET runtime.
@@ -136,7 +213,7 @@ fn stopped(launch: &Launch) -> Command {
 }
 
 #[cfg(windows)]
-pub fn resume(child: &Child) -> Result<()> {
+fn resume(child: &Child) -> Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -156,7 +233,7 @@ fn stopped(launch: &Launch) -> Command {
 }
 
 #[cfg(unix)]
-pub fn resume(child: &Child) -> Result<()> {
+fn resume(child: &Child) -> Result<()> {
     let sent = unsafe { libc::kill(child.id() as i32, libc::SIGCONT) };
     ensure!(sent == 0, "the program could not be started");
     Ok(())
@@ -169,31 +246,22 @@ fn settle(child: &Child) {
     unsafe { libc::waitpid(child.id() as i32, &mut status, libc::WUNTRACED) };
 }
 
-/// Hands on what the program writes. The threads end with the program.
-pub fn read_output(child: &mut Child, out: &Sender<Message>) -> Vec<thread::JoinHandle<()>> {
-    let streams: [(&str, Option<Box<dyn Read + Send>>); 2] = [
-        ("stdout", child.stdout.take().map(|pipe| Box::new(pipe) as _)),
-        ("stderr", child.stderr.take().map(|pipe| Box::new(pipe) as _)),
-    ];
-    let streams = streams.into_iter().filter_map(|(name, pipe)| Some((name, pipe?)));
-    streams
-        .map(|(name, mut pipe)| {
-            let out = out.clone();
-            thread::spawn(move || {
-                let (mut buffer, mut kept) = (vec![0; 1 << 16], Vec::new());
-                while let Ok(count @ 1..) = pipe.read(&mut buffer) {
-                    kept.extend_from_slice(&buffer[..count]);
-                    let text = whole_text(&mut kept);
-                    if !text.is_empty() && out.send(Message::Output(name, text)).is_err() {
-                        return;
-                    }
-                }
-                if !kept.is_empty() {
-                    let _ = out.send(Message::Output(name, String::from_utf8_lossy(&kept).into_owned()));
-                }
-            })
-        })
-        .collect()
+/// Hands on what the program writes. The thread ends with the program.
+fn read(name: &'static str, mut pipe: impl Read + Send + 'static, out: &Sender<Message>) -> JoinHandle<()> {
+    let out = out.clone();
+    thread::spawn(move || {
+        let (mut buffer, mut kept) = (vec![0; 1 << 16], Vec::new());
+        while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+            kept.extend_from_slice(&buffer[..count]);
+            let text = whole_text(&mut kept);
+            if !text.is_empty() && out.send(Message::Output(name, text)).is_err() {
+                return;
+            }
+        }
+        if !kept.is_empty() {
+            let _ = out.send(Message::Output(name, String::from_utf8_lossy(&kept).into_owned()));
+        }
+    })
 }
 
 /// Takes the text, and leaves a character whose end has not come yet.

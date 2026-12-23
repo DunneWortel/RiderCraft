@@ -5,7 +5,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    process::Child,
     sync::mpsc::{Receiver, Sender},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -21,7 +20,7 @@ use crate::{
     dap::{Node, Wire},
     pdb::{Pdb, Point},
     scene::FrameRef,
-    shim::Shim,
+    shim::{Program, Shim},
     step::{Step, Trapped},
     units::{Ty, Unit, Units, same_path},
     values::Val,
@@ -128,7 +127,7 @@ pub struct Engine {
     held: VecDeque<(u32, Callback)>,
 
     pub shim: Option<Shim>,
-    pub child: Option<Child>,
+    pub child: Option<Program>,
     pub readers: Vec<JoinHandle<()>>,
     debugger: Option<com::CorDebug>,
     pub process: Option<com::Process>,
@@ -244,7 +243,7 @@ impl Engine {
             if let Ok(message) = self.queue.recv_timeout(Duration::from_millis(100)) {
                 return Some(message);
             }
-            if self.child.as_mut().is_some_and(|child| child.try_wait().is_ok_and(|code| code.is_some())) {
+            if self.child.as_mut().is_some_and(|child| child.has_ended()) {
                 self.exited();
             }
         }
@@ -262,7 +261,7 @@ impl Engine {
             Err(error) => {
                 self.output("console", &format!("The program cannot be debugged: {error}\n"));
                 match &mut self.child {
-                    Some(child) => _ = child.kill(),
+                    Some(child) => child.end(),
                     None => {
                         self.ended = true;
                         self.wire.event("terminated", json!({}));
@@ -576,10 +575,7 @@ impl Engine {
         self.nodes.clear();
         self.thrown = None;
         self.failure = None;
-        let code = match self.child.as_mut().map(|child| child.wait()) {
-            Some(Ok(status)) => exit_code(status),
-            _ => 0,
-        };
+        let code = self.child.as_mut().map_or(0, |child| child.wait());
         // What the program wrote last is still on its way. Something it
         // started may keep the pipes open, though.
         let end = Instant::now() + Duration::from_secs(1);
@@ -628,8 +624,8 @@ impl Engine {
             return;
         }
         if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.end();
+            child.wait();
             return;
         }
         if let Some(process) = self.process.take() {
@@ -979,12 +975,4 @@ impl Mark {
 pub fn places(pdb: &Pdb, path: &Path, line: u32) -> Vec<(u32, Point)> {
     let documents = pdb.documents.iter().zip(1u32..).filter(|(document, _)| same_path(document, path));
     documents.flat_map(|(_, document)| pdb.places(document, line)).collect()
-}
-
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(-1)
 }

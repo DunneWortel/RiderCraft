@@ -22,6 +22,13 @@ public class Shop(string title)
 
 public static class Program
 {
+    static void Read()
+    {
+        Console.Write("name? ");
+        var name = Console.ReadLine();
+        Console.WriteLine($"Hello {name} €"); // @read
+    }
+
     public static async Task<int> Main(string[] args)
     {
         switch (args[0])
@@ -35,6 +42,7 @@ public static class Program
             case "quick": Console.WriteLine(await Quick()); break;
             case "asyncthrow": await Fails(); break;
             case "throw": Throws(args[1]); break;
+            case "read": Read(); break;
             case "wait": Wait(); break;
             case "tasks": Tasks(); break;
             case "greets": Greets(); break;

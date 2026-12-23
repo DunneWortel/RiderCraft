@@ -16,8 +16,9 @@ use crate::{
     com::{self, Interface as _},
     engine::{After, Engine, HitRule, Mark, Spot, places},
     metadata::{row_of, table::TYPE_DEF},
+    pty,
     scene::{FrameRef, Scene},
-    shim::{self, Launch, Shim},
+    shim::{Launch, Program, Shim},
     show::{Entry, What},
     step::How,
     units::{Ty, made},
@@ -140,6 +141,11 @@ fn born(thread: u32) -> u64 {
     thread.into()
 }
 
+fn size(value: &Value) -> Option<pty::Size> {
+    let read = |name| value[name].as_u64().map(|count| count.min(1000) as u16);
+    Some(pty::Size { columns: read("columns")?, rows: read("rows")? })
+}
+
 fn thread_of(ask: &Value) -> u32 {
     ask["threadId"].as_u64().unwrap_or(0) as u32
 }
@@ -223,7 +229,21 @@ impl Engine {
             }
             "configurationDone" => {
                 if let Some(child) = &self.child {
-                    shim::resume(child)?;
+                    child.resume()?;
+                }
+                Ok(json!({}))
+            }
+            // Not in the protocol: what is typed for the program, and the
+            // size of what it is shown in.
+            "type" => {
+                if let (Some(Program::Terminal(pty)), Some(text)) = (&self.child, ask["text"].as_str()) {
+                    pty.write(text.as_bytes());
+                }
+                Ok(json!({}))
+            }
+            "resize" => {
+                if let (Some(Program::Terminal(pty)), Some(size)) = (&self.child, size(ask)) {
+                    pty.resize(size);
                 }
                 Ok(json!({}))
             }
@@ -380,10 +400,11 @@ impl Engine {
             args,
             dir: text(&ask["cwd"]).map(Into::into),
             env: env.map(|(name, value)| (name.clone(), value.as_str().map(Into::into))).collect(),
+            terminal: size(&ask["terminal"]),
         };
         let mut shim = self.load_shim(ask)?;
-        let mut child = shim.launch(&launch, &self.sender)?;
-        self.readers = shim::read_output(&mut child, &self.sender);
+        let (child, readers) = shim.launch(&launch, &self.sender)?;
+        self.readers = readers;
         self.child = Some(child);
         self.shim = Some(shim);
         Ok(json!({}))

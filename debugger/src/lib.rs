@@ -17,6 +17,7 @@ mod names;
 mod nearby;
 mod number;
 mod pdb;
+pub mod pty;
 mod reload;
 mod runs;
 mod scene;
