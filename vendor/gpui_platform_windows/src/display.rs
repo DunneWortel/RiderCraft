@@ -235,7 +235,17 @@ fn generate_uuid(device_name: &[u16]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
+/// The scale that `GPUI_WINDOWS_SCALE_FACTOR` asks for in place of the display's,
+/// for pictures that can be compared.
+pub(crate) fn forced_scale_factor() -> Option<f32> {
+    let scale = std::env::var("GPUI_WINDOWS_SCALE_FACTOR").ok()?;
+    scale.parse().ok().filter(|scale| *scale > 0.)
+}
+
 fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
+    if let Some(scale) = forced_scale_factor() {
+        return Ok(scale);
+    }
     let mut dpi_x = 0;
     let mut dpi_y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;

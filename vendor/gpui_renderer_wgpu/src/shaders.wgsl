@@ -1418,9 +1418,27 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+// Linear filtering for colors with straight alpha: each texel counts by its alpha, so that
+// the transparent ones around a shape don't darken its edges.
+fn sample_straight(position: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(t_sprite, 0));
+    let texel = position * vec2<f32>(size) - 0.5;
+    let corner = vec2<i32>(floor(texel));
+    let part = fract(texel);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let step = vec2<i32>(i & 1, i >> 1u);
+        let at = clamp(corner + step, vec2<i32>(0), size - 1);
+        let color = textureLoad(t_sprite, at, 0);
+        let near = mix(1.0 - part, part, vec2<f32>(step));
+        sum += vec4<f32>(color.rgb * color.a, color.a) * near.x * near.y;
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 0.0001), sum.a);
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    var color = sample_straight(input.tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
