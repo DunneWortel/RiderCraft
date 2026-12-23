@@ -101,9 +101,11 @@ fn kinds() -> Vec<Kind> {
         let others = std::fs::read_to_string("/etc/shells").unwrap_or_default();
         let others = others.lines().filter(|line| line.starts_with('/')).map(str::to_string);
         let mut found: Vec<Kind> = Vec::new();
+        // Listed as shells, but not to type in.
+        let no_use = ["nologin", "git-shell", "systemd-home-fallback-shell"];
         for file in usual.into_iter().chain(others).chain(["/bin/sh".to_string()]) {
             let name = std::path::Path::new(&file).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let known = found.iter().any(|kind| kind.name == name) || name.ends_with("nologin");
+            let known = found.iter().any(|kind| kind.name == name) || no_use.contains(&name.as_str());
             if !known && std::path::Path::new(&file).is_file() {
                 found.push(Kind::new(&name, file, args));
             }
@@ -513,5 +515,6 @@ mod tests {
         assert_eq!(next_name("Git Bash", &taken), "Git Bash");
         assert!(kinds().iter().all(|kind| kind.program.is_file()));
         assert!(!kinds().is_empty());
+        assert!(!kinds().iter().any(|kind| kind.name == "git-shell"));
     }
 }
