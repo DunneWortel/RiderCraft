@@ -1,7 +1,8 @@
 # Vendored crates
 
-Patched copies of two crates.io packages, so that gpui renders through Vulkan
-on Windows and Linux. Both are Apache-2.0; the originals are by the gpui authors.
+Patched copies of three crates.io packages, so that gpui renders through Vulkan
+on Windows and Linux and the editor can look like Rider's. All are Apache-2.0; the originals are by their
+authors.
 `Cargo.toml` selects them with `[patch.crates-io]`.
 
 ## gpui_platform_windows 0.3.0
@@ -15,6 +16,8 @@ on Windows and Linux. Both are Apache-2.0; the originals are by the gpui authors
   written as BGRA, the order the wgpu atlas takes. Fonts the application adds are drawn and spaced by
   `HintedFonts` (below); DirectWrite still shapes them, and draws the rest.
 
+- `GPUI_WINDOWS_SCALE_FACTOR` overrides the display's scale, for pictures at 100% on any screen.
+
 ## gpui_renderer_wgpu 0.3.0
 
 - The wgpu instance is limited to the Vulkan backend: no OpenGL fallback.
@@ -23,6 +26,7 @@ on Windows and Linux. Both are Apache-2.0; the originals are by the gpui authors
   uses it on Linux.
 - `src/shaders.wgsl`, `src/shaders_subpixel.wgsl`: text is blended with a gamma of 1.17, measured from
   Rider, instead of the system's gamma and contrast. `RenderingParameters` is gone.
+- `src/shaders.wgsl`: coloured images are filtered with their alpha, so that scaled icons don't get dark edges.
 - Native wgpu features are cut to `std`, `vulkan` and `wgsl`.
 - Development dependencies and benchmarks are removed.
 
@@ -31,6 +35,18 @@ All rights reserved. FreeType is used under the FreeType License.
 
 `tests/text.rs` compares Linux's text with Rider's pixels. For the same check of DirectWrite's side:
 `cargo test -p gpui_platform_windows --lib direct_write`.
+
+## gpui-base 1.1.0
+
+Mostly the code editor under `src/input` differs:
+
+- Spacers between lines can have any height.
+- `InlayHintChip`: hints drawn as chips, in a size of their own, that can take whole columns. Soft wrap
+  doesn't know how wide they are.
+- The arrows for folding only show while the pointer is over the gutter.
+- `InputBaseState::set_scrollbar_insets` keeps the scrollbars off parts of the editor.
+- `InputBaseState::set_unnecessary_color` colours code a diagnostic calls unnecessary.
+- A resizable panel that starts hidden opens at its initial size, not the smallest one.
 
 ## Updating
 

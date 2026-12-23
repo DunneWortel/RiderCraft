@@ -35,8 +35,9 @@ naga = { version = "31", features = ["wgsl-in"] }
 opt-level = 1
 debug = false
 
-# gpui on Vulkan everywhere. Both are upstream 0.3.0 plus the changes listed in
+# gpui on Vulkan everywhere, and an editor that draws like Rider. Upstream plus the changes listed in
 # vendor/README.md.
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui-base = { path = "vendor/gpui-base" }
