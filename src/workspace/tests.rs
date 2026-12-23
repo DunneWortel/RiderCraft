@@ -103,6 +103,42 @@ fn rows(this: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<SharedString> {
 }
 
 #[gpui_kit::test]
+fn the_files_tab_reads_folders_as_they_open(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    std::fs::create_dir_all(sample.path(".git")).unwrap();
+    std::fs::create_dir_all(sample.path("App/bin/Debug")).unwrap();
+    let (this, cx) = sample.open(cx);
+    let rows = |cx: &mut VisualTestContext| -> Vec<SharedString> {
+        this.read_with(cx, |this, cx| {
+            let tree = this.disk.tree.read(cx);
+            (1..).map_while(|i| tree.entry(i)).map(|entry| entry.item().label.clone()).collect()
+        })
+    };
+    assert_eq!(rows(cx), ["App", "Sample.slnx"]);
+
+    this.update(cx, |this, cx| {
+        this.disk.shown = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let tree = this.read_with(cx, |this, _| this.disk.tree.clone());
+    tree.update_in(cx, |tree, window, cx| {
+        tree.set_selected_index(Some(1), cx);
+        tree.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let inside = ["App", "bin", "Models", "App.csproj", "Program.cs", "Sample.slnx"];
+    assert_eq!(rows(cx), inside);
+
+    sample.write("App/notes.md", "");
+    std::fs::remove_dir_all(sample.path("App/bin")).unwrap();
+    switch_away_and_back(cx);
+    assert_eq!(rows(cx), ["App", "Models", "App.csproj", "notes.md", "Program.cs", "Sample.slnx"]);
+}
+
+#[gpui_kit::test]
 fn unchanged_files_follow_the_disk(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);

@@ -42,6 +42,7 @@ mod attach;
 mod breakpoints;
 mod code;
 mod debug;
+mod disk;
 mod find;
 mod frame;
 mod graph;
@@ -61,6 +62,7 @@ use find::{
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
+use disk::Disk;
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use page::Page;
@@ -249,6 +251,7 @@ pub struct Workspace {
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
     explorer: bool,
+    disk: Disk,
     documents: Vec<Document>,
     active: usize,
     trail: Trail,
@@ -295,6 +298,7 @@ impl Workspace {
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
             explorer: true,
+            disk: Disk::new(cx),
             documents: Vec::new(),
             active: 0,
             trail: Trail::default(),
@@ -370,21 +374,17 @@ impl Workspace {
             .children(project_items(projects, "folder:", &needs, &mut notes));
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
-        self.tree.update(cx, |tree, cx| {
-            if let Some(old) = tree.entry(0) {
-                keep_expanded(old.item(), &root);
-            }
-            let selected = tree.selected_item().map(|item| item.id.clone());
-            tree.set_items(vec![root], cx);
-            let selected = selected.and_then(|id| tree.index_of(&id));
-            tree.set_selected_index(selected, cx);
-        });
+        self.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
+        if let Some(folder) = solution.path.parent() {
+            self.show_folder(folder, cx);
+        }
         self.scan = Some(scan);
         cx.notify();
     }
 
     /// Takes over what other programs did to the files in the meantime.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reread_files(cx);
         let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
         let open: Vec<(PathBuf, Stamp)> =
             self.documents.iter().map(|d| (d.path.clone(), d.stamp)).collect();
@@ -1144,10 +1144,23 @@ impl Workspace {
     fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
         let notes = self.notes.clone();
+        let files = self.disk.shown;
         card(cx)
-            .child(header().px(px(8.)).child(chosen_tab(true).px(px(7.)).pt(px(1.)).child("Solution")))
+            .child(header().px(px(8.)).gap(px(2.)).children([("Solution", false), ("Files", true)].map(
+                |(name, files)| {
+                    chosen_tab(self.disk.shown == files)
+                        .id(name)
+                        .px(px(7.))
+                        .pt(px(1.))
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.disk.shown = files;
+                            cx.notify();
+                        }))
+                },
+            )))
             .child(div().flex_1().min_h_0().pt(px(5.)).child(Tree::new(
-                &self.tree,
+                if self.disk.shown { &self.disk.tree } else { &self.tree },
                 move |ix, entry, selected, _, cx| {
                     let item = entry.item();
                     let path = PathBuf::from(item.id.to_string());
@@ -1155,12 +1168,12 @@ impl Workspace {
                     let kind = item.id.split(':').next().unwrap_or_default();
                     let need = ["framework", "package", "project"].contains(&kind);
                     let icon = match kind {
-                        _ if entry.depth() == 0 => icons::SOLUTION,
+                        _ if entry.depth() == 0 && !files => icons::SOLUTION,
                         "needs" => icons::DEPENDENCIES,
                         "project" if is_file => icons::PROJECT,
                         _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
                         _ if is_file => icons::file(&path),
-                        _ if solution::is_project(&path) => icons::PROJECT,
+                        _ if !files && solution::is_project(&path) => icons::PROJECT,
                         _ => icons::FOLDER,
                     };
                     let arrow =
@@ -1650,6 +1663,17 @@ fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
         .children(group("framework", "Frameworks", &needs.frameworks))
         .children(group("package", "Packages", &needs.packages))
         .children(group("project", "Projects", &needs.projects))
+}
+
+/// Shows a new version of a tree, with the same rows open and selected.
+fn replace_root(tree: &mut TreeState, root: TreeItem, cx: &mut Context<TreeState>) {
+    if let Some(old) = tree.entry(0).filter(|old| old.item().id == root.id) {
+        keep_expanded(old.item(), &root);
+    }
+    let selected = tree.selected_item().map(|item| item.id.clone());
+    tree.set_items(vec![root], cx);
+    let selected = selected.and_then(|id| tree.index_of(&id));
+    tree.set_selected_index(selected, cx);
 }
 
 /// Opens and closes the folders in `new` as they are in `old`.
