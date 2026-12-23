@@ -197,7 +197,13 @@ cargo run --example gpu            # shows which GPU and driver are in use
 
 ## License and credits
 
-No licence has been chosen for RiderCraft's own code yet.
+RiderCraft's own code is licensed under either of the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option.
+
+The horse icon was made by [DunneWortel](https://github.com/DunneWortel) with the help of AI.
+
+The crates in `vendor/` are changed copies of parts of gpui, under the Apache License 2.0; each has its
+licence next to it.
 
 The icons in `assets/icons/expui` come from
 [IntelliJ IDEA Community Edition](https://github.com/JetBrains/intellij-community), copyright JetBrains
