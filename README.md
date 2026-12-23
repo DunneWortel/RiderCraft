@@ -78,3 +78,11 @@ language server and debugger, which have to be installed.
 [docs/parity.md](docs/parity.md) compares it with Rider, job by job.
 
 Vulkan on Windows comes from patched gpui crates: see [vendor/README.md](vendor/README.md).
+
+## Credits
+
+The icons in `assets/icons/expui` come from
+[IntelliJ IDEA Community Edition](https://github.com/JetBrains/intellij-community), copyright JetBrains
+s.r.o. and contributors, under the [Apache License 2.0](assets/icons/expui/LICENSE); files that were
+changed say so. The other icons are RiderCraft's own. The fonts are described in
+[assets/fonts/README.md](assets/fonts/README.md). RiderCraft is not made or endorsed by JetBrains.
