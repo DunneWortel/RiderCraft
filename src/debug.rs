@@ -22,6 +22,7 @@ use futures::channel::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     oneshot,
 };
+use lsp_types::Position;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -150,6 +151,8 @@ pub struct Frame {
     pub path: Option<PathBuf>,
     /// 0-based.
     pub row: usize,
+    /// The statement that runs, if the debugger says where it ends.
+    pub statement: Option<(Position, Position)>,
 }
 
 impl Frame {
@@ -162,6 +165,13 @@ impl Frame {
             name: string(&frame["name"]),
             path: path.filter(|path| own || path.is_file()),
             row: (number(&frame["line"]) - 1).max(0) as usize,
+            statement: {
+                let at = |line, column| {
+                    let from_zero = |name: &str| u32::try_from(frame[name].as_i64()? - 1).ok();
+                    Some(Position::new(from_zero(line)?, from_zero(column)?))
+                };
+                at("line", "column").zip(at("endLine", "endColumn")).filter(|(start, end)| start < end)
+            },
         }
     }
 

@@ -2,20 +2,20 @@
 
 use std::{collections::HashSet, rc::Rc};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     input::Input,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{
-    Workspace, button,
+    Workspace, chosen_tab, frame, lit,
     graph::{Stack, Thread, merge, ways},
 };
 use crate::{
     debug::{self, Client, Job, Module},
+    icons::{self, Glyph},
     look,
 };
 
@@ -30,6 +30,8 @@ pub(super) enum View {
     /// One thread's frames, and the values in them.
     #[default]
     Frames,
+    /// What the program printed.
+    Console,
     Stacks,
     /// The classes on the heap.
     Memory,
@@ -111,7 +113,7 @@ enum Answer {
 
 async fn ask(client: Client, view: View, place: Place) -> anyhow::Result<Answer> {
     Ok(match view {
-        View::Frames | View::Memory => Answer::Nothing,
+        View::Frames | View::Console | View::Memory => Answer::Nothing,
         View::Modules => Answer::Modules(client.modules().await?),
         View::Tasks => Answer::Tasks(client.tasks().await?),
         View::Stacks => {
@@ -236,32 +238,37 @@ impl Workspace {
     pub(super) fn render_views(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let shown = self.debugger.view;
         let tabs = [
-            ("Threads", View::Frames),
-            ("Parallel Stacks", View::Stacks),
-            ("Memory", View::Memory),
-            ("Bytes", View::Bytes),
-            ("Modules", View::Modules),
-            ("Tasks", View::Tasks),
+            ("Threads & Variables", icons::THREADS, View::Frames),
+            ("Console", icons::CONSOLE, View::Console),
+            ("Parallel Stacks", icons::STACKS, View::Stacks),
+            ("Memory", icons::MEMORY, View::Memory),
+            ("Modules", icons::MODULES, View::Modules),
+            ("Tasks", icons::TASKS, View::Tasks),
+            ("Bytes", icons::BYTES, View::Bytes),
         ];
-        let tab = |(label, view): (&'static str, View)| {
-            let on = view == shown;
-            let color = if on { cx.theme().foreground } else { cx.theme().muted_foreground };
-            let line = if on { rgb(look::CHOSEN) } else { gpui::rgba(0) };
-            div()
+        let tab = |(label, icon, view): (&'static str, Glyph, View)| {
+            chosen_tab(false)
                 .id(label)
-                .flex_none()
-                .px_2()
-                .py_0p5()
-                .border_b_2()
-                .border_color(line)
-                .text_sm()
-                .text_color(color)
+                .gap(px(5.))
+                .px(px(7.))
                 .cursor_pointer()
-                .hover(|tab| tab.text_color(cx.theme().foreground))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_view(view, cx)))
+                .map(|tab| match view == shown {
+                    true => lit(tab, !self.typing),
+                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                })
+                .child(icon)
+                .child(div().pt(px(1.)).child(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_view(view, cx);
+                    match view {
+                        View::Modules => {
+                            this.debugger.module_filter.update(cx, |filter, cx| filter.focus(window, cx))
+                        }
+                        _ => window.focus(&this.focus, cx),
+                    }
+                }))
         };
-        div().flex_none().flex().children(tabs.map(tab))
+        div().flex_none().flex().gap(px(8.)).children(tabs.map(tab))
     }
 
     /// What is shown instead of one thread's frames and values.
@@ -276,8 +283,11 @@ impl Workspace {
         if view == View::Memory {
             return self.render_heap(cx);
         }
+        if view == View::Console {
+            return look::code(self.render_output().size_full().py(px(4.)), cx).into_any_element();
+        }
         let empty = match view {
-            View::Frames | View::Memory | View::Bytes => false,
+            View::Frames | View::Console | View::Memory | View::Bytes => false,
             View::Stacks => found.stacks.is_empty(),
             View::Modules => found.modules.is_empty(),
             View::Tasks => found.tasks.is_empty(),
@@ -298,13 +308,29 @@ impl Workspace {
                 _ => self.render_memory(found.memory.clone(), stopped, cx),
             },
         };
-        let search = (view == View::Modules)
-            .then(|| div().flex_none().px_2().pb_1().child(Input::new(&self.debugger.module_filter).small()));
+        let search = (view == View::Modules).then(|| {
+            let edge = if self.debugger.filtering { rgb(look::FOCUS).into() } else { transparent_black() };
+            div()
+                .flex_none()
+                .h(px(30.))
+                .mt(px(2.))
+                .ml(px(2.))
+                .mr(px(3.))
+                .mb(px(2.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .border_2()
+                .border_color(edge)
+                .pl(px(9.))
+                .child(icons::SEARCH)
+                .child(Input::new(&self.debugger.module_filter).small().appearance(false))
+        });
+        let search = search.map(|field| div().flex_none().border_b_1().border_color(rgb(look::FRAME)).child(field));
         let bar = (view == View::Bytes).then(|| {
             let ready = stopped && found.memory.start != 0;
             let page = |id, icon, tooltip, pages| {
-                button(id, icon, tooltip)
-                    .disabled(!ready)
+                frame::tool(id, icon, 24., tooltip, ready)
                     .on_click(cx.listener(move |this, _, _, cx| this.turn_pages(Some(pages), cx)))
             };
             div()
@@ -315,8 +341,8 @@ impl Workspace {
                 .px_2()
                 .pb_1()
                 .child(div().w(px(420.)).child(Input::new(&self.debugger.place).small()))
-                .child(page("memory-before", IconName::ChevronUp, "Lower addresses", -1))
-                .child(page("memory-after", IconName::ChevronDown, "Higher addresses", 1))
+                .child(page("memory-before", icons::CHEVRON_UP, "Lower addresses", -1))
+                .child(page("memory-after", icons::CHEVRON_DOWN, "Higher addresses", 1))
         });
         let body = div().flex_1().min_h_0().w_full().flex().flex_col().child(body);
         div().size_full().min_w_0().flex().flex_col().children(search).children(bar).child(body).into_any_element()

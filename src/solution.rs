@@ -89,7 +89,54 @@ pub struct Scan {
     pub solution: Solution,
     /// The files of each project, in the same order.
     pub files: Vec<Vec<Node>>,
+    /// What each project depends on, in the same order.
+    pub needs: Vec<Needs>,
     pub runnable: Vec<Project>,
+}
+
+/// What a project file says the project depends on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Needs {
+    pub frameworks: Vec<String>,
+    /// With their versions, where the project file has them.
+    pub packages: Vec<String>,
+    pub projects: Vec<String>,
+}
+
+impl Needs {
+    fn read(project: &Path) -> Self {
+        std::fs::read_to_string(project).map(|text| Self::parse(&text)).unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut needs = Self::default();
+        let Ok(file) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+            return needs;
+        };
+        for node in file.descendants() {
+            let name = node.attribute("Include").unwrap_or_default();
+            match node.tag_name().name() {
+                "TargetFramework" | "TargetFrameworks" => {
+                    let names = node.text().unwrap_or_default().split(';').map(str::trim);
+                    needs.frameworks.extend(names.filter(|name| !name.is_empty()).map(String::from));
+                }
+                "PackageReference" if !name.is_empty() => {
+                    let inner = node.children().find(|child| child.has_tag_name("Version"));
+                    let version = node.attribute("Version").or(inner.and_then(|child| child.text()));
+                    needs.packages.push(match version {
+                        Some(version) => format!("{name}/{}", version.trim()),
+                        None => name.to_string(),
+                    });
+                }
+                "ProjectReference" if !name.is_empty() => {
+                    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+                    needs.projects.push(stem(Path::new(file)));
+                }
+                _ => {}
+            }
+        }
+        needs
+    }
 }
 
 impl Scan {
@@ -97,7 +144,8 @@ impl Scan {
         let solution = Solution::open(path)?;
         let files = solution.projects.iter().map(|p| files(p.dir())).collect();
         let runnable = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
-        Ok(Self { solution, files, runnable })
+        let needs = solution.projects.iter().map(|p| Needs::read(&p.path)).collect();
+        Ok(Self { solution, files, needs, runnable })
     }
 }
 
@@ -234,6 +282,19 @@ fn holds_project(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_a_project_depends_on() {
+        let needs = Needs::parse(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net10.0; net8.0</TargetFrameworks></PropertyGroup>
+            <ItemGroup><PackageReference Include="Serilog" Version="4.0.0" /><PackageReference Include="Dapper"><Version>2.1</Version></PackageReference>
+            <PackageReference Include="Moq" /><PackageReference Update="Skipped" Version="1" /><ProjectReference Include="..\Core\My.Core.csproj" /></ItemGroup></Project>"#,
+        );
+        assert_eq!(needs.frameworks, ["net10.0", "net8.0"]);
+        assert_eq!(needs.packages, ["Serilog/4.0.0", "Dapper/2.1", "Moq"]);
+        assert_eq!(needs.projects, ["My.Core"]);
+        assert_eq!(Needs::parse("not xml"), Needs::default());
+    }
 
     #[test]
     fn sln_reads_solution_folders() {

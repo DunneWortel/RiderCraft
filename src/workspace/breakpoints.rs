@@ -3,14 +3,11 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
-    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEdit, LineDecoration, LineDecorationProvider, Rope, RopeExt as _};
-use gpui_kit::*;
+use gpui_kit::component::input::{InputEdit, Position, Rope, RopeExt as _};
 use serde_json::{Value, json};
 
 use crate::{
@@ -33,6 +30,8 @@ pub(super) struct Marks {
     pub files: BTreeMap<PathBuf, Vec<Breakpoint>>,
     /// Where the program stands, and whether that is the innermost frame.
     pub at: Option<(PathBuf, usize, bool)>,
+    /// The statement there, in UTF-16 units.
+    pub statement: Option<(Position, Position)>,
     /// Whether a debugger knows the breakpoints.
     pub live: bool,
 }
@@ -182,7 +181,7 @@ impl Marks {
 }
 
 /// The row that a line has after an edit, or `None` if the edit deleted it.
-fn moved(row: usize, edit: &InputEdit, text: &Rope) -> Option<usize> {
+pub(super) fn moved(row: usize, edit: &InputEdit, text: &Rope) -> Option<usize> {
     let (start, old, new) = (edit.start_position, edit.old_end_position, edit.new_end_position);
     if row < start.row {
         return Some(row);
@@ -206,53 +205,19 @@ fn moved(row: usize, edit: &InputEdit, text: &Rope) -> Option<usize> {
     (edit.new_end_byte > edit.start_byte).then(|| row.min(new.row))
 }
 
-/// Draws one file's breakpoints, and the line where the program stands.
-pub(super) struct Gutter {
-    pub path: PathBuf,
-    pub marks: SharedMarks,
-}
-
-impl LineDecorationProvider for Gutter {
-    fn line_decorations(&self, rows: Range<usize>, _: &App) -> Vec<LineDecoration> {
-        let marks = self.marks.borrow();
-        let at = marks.at.as_ref().filter(|(path, ..)| *path == self.path);
-        let mut found = Vec::new();
-        for point in marks.files.get(&self.path).into_iter().flatten() {
-            if !rows.contains(&point.row) {
-                continue;
-            }
-            let rule = &point.rule;
-            let icon = match () {
-                () if rule.off || marks.live && !point.bound => look::BREAKPOINT_UNBOUND,
-                () if *rule != Rule::default() => look::BREAKPOINT_CONDITION,
-                () => look::BREAKPOINT,
-            };
-            // One that only prints does not stop.
-            let color = if rule.log.is_some() { look::AT } else { look::STOP };
-            let mut line = LineDecoration::new(point.row).with_gutter_icon(icon, rgb(color).into());
-            if !rule.off
-                && rule.log.is_none()
-                && at.is_none_or(|(_, row, _)| *row != point.row) {
-                line = line.with_background(rgb(look::STOP_LINE).into());
-            }
-            found.push(line);
-        }
-        if let Some((_, row, innermost)) = at
-            && rows.contains(row)
-        {
-            let color = if *innermost { look::AT_LINE } else { look::CALLER_LINE };
-            let mut line = LineDecoration::new(*row).with_background(rgb(color).into());
-            if !found.iter().any(|point| point.row() == *row) {
-                line = line.with_gutter_icon(IconName::ArrowRight.path(), rgb(look::AT).into());
-            }
-            found.push(line);
-        }
-        found
-    }
-
-    fn has_gutter_icons(&self) -> bool {
-        true
-    }
+/// The breakpoint's picture and color, and whether it shows that there is code for it.
+pub(super) fn icon(point: &Breakpoint, live: bool) -> (&'static str, u32, bool) {
+    let rule = &point.rule;
+    let bound = live && point.bound && !rule.off;
+    let icon = match () {
+        () if rule.off || live && !point.bound => look::BREAKPOINT_UNBOUND,
+        () if *rule != Rule::default() => look::BREAKPOINT_CONDITION,
+        () if bound => look::BREAKPOINT_BOUND,
+        () => look::BREAKPOINT,
+    };
+    // One that only prints does not stop.
+    let color = if rule.log.is_some() { look::AT } else { look::STOP };
+    (icon, color, icon == look::BREAKPOINT_BOUND)
 }
 
 #[cfg(test)]

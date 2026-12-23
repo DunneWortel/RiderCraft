@@ -2,7 +2,6 @@
 
 use std::{cmp::Ordering, collections::HashMap, rc::Rc};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::Button,
@@ -14,11 +13,11 @@ use gpui_kit::*;
 use super::{
     Workspace,
     graph::outside,
-    views::{cell, line, thread_name},
+    views::thread_name,
 };
 use crate::{
     debug::{Job, Module},
-    look, symbols,
+    icons, look, symbols,
 };
 
 /// By which column a list is sorted.
@@ -43,11 +42,21 @@ impl Sort {
     }
 }
 
-/// The name and width of each column. Those without a width share what is left.
-const MODULES: [(&str, f32); 6] =
-    [("Name", 230.), ("Path", 0.), ("Symbols", 0.), ("Load Order", 90.), ("Version", 90.), ("AppDomain", 90.)];
+/// The name and width of each column. Those with a negative one share what is left
+/// in that proportion.
+const MODULES: [(&str, f32); 6] = [
+    ("Name", 142.),
+    ("Path", -426.),
+    ("Symbols", -562.),
+    ("Load Order", 105.),
+    ("Version", 78.),
+    ("AppDomain", 190.),
+];
 const TASKS: [(&str, f32); 6] =
-    [("Id", 50.), ("Status", 160.), ("Thread", 200.), ("Parent", 60.), ("Location", 0.), ("Initial Location", 0.)];
+    [("Id", 50.), ("Status", 160.), ("Thread", 200.), ("Parent", 60.), ("Location", -1.), ("Initial Location", -1.)];
+
+/// How high a row is.
+const ROW: f32 = 31.;
 
 fn version(text: &str) -> Vec<u64> {
     text.split('.').map(|part| part.parse().unwrap_or(0)).collect()
@@ -116,17 +125,32 @@ pub(super) fn sorted_tasks(tasks: &[Job], sort: Sort) -> Vec<usize> {
     shown
 }
 
-pub(super) fn status_icon(status: &str, cx: &App) -> (IconName, Hsla) {
+pub(super) fn status_icon(status: &str) -> icons::Glyph {
     match status {
-        "Running" | "Blocked" => (IconName::Play, rgb(look::RUNS).into()),
-        "Awaiting" | "Waiting for children" => (IconName::Hourglass, rgb(look::CHOSEN).into()),
-        _ => (IconName::Clock, cx.theme().muted_foreground),
+        "Running" | "Blocked" => icons::RUN,
+        "Awaiting" | "Waiting for children" => icons::WAITING,
+        _ => icons::SCHEDULED,
     }
 }
 
 /// A cell of a column, which may have no width of its own.
 fn column(width: f32) -> Div {
-    if width == 0. { div().flex_1().min_w_0().truncate() } else { cell(width) }
+    let column = if width < 0. { div().flex_1().flex_grow(-width).min_w_0() } else { div().flex_none().w(px(width)) };
+    column.overflow_hidden().h_full().px(px(8.)).border_r_1().border_color(rgb(look::FRAME))
+}
+
+/// A row of columns.
+fn entry(height: f32) -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .h(px(height))
+        .line_height(px(height - 1.))
+        .flex()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(rgb(look::FRAME))
 }
 
 impl Workspace {
@@ -175,7 +199,6 @@ impl Workspace {
         let loading = self.debugger.session.as_ref().map(|session| session.found.loading.clone()).unwrap_or_default();
         let this = cx.entity();
         let list = uniform_list("modules", shown.len(), move |range, _, cx| {
-            let quiet = cx.theme().muted_foreground;
             let row = |i: usize| {
                 let (module, this) = (&modules[shown[i]], this.clone());
                 let (id, has) = (module.id, module.symbols.is_some());
@@ -193,10 +216,10 @@ impl Workspace {
                     module.version.clone(),
                     module.domain.clone(),
                 ];
-                let cells = texts.into_iter().zip(MODULES).map(|(text, (name, width))| {
-                    column(width).when(name == "Symbols" && !has, |cell| cell.text_color(quiet)).child(text)
+                let cells = texts.into_iter().zip(MODULES).enumerate().map(|(i, (text, (_, width)))| {
+                    column(width).when(i == 0, |cell| cell.pl(px(9.))).child(text)
                 });
-                line(cx)
+                entry(ROW)
                     .id(("module", id as usize))
                     .hover(|row| row.bg(cx.theme().list_hover))
                     .children(cells)
@@ -217,13 +240,13 @@ impl Workspace {
         let Some(session) = &self.debugger.session else { return div().into_any_element() };
         let (tasks, graph) = (session.found.tasks.clone(), self.debugger.task_graph);
         let this = cx.entity();
-        let kinds = [("Table", IconName::Table, false), ("Graph", IconName::Network, true)];
+        let kinds = [("Table", icons::TABLE, false), ("Graph", icons::GRAPH, true)];
         let (label, icon, _) = kinds[graph as usize].clone();
-        let choice = Button::new("tasks-as").outline().small().icon(Icon::new(icon)).label(label).dropdown_caret(true);
+        let choice = Button::new("tasks-as").outline().small().child(icon).label(label).dropdown_caret(true);
         let choice = choice.dropdown_menu(move |menu, _, _| {
             kinds.iter().fold(menu, |menu, (label, icon, choice)| {
                 let (this, choice) = (this.clone(), *choice);
-                let item = PopupMenuItem::new(*label).icon(Icon::new(icon.clone())).checked(choice == graph);
+                let item = PopupMenuItem::new(*label).icon(Icon::empty().path(icon.path())).checked(choice == graph);
                 menu.item(item.on_click(move |_, _, cx| {
                     this.update(cx, |this, cx| {
                         this.debugger.task_graph = choice;
@@ -259,22 +282,22 @@ impl Workspace {
                 let i = shown[row];
                 let (task, this, tasks) = (&tasks[i], this.clone(), tasks.clone());
                 let here = task.thread != 0 && task.thread == current;
-                let (icon, color) = status_icon(&task.status, cx);
+                let icon = status_icon(&task.status);
                 let thread = threads.iter().find(|(id, _)| *id == task.thread).map(|(id, name)| thread_name(*id, name));
-                let place = |(text, external)| outside(column(0.), external).child(text);
+                let place = |(text, external)| outside(column(-1.), external).child(text);
                 let width = |i: usize| TASKS[i].1;
-                line(cx)
+                entry(ROW)
                     .id(i)
                     .cursor_pointer()
                     .when(here, |row| row.bg(cx.theme().list_active))
                     .hover(|row| row.bg(cx.theme().list_hover))
-                    .child(column(width(0)).child((i + 1).to_string()))
+                    .child(column(width(0)).pl(px(9.)).child((i + 1).to_string()))
                     .child(
                         column(width(1))
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(Icon::new(icon).xsmall().text_color(color))
+                            .child(icon.into_element().size(px(14.)))
                             .child(task.status.clone()),
                     )
                     .child(column(width(2)).children(thread))
@@ -309,16 +332,17 @@ fn table(
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let head = columns.iter().enumerate().map(|(i, (name, width))| {
-        let arrow = match sort.down {
-            _ if sort.by != i => "",
-            true => " ▾",
-            false => " ▴",
-        };
+        let arrow = if sort.down { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP };
         column(*width)
+            .when(i == 0, |cell| cell.pl(px(9.)))
             .id(*name)
+            .flex()
+            .items_center()
+            .gap(px(4.))
             .cursor_pointer()
-            .hover(|cell| cell.text_color(cx.theme().foreground))
-            .child(format!("{name}{arrow}"))
+            .hover(|cell| cell.bg(rgb(look::FRAME)))
+            .child(div().min_w_0().truncate().child(*name))
+            .when(sort.by == i, |cell| cell.child(arrow))
             .on_click(cx.listener(move |this, _, _, cx| {
                 of(this).turn(i);
                 cx.notify();
@@ -330,13 +354,7 @@ fn table(
         .flex_col()
         .text_sm()
         .child(
-            line(cx)
-                .flex_none()
-                .pb_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().muted_foreground)
-                .children(head),
+            entry(25.).children(head),
         )
         .child(list.flex_1().min_h_0().w_full())
         .into_any_element()

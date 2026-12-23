@@ -46,11 +46,11 @@ pub struct Usages {
 }
 
 /// Where a command was given.
-struct Place {
-    buffer: Rc<Buffer>,
-    editor: Entity<EditorState>,
-    text: Rope,
-    offset: usize,
+pub(super) struct Place {
+    pub buffer: Rc<Buffer>,
+    pub editor: Entity<EditorState>,
+    pub text: Rope,
+    pub offset: usize,
 }
 
 /// A file that is not open, with its changes already worked in.
@@ -162,6 +162,10 @@ impl Workspace {
 
     pub(super) fn find_usages(&mut self, _: &FindUsages, _: &mut Window, cx: &mut Context<Self>) {
         let Some(place) = self.place(cx) else { return };
+        self.list_usages(place, cx);
+    }
+
+    pub(super) fn list_usages(&mut self, place: Place, cx: &mut Context<Self>) {
         let name = csharp::name_at(&place.text, place.offset);
         if name.is_empty() {
             return self.set_status("Put the cursor on a name to find its usages", cx);

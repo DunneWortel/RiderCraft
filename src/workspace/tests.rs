@@ -171,21 +171,21 @@ fn the_explorer_follows_the_disk(cx: &mut TestAppContext) {
                 gpui_kit::ScrollStrategy::Top,
                 cx,
             );
-            tree.set_selected_index(Some(3), cx);
+            tree.set_selected_index(Some(4), cx);
         });
     });
-    assert_eq!(rows(&this, cx), ["Sample", "App", "Models", "Program.cs"]);
+    assert_eq!(rows(&this, cx), ["Sample", "App", "Dependencies", "Models", "Program.cs"]);
 
     sample.write("App/Extra.cs", "");
     switch_away_and_back(cx);
-    assert_eq!(rows(&this, cx), ["Sample", "App", "Models", "Extra.cs", "Program.cs"]);
+    assert_eq!(rows(&this, cx), ["Sample", "App", "Dependencies", "Models", "Extra.cs", "Program.cs"]);
     this.read_with(cx, |this, cx| {
         assert_eq!(this.tree.read(cx).selected_item().unwrap().label, "Program.cs");
     });
 
     std::fs::remove_file(sample.path("App/Extra.cs")).unwrap();
     switch_away_and_back(cx);
-    assert_eq!(rows(&this, cx), ["Sample", "App", "Models", "Program.cs"]);
+    assert_eq!(rows(&this, cx), ["Sample", "App", "Dependencies", "Models", "Program.cs"]);
 }
 
 #[gpui_kit::test]
@@ -771,6 +771,8 @@ fn finish_run(
     }
     let run = super::TestRun { folder: folder.clone(), some, solution: sample.path("Sample.slnx") };
     let failed = results.is_empty() || results.iter().any(|(_, _, outcome, _)| *outcome == "Failed");
+    // A run opens its output.
+    this.update(cx, |this, _| this.panel = Some(super::Panel::Output));
     this.update_in(cx, |this, _, cx| this.show_results(run, failed, "Test failed".into(), cx));
     cx.run_until_parked();
     assert!(!folder.exists());
@@ -1039,7 +1041,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
         assert!(this.output.ends_with(&["half a line".into(), "next".into()]));
         // The innermost frame has no source, so its caller is shown.
         assert_eq!(this.debugger.marks.borrow().at, Some((program.clone(), 1, false)));
-        assert_eq!(&*this.status, "Stopped at Program.cs:2");
+        assert_eq!(&*this.status, "");
     });
     assert_eq!(values(&this, cx), ["point = {Point}", "sum = 3"]);
     this.update(cx, |this, cx| {

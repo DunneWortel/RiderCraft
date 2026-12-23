@@ -3,18 +3,18 @@
 
 use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::Position,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Workspace, button, tables::status_icon, views::{View, thread_name}};
+use super::{Workspace, frame, tables::status_icon, views::{View, thread_name}};
 use crate::{
     debug::{Frame, Job},
+    icons,
     look,
 };
 
@@ -268,7 +268,7 @@ impl Workspace {
                 this.change_zoom(how, cx)
             }))
         };
-        let change = |id, icon, tooltip, how, off| changes(button(id, icon, tooltip), how, off);
+        let change = |id, icon, tooltip, how, off: bool| changes(frame::tool(id, icon, 24., tooltip, !off), how, off);
         let whole = Button::new("zoom-whole").ghost().small().label("1:1").tooltip("Actual Size");
         let bar = div()
             .flex_none()
@@ -276,11 +276,11 @@ impl Workspace {
             .items_center()
             .px_2()
             .pb_1()
-            .child(change("zoom-in", IconName::ZoomIn, "Zoom In", Change::By(STEP, None), scale >= MOST))
-            .child(change("zoom-out", IconName::ZoomOut, "Zoom Out", Change::By(1. / STEP, None), scale <= zoom.fit()))
+            .child(change("zoom-in", icons::ZOOM_IN, "Zoom In", Change::By(STEP, None), scale >= MOST))
+            .child(change("zoom-out", icons::ZOOM_OUT, "Zoom Out", Change::By(1. / STEP, None), scale <= zoom.fit()))
             .child(changes(whole, Change::Whole, scale == 1.))
-            .child(change("zoom-fit", IconName::Maximize, "Fit Content", Change::Fit, false))
-            .child(change("zoom-active", IconName::LocateFixed, "Zoom to Active Frame", Change::Active, false))
+            .child(change("zoom-fit", icons::FIT, "Fit Content", Change::Fit, false))
+            .child(change("zoom-active", icons::LOCATE, "Zoom to Active Frame", Change::Active, false))
             .child(
                 div()
                     .px_1()
@@ -349,7 +349,7 @@ impl Workspace {
             let place = frame.place();
             let at = (i..i + count).any(|i| has(&thread, i));
             let task = drawing.tasks.map(|tasks| &tasks[frame.id as usize]);
-            let icon = task.map(|task| status_icon(&task.status, cx));
+            let icon = task.map(|task| status_icon(&task.status));
             let task = task.map(|task| {
                 let at = task.frames.iter().position(|other| other.name == frame.name && other.row == frame.row);
                 (task.clone(), at.unwrap_or(0))
@@ -365,7 +365,7 @@ impl Workspace {
                 .cursor_pointer()
                 .when(at, |line| line.bg(theme.list_active))
                 .hover(|line| line.bg(theme.list_hover))
-                .children(icon.map(|(icon, color)| Icon::new(icon).size(drawing.px(13.)).text_color(color)))
+                .children(icon.map(|icon| icon.into_element().size(drawing.px(14.))))
                 .child(match count {
                     1 => outside(div(), place.is_none()).child(frame.name.clone()),
                     _ => div().text_color(quiet).child(format!("{count} frames of external code")),
@@ -458,7 +458,7 @@ mod tests {
     use crate::debug::{Frame, Job};
 
     fn frame(name: &&str) -> Frame {
-        Frame { id: 0, name: name.to_string(), path: None, row: 0 }
+        Frame { id: 0, name: name.to_string(), path: None, row: 0, statement: None }
     }
 
     fn thread(id: i64, frames: &[&str]) -> Rc<Thread> {

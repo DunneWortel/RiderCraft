@@ -17,12 +17,12 @@ use futures::future::join_all;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{
     CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
-    HoverProvider, RopeExt as _,
+    HoverProvider, InlayHintProvider, RopeExt as _,
 };
 use gpui_kit::{App, Task, Window, px};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
-    CompletionTriggerKind, Diagnostic, Documentation, Hover, Location, LocationLink, ParameterLabel,
+    CompletionTriggerKind, Diagnostic, Documentation, Hover, InlayHint, InlayHintKind, InlayHintLabel, Location, LocationLink, ParameterLabel,
     Position, SemanticTokenType, SemanticTokens, SemanticTokensLegend, SignatureHelp,
     SignatureInformation, TextEdit,
 };
@@ -85,6 +85,7 @@ impl Buffer {
         lsp.hover_provider = Some(self.clone());
         lsp.definition_provider = Some(self.clone());
         lsp.semantic_tokens_provider = Some(self.clone());
+        lsp.inlay_hint_provider = Some(self.clone());
         lsp.completion_menu.max_width = px(480.);
         lsp.set_completion_highlighter(Rc::new(|query, item| {
             // After `list.`, the menu's query still starts with the dot.
@@ -206,6 +207,30 @@ impl Buffer {
     ) -> impl Future<Output = Result<Vec<Location>>> + use<> {
         let answer = self.ask_at("textDocument/implementation", text, offset);
         async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+    }
+
+    /// Where local variables and parameters stand.
+    pub fn locals(&self, text: &Rope) -> impl Future<Output = Result<Vec<Range<usize>>>> + use<> {
+        let names = self.client.token_types();
+        let range = json!({ "start": to_utf16(text, 0), "end": to_utf16(text, text.len()) });
+        let answer = self.ask("textDocument/semanticTokens/range", text, json!({ "range": range }));
+        let text = text.clone();
+        async move {
+            let tokens: Option<SemanticTokens> = serde_json::from_value(answer.await?)?;
+            let mut at = Position::default();
+            let mut found = Vec::new();
+            for token in tokens.map(|tokens| tokens.data).unwrap_or_default() {
+                at.character = if token.delta_line > 0 { 0 } else { at.character } + token.delta_start;
+                at.line += token.delta_line;
+                let kind = names.get(token.token_type as usize).map(String::as_str);
+                if matches!(kind, Some("variable" | "parameter")) {
+                    let end = Position::new(at.line, at.character + token.length);
+                    let offset = |at| text.position_to_offset(&from_utf16(&text, at));
+                    found.push(offset(at)..offset(end));
+                }
+            }
+            Ok(found)
+        }
     }
 
     /// Everything declared in the file, as nested `DocumentSymbol`s.
@@ -659,6 +684,35 @@ impl DefinitionProvider for Buffer {
     }
 }
 
+impl InlayHintProvider for Buffer {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<InlayHint>>> {
+        let params = json!({
+            "range": { "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) },
+        });
+        let answer = self.ask("textDocument/inlayHint", text, params);
+        let text = text.clone();
+        cx.spawn(async move |_| {
+            let found = serde_json::from_value::<Option<Vec<InlayHint>>>(answer.await?)?;
+            let mut found = found.unwrap_or_default();
+            for hint in &mut found {
+                hint.position = from_utf16(&text, hint.position);
+            }
+            found.retain_mut(|hint| tells(&text, hint));
+            for hint in &mut found {
+                // The boxes have space around them already.
+                (hint.padding_left, hint.padding_right) = (None, None);
+            }
+            Ok(found)
+        })
+    }
+}
+
 impl DocumentRangeSemanticTokensProvider for Buffer {
     fn legend(&self) -> SemanticTokensLegend {
         let names = self.client.token_types();
@@ -681,6 +735,36 @@ impl DocumentRangeSemanticTokensProvider for Buffer {
     }
 }
 
+/// Whether a hint says more than the code does, going by when Rider has one.
+/// Types move from before a name to after it.
+fn tells(text: &Rope, hint: &mut InlayHint) -> bool {
+    let offset = text.position_to_offset(&hint.position);
+    let rest = text.slice(offset..text.len()).chars().take_while(|c| *c != '\n').collect::<String>();
+    let word = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+    let label = match &hint.label {
+        InlayHintLabel::String(label) => label.clone(),
+        InlayHintLabel::LabelParts(parts) => parts.iter().map(|part| part.value.as_str()).collect(),
+    };
+    if hint.kind == Some(InlayHintKind::TYPE) {
+        // The value may show its type.
+        let value = rest[word..].trim_start().trim_start_matches('=').trim_start();
+        let plain = value.starts_with(|c: char| c.is_ascii_digit() || "\"'$@(".contains(c));
+        hint.position.character += rest[..word].chars().count() as u32;
+        hint.label = InlayHintLabel::String(format!(":{}", label.trim()));
+        return word > 0 && !plain && !value.starts_with("new ");
+    }
+    let name = label.trim().trim_end_matches(':');
+    // One name has to speak for itself, and these say nothing.
+    let named = word == rest.trim_end().len() || rest[word..].starts_with([',', ')']);
+    let plain = rest.starts_with(|c: char| c.is_ascii_digit());
+    let known = ["true", "false", "null"].contains(&&rest[..word]);
+    let dull = ["value", "action", "func", "function", "selector", "predicate", "format", "count"];
+    let line = text.slice_line(hint.position.line as usize).to_string();
+    let before = line.chars().take(hint.position.character as usize).collect::<String>();
+    let range = ["Range(", "Repeat("].iter().any(|call| before.ends_with(call));
+    (plain || known || !named) && !dull.contains(&name) && !range
+}
+
 /// The theme's name for a kind of token; empty leaves the color to the
 /// syntax highlighter, which already knows strings and comments. It takes
 /// `int` for a type like any other, so keywords are named here.
@@ -691,7 +775,9 @@ fn style(token: &str) -> &'static str {
         "method" | "function" | "extensionMethod" => "function",
         "field" | "property" | "event" => "property",
         "keyword" | "controlKeyword" => "keyword",
-        "constant" | "enumMember" => "constant",
+        "constant" => "constant",
+        // A name that the theme has for bold ones.
+        "enumMember" => "primary",
         "parameter" | "variable" | "namespace" => "variable",
         _ => "",
     }

@@ -124,6 +124,7 @@ impl Client {
                             }},
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "diagnostic": {},
+                            "inlayHint": {},
                             "semanticTokens": {
                                 "requests": { "range": true },
                                 "tokenTypes": [],
@@ -137,6 +138,7 @@ impl Client {
                             "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create"] },
                             "diagnostics": { "refreshSupport": true },
                             "semanticTokens": { "refreshSupport": true },
+                            "inlayHint": { "refreshSupport": true },
                         },
                     },
                 }),
@@ -223,7 +225,9 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
         "workspace/projectInitializationComplete" => {
             let _ = events.unbounded_send(Event::Loaded);
         }
-        "workspace/diagnostic/refresh" | "workspace/semanticTokens/refresh" => {
+        "workspace/diagnostic/refresh"
+        | "workspace/semanticTokens/refresh"
+        | "workspace/inlayHint/refresh" => {
             let _ = events.unbounded_send(Event::Refresh);
         }
         "window/logMessage" => log::debug!("C# server: {}", message["params"]["message"]),
@@ -233,10 +237,31 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
         // The only question with a required answer is about settings; null
         // means "use your default", one per setting asked for.
         let result = match message["params"]["items"].as_array() {
-            Some(items) if method == "workspace/configuration" => vec![Value::Null; items.len()].into(),
+            Some(items) if method == "workspace/configuration" => items.iter().map(setting).collect(),
             _ => Value::Null,
         };
         Client(inner).send(json!({ "id": id, "result": result }));
+    }
+}
+
+/// The settings for hints in code that are on.
+const HINTS: [&str; 6] = [
+    "dotnet_enable_inlay_hints_for_parameters",
+    "dotnet_enable_inlay_hints_for_literal_parameters",
+    "dotnet_enable_inlay_hints_for_object_creation_parameters",
+    "dotnet_enable_inlay_hints_for_other_parameters",
+    "csharp_enable_inlay_hints_for_types",
+    "csharp_enable_inlay_hints_for_implicit_variable_types",
+];
+
+/// What the server asks about one setting: names beside arguments, and types
+/// beside what is declared with `var`.
+fn setting(item: &Value) -> Value {
+    let name = item["section"].as_str().unwrap_or_default();
+    log::debug!("C# server asks for {name}");
+    match name.split_once("|inlay_hints.") {
+        Some((_, name)) => HINTS.contains(&name).into(),
+        None => Value::Null,
     }
 }
 

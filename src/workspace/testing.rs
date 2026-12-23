@@ -2,9 +2,8 @@
 
 use std::{collections::HashSet, path::PathBuf, rc::Rc};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::Position,
 };
@@ -13,6 +12,7 @@ use gpui_kit::*;
 
 use super::{Panel, Task, Workspace};
 use crate::{
+    icons,
     look,
     testing::{self, Outcome, TestResult},
 };
@@ -314,13 +314,13 @@ impl Workspace {
             let quiet = theme.muted_foreground;
             let row = |i: usize| {
                 let (row, this) = (rows[i].clone(), this.clone());
-                let (icon, color) = match row.outcome {
-                    Outcome::Passed => (IconName::CircleCheck, theme.success),
-                    Outcome::Failed => (IconName::CircleX, theme.danger),
-                    Outcome::Skipped => (IconName::CircleMinus, quiet),
+                let icon = match row.outcome {
+                    Outcome::Passed => icons::TEST_PASSED,
+                    Outcome::Failed => icons::TEST_FAILED,
+                    Outcome::Skipped => icons::TEST_IGNORED,
                 };
                 let is_class = row.key.name.is_none();
-                let arrow = if row.folded { IconName::ChevronRight } else { IconName::ChevronDown };
+                let arrow = if row.folded { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN };
                 div()
                     .id(i)
                     .w_full()
@@ -335,8 +335,8 @@ impl Workspace {
                     .cursor_pointer()
                     .when(selected.as_ref() == Some(&row.key), |line| line.bg(theme.list_active))
                     .hover(|line| line.bg(theme.list_hover))
-                    .when(is_class, |line| line.child(Icon::new(arrow).xsmall().text_color(quiet)))
-                    .child(Icon::new(icon).small().text_color(color))
+                    .when(is_class, |line| line.child(arrow))
+                    .child(icon)
                     .child(row.label)
                     .child(div().text_color(quiet).child(row.note))
                     .on_click(move |event, window, cx| {

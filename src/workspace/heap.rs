@@ -6,7 +6,6 @@ use std::{
     rc::Rc,
 };
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -22,6 +21,7 @@ use super::{
 };
 use crate::{
     debug::{Class, Variable},
+    icons,
     look,
 };
 
@@ -282,7 +282,11 @@ impl Workspace {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(div().flex_none().px_2().pb_1().child(Input::new(&self.debugger.class_filter).small()))
+            .child(
+                div().flex_none().px_2().py_1().child(
+                    Input::new(&self.debugger.class_filter).small().prefix(icons::SEARCH),
+                ),
+            )
             .child(div().flex_1().min_h_0().w_full().child(body))
             .into_any_element()
     }
@@ -366,7 +370,7 @@ impl Workspace {
             .px_2()
             .pb_1()
             .text_sm()
-            .child(button("close-objects", IconName::ArrowLeft, "Back to the classes").on_click(cx.listener(
+            .child(button("close-objects", icons::LEFT, "Back to the classes").on_click(cx.listener(
                 |this, _, _, cx| {
                     if let Some(session) = &mut this.debugger.session {
                         session.heap.objects = None;

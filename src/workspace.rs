@@ -9,20 +9,18 @@ use std::{
 };
 
 use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_resizable,
     input::{
-        Editor, EditorState, GoToDefinition, InputEvent, Position, ShowCompletions, ShowHover,
-        LineDecorationCollection, RopeExt as _, ToggleCodeActions,
+        Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, Position, ShowCompletions, ShowHover,
+        RopeExt as _, ToggleCodeActions,
     },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable_panel,
-    status_bar::StatusBar,
     tree::{Tree, TreeItem, TreeState},
     v_resizable,
 };
@@ -33,10 +31,11 @@ use crate::{
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
+    icons,
     look,
     lsp::{self, Client},
     search::{Chosen, Search},
-    solution::{self, Node, Project, Scan},
+    solution::{self, Needs, Node, Project, Scan},
 };
 
 mod attach;
@@ -44,8 +43,10 @@ mod breakpoints;
 mod code;
 mod debug;
 mod find;
+mod frame;
 mod graph;
 mod hint;
+mod page;
 mod testing;
 mod heap;
 mod tables;
@@ -62,17 +63,20 @@ pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use page::Page;
 use testing::{TestRun, Tests};
 use views::View;
 
-actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop]);
+actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 21] = [
+    let keys: [(&str, Box<dyn Action>); 23] = [
+        ("secondary-alt-left", Box::new(Back)),
+        ("secondary-alt-right", Box::new(Forward)),
         ("secondary-shift-o", Box::new(OpenSolution)),
         ("secondary-t", Box::new(SearchEverywhere)),
         ("secondary-shift-f", Box::new(FindInFiles)),
@@ -144,8 +148,9 @@ struct Document {
     dirty: bool,
     /// The language server's side of a C# file.
     buffer: Option<Rc<Buffer>>,
-    /// Draws breakpoints, in files that can have them.
-    lines: Option<LineDecorationCollection>,
+    page: Rc<Page>,
+    /// Colors the lines of breakpoints, in files that can have them.
+    stops: Option<page::Stops>,
     _check: gpui_kit::Task<()>,
     _events: Vec<Subscription>,
 }
@@ -172,6 +177,36 @@ impl Document {
             buffer.saved(self.editor.read(cx).text());
         }
         Ok(true)
+    }
+}
+
+/// The places the user went away from.
+#[derive(Default)]
+struct Trail {
+    before: Vec<(PathBuf, Position)>,
+    after: Vec<(PathBuf, Position)>,
+}
+
+impl Trail {
+    fn can(&self, forward: bool) -> bool {
+        !if forward { &self.after } else { &self.before }.is_empty()
+    }
+
+    fn left(&mut self, from: Option<(PathBuf, Position)>, to: Option<(PathBuf, Position)>) {
+        if let Some(from) = from.filter(|from| Some(from) != to.as_ref()) {
+            self.before.push(from);
+            self.after.clear();
+        }
+    }
+
+    fn step(&mut self, forward: bool, here: Option<(PathBuf, Position)>) -> Option<(PathBuf, Position)> {
+        let (from, to) = match forward {
+            true => (&mut self.after, &mut self.before),
+            false => (&mut self.before, &mut self.after),
+        };
+        let place = from.pop()?;
+        to.extend(here);
+        Some(place)
     }
 }
 
@@ -216,9 +251,12 @@ pub struct Workspace {
     explorer: bool,
     documents: Vec<Document>,
     active: usize,
+    trail: Trail,
     panel: Option<Panel>,
     output: Rc<Vec<SharedString>>,
     output_scroll: UniformListScrollHandle,
+    /// Whether keys go to the code.
+    typing: bool,
     tab_scroll: ScrollHandle,
     /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
@@ -259,9 +297,11 @@ impl Workspace {
             explorer: true,
             documents: Vec::new(),
             active: 0,
-            panel: Some(Panel::Output),
+            trail: Trail::default(),
+            panel: None,
             output: Rc::default(),
             output_scroll: UniformListScrollHandle::new(),
+            typing: false,
             tab_scroll: ScrollHandle::new(),
             problems: Rc::default(),
             built: Vec::new(),
@@ -274,7 +314,7 @@ impl Workspace {
             hint: None,
             job: None,
             stopped: false,
-            status: "Ready".into(),
+            status: SharedString::default(),
             server: None,
             server_status: SharedString::default(),
             _server: gpui_kit::Task::ready(()),
@@ -301,7 +341,6 @@ impl Workspace {
             let result = scan.await;
             this.update(cx, |this, cx| match result {
                 Ok(scan) => {
-                    let count = count_projects(scan.solution.projects.len());
                     this.startup = 0;
                     this.usages = None;
                     this.find.clear();
@@ -310,7 +349,7 @@ impl Workspace {
                     this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
                     this.show(scan, cx);
-                    this.set_status(format!("Loaded {count}"), cx);
+                    this.set_status("", cx);
                 }
                 Err(error) => this.set_status(format!("{error:#}"), cx),
             })
@@ -324,10 +363,11 @@ impl Workspace {
         let mut notes = HashMap::new();
         let solution = &scan.solution;
         let projects = solution.projects.iter().zip(scan.files.iter().cloned()).collect();
+        let needs = solution.projects.iter().map(|project| &project.path).zip(&scan.needs).collect();
         let root = TreeItem::new("solution", solution.name.clone())
             .folder(true)
             .expanded(true)
-            .children(project_items(projects, "folder:", &mut notes));
+            .children(project_items(projects, "folder:", &needs, &mut notes));
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
         self.tree.update(cx, |tree, cx| {
@@ -552,6 +592,7 @@ impl Workspace {
         let Some(document) = self.documents.get_mut(index) else { return };
         let Some(buffer) = document.buffer.clone() else { return };
         let (editor, path) = (document.editor.clone(), document.path.clone());
+        let page = document.page.clone();
         document._check = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let text = editor.read_with(cx, |editor, _| editor.text().clone());
@@ -573,6 +614,29 @@ impl Workspace {
                 cx.notify();
             })
             .ok();
+            let locals = buffer.locals(&text).await;
+            // This takes longer, so it comes after what is wrong.
+            match page::count(&buffer, &text).await {
+                Ok(found) => editor.update(cx, |editor, cx| {
+                    if *editor.text() == text && page.set(found) {
+                        editor.refresh_spacers(cx);
+                        cx.notify();
+                    }
+                }),
+                Err(error) => log::warn!("counting usages: {error:#}"),
+            }
+            let changing = match locals {
+                Ok(locals) => page.changing(&text, locals),
+                Err(error) => return log::warn!("asking for variables: {error:#}"),
+            };
+            this.update(cx, |this, cx| {
+                let document = this.documents.iter().find(|document| document.editor == editor);
+                let document = document.filter(|_| *editor.read(cx).text() == text);
+                if let Some(stops) = document.and_then(|document| document.stops.as_ref()) {
+                    stops.underline(changing, cx);
+                }
+            })
+            .ok();
         });
     }
 
@@ -583,8 +647,34 @@ impl Workspace {
 
     // Documents
 
+    /// The open file and where its cursor is.
+    fn here(&self, cx: &App) -> Option<(PathBuf, Position)> {
+        let document = self.documents.get(self.active)?;
+        let editor = document.editor.read(cx);
+        Some((document.path.clone(), csharp::to_utf16(editor.text(), editor.cursor())))
+    }
+
+    /// Goes back to where the user was before, or forward again.
+    fn walk(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.here(cx);
+        let Some((path, at)) = self.trail.step(forward, here) else { return };
+        self.show_file(&path, Some(at), window, cx);
+    }
+
     /// `at` counts columns in UTF-16 units, as compilers do.
     fn open_file(
+        &mut self,
+        path: &Path,
+        at: Option<Position>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here = self.here(cx);
+        self.show_file(path, at, window, cx);
+        self.trail.left(here, self.here(cx));
+    }
+
+    fn show_file(
         &mut self,
         path: &Path,
         at: Option<Position>,
@@ -626,10 +716,19 @@ impl Workspace {
                     }
                 });
                 let mut events = vec![changes, typed, moved];
-                let lines = self.show_breakpoints(path, &editor, cx).map(|(lines, edits)| {
+                let page = Rc::<Page>::default();
+                let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
                     events.push(edits);
-                    lines
+                    editor.update(cx, page::stops)
                 });
+                editor.update(cx, |editor, cx| page::dress(editor, &page, window, cx));
+                let followed = page.clone();
+                events.push(cx.subscribe(&editor, move |_, editor, event: &InputEditsEvent, cx| {
+                    for (edit, text) in event.edits() {
+                        followed.follow(edit, text);
+                    }
+                    editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
+                }));
                 self.documents.push(Document {
                     path: path.to_path_buf(),
                     format,
@@ -637,12 +736,15 @@ impl Workspace {
                     editor,
                     dirty: false,
                     buffer: None,
-                    lines,
+                    page,
+                    stops,
                     _check: gpui_kit::Task::ready(()),
                     _events: events,
                 });
-                self.connect(self.documents.len() - 1, cx);
-                self.documents.len() - 1
+                let index = self.documents.len() - 1;
+                self.connect(index, cx);
+                self.show_stops(&self.documents[index], cx);
+                index
             }
         };
         self.activate(index, window, cx);
@@ -689,6 +791,8 @@ impl Workspace {
         }
         let lines = document.editor.read(cx).text().lines_len();
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
+        self.show_stops(&self.documents[index], cx);
+        let document = &self.documents[index];
         if let Some(buffer) = &document.buffer {
             buffer.saved(document.editor.read(cx).text());
         }
@@ -1037,150 +1141,59 @@ impl Workspace {
 
     // Rendering
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.busy();
-        let idle = self.scan.is_some() && !running;
-        let runnable = self.scan.as_ref().map(|scan| &scan.runnable[..]).unwrap_or_default();
-        let startup = runnable.get(self.startup).map(|p| p.name.clone());
-        let projects: Vec<String> = runnable.iter().map(|p| p.name.clone()).collect();
-        let selected = self.startup;
-        let this = cx.entity();
-        // Rider tints its title bar from the left.
-        let (edge, tint) = (rgb(look::FRAME), rgb(look::TINT));
-        let fade = |from, to| linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.));
-        let tint = div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .child(div().w(px(200.)).h_full().bg(fade(edge, tint)))
-            .child(div().w(px(600.)).h_full().bg(fade(tint, edge)));
-        let bar = TitleBar::new().bg(transparent_black()).child(
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .gap_1()
-                .pr_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("RiderCraft"))
-                .child(
-                    button("open", IconName::FolderOpen, "Open solution")
-                        .on_click(cx.listener(|this, _, w, cx| this.open_solution(&OpenSolution, w, cx))),
-                )
-                .child(
-                    button("search", IconName::Search, "Search everywhere")
-                        .disabled(self.scan.is_none())
-                        .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
-                )
-                .child(div().flex_1().text_center().text_color(cx.theme().muted_foreground).children(
-                    self.scan.as_ref().map(|scan| scan.solution.name.clone()),
-                ))
-                .when_some(startup, |row, name| {
-                    row.child(
-                        Button::new("startup").ghost().small().label(name).dropdown_menu(
-                            move |menu, _, _| {
-                                projects.iter().enumerate().fold(menu, |menu, (index, name)| {
-                                    let this = this.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(name.clone())
-                                            .checked(index == selected)
-                                            .on_click(move |_, _, cx| {
-                                                this.update(cx, |this, cx| {
-                                                    this.startup = index;
-                                                    cx.notify();
-                                                })
-                                            }),
-                                    )
-                                })
-                            },
-                        ),
-                    )
-                })
-                .child(
-                    button("build", IconName::Hammer, "Build")
-                        .disabled(!idle)
-                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Build, w, cx))),
-                )
-                .child(
-                    button("run", IconName::Play, "Run")
-                        .when(idle && !runnable.is_empty(), |b| b.text_color(cx.theme().success))
-                        .disabled(!idle || runnable.is_empty())
-                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Run, w, cx))),
-                )
-                .child(
-                    button("debug", IconName::Bug, "Debug")
-                        .when(idle && !runnable.is_empty(), |b| b.text_color(cx.theme().success))
-                        .disabled(!idle || runnable.is_empty())
-                        .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx))),
-                )
-                .child(
-                    button("attach", IconName::Plug, "Attach to a running program")
-                        .disabled(self.debugger.session.is_some())
-                        .on_click(cx.listener(|this, _, w, cx| this.ask_process(&AttachToProcess, w, cx))),
-                )
-                .child(
-                    button("test", IconName::FlaskConical, "Test")
-                        .disabled(!idle)
-                        .on_click(cx.listener(|this, _, w, cx| this.start(Task::Test, w, cx))),
-                )
-                .child(
-                    button("stop", IconName::Square, "Stop")
-                        .when(running, |b| b.text_color(cx.theme().danger))
-                        .disabled(!running)
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
-                ),
-        );
-        div().relative().flex_none().child(tint).child(bar)
-    }
-
     fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
         let notes = self.notes.clone();
         card(cx)
-            .child(heading("Solution", cx))
-            .child(div().flex_1().min_h_0().child(Tree::new(
+            .child(header().px(px(8.)).child(chosen_tab(true).px(px(7.)).pt(px(1.)).child("Solution")))
+            .child(div().flex_1().min_h_0().pt(px(5.)).child(Tree::new(
                 &self.tree,
                 move |ix, entry, selected, _, cx| {
                     let item = entry.item();
                     let path = PathBuf::from(item.id.to_string());
                     let is_file = !entry.is_folder();
-                    let icon = match (entry.depth(), is_file) {
-                        (0, _) => IconName::Layers,
-                        (_, false) if solution::is_project(&path) => IconName::Box,
-                        (_, false) if item.id.starts_with("folder:") => IconName::Folders,
-                        (_, false) if entry.is_expanded() => IconName::FolderOpen,
-                        (_, false) => IconName::Folder,
-                        _ => file_icon(&path),
+                    let kind = item.id.split(':').next().unwrap_or_default();
+                    let need = ["framework", "package", "project"].contains(&kind);
+                    let icon = match kind {
+                        _ if entry.depth() == 0 => icons::SOLUTION,
+                        "needs" => icons::DEPENDENCIES,
+                        "project" if is_file => icons::PROJECT,
+                        _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
+                        _ if is_file => icons::file(&path),
+                        _ if solution::is_project(&path) => icons::PROJECT,
+                        _ => icons::FOLDER,
                     };
-                    let arrow = if entry.is_expanded() {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    };
+                    let arrow =
+                        if entry.is_expanded() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
                     let quiet = cx.theme().muted_foreground;
                     let this = this.clone();
                     ListItem::new(ix)
                         .selected(selected)
-                        .py_0p5()
-                        .pl(px(8. + 14. * entry.depth() as f32))
+                        .h(px(24.))
+                        .py_0()
+                        .ml(px(12.))
+                        .mr(px(13.))
+                        .rounded(px(6.))
+                        .pl(px(19. * entry.depth() as f32))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(3.))
                                 .text_sm()
                                 .whitespace_nowrap()
-                                .child(div().w(px(12.)).flex_none().when(!is_file, |slot| {
-                                    slot.child(Icon::new(arrow).xsmall().text_color(quiet))
-                                }))
-                                .child(Icon::new(icon).small().text_color(rgb(look::ICON)))
+                                .child(
+                                    div().w(px(18.)).h(px(16.)).flex_none().when(!is_file, |slot| slot.child(arrow)),
+                                )
+                                .child(icon)
                                 .child(item.label.clone())
                                 .children(
                                     notes
                                         .get(&item.id)
-                                        .map(|note| div().text_color(quiet).child(note.clone())),
+                                        .map(|note| div().text_color(quiet).child(format!("· {note}"))),
                                 ),
                         )
-                        .when(is_file, |row| {
+                        .when(is_file && !need, |row| {
                             row.on_click(move |_, window, cx| {
                                 this.update(cx, |this, cx| this.open_file(&path, None, window, cx))
                             })
@@ -1194,37 +1207,29 @@ impl Workspace {
         let tabs = self.documents.iter().enumerate().map(|(index, document)| {
             let this = this.clone();
             let active = index == self.active;
-            let edge = if active { rgb(look::TAB_EDGE).into() } else { transparent_black() };
-            div()
+            chosen_tab(false)
                 .id(index)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(28.))
-                .pl_2()
-                .pr_1()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(edge)
-                .text_sm()
-                .whitespace_nowrap()
+                .gap(px(5.))
+                .pl(px(7.))
+                .pr(px(2.))
                 .map(|tab| match active {
-                    true => tab.bg(rgb(look::TAB)),
+                    true => lit(tab, self.typing),
                     false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
                 })
-                .on_click(cx.listener(move |this, _, w, cx| this.activate(index, w, cx)))
-                .child(Icon::new(file_icon(&document.path)).small().text_color(rgb(look::ICON)))
-                .child(if document.dirty {
-                    format!("{} •", document.name())
-                } else {
-                    document.name()
-                })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    let here = this.here(cx);
+                    this.activate(index, w, cx);
+                    this.trail.left(here, this.here(cx));
+                }))
+                .child(icons::file(&document.path))
+                .child(div().pt(px(1.)).child(match document.dirty {
+                    true => format!("{} •", document.name()),
+                    false => document.name(),
+                }))
                 .child(
-                    Button::new(("close", index))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::X))
+                    frame::tool(("close", index), icons::CLOSE, 18., "Close (Ctrl+W)", true)
+                        .ml(px(-3.))
+                        .rounded(px(4.))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             this.update(cx, |this, cx| this.close(index, window, cx)).ok();
@@ -1236,16 +1241,10 @@ impl Workspace {
             .map(|area| match self.documents.get(self.active) {
                 Some(document) => area
                     .child(
-                        div()
+                        header()
                             .id("documents")
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .h(px(40.))
-                            .px_1()
-                            .border_b_1()
-                            .border_color(rgb(look::FRAME))
+                            .gap(px(4.))
+                            .px(px(6.))
                             .overflow_x_scroll()
                             .track_scroll(&self.tab_scroll)
                             .children(tabs),
@@ -1255,24 +1254,31 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .relative()
-                            .capture_any_mouse_down(cx.listener(Self::click_gutter))
+                            .capture_any_mouse_down(cx.listener(Self::click_page))
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(
-                                Editor::new(&document.editor)
-                                    .h_full()
-                                    .line_height(px(look::CODE_LINE))
-                                    .font_features(FontFeatures::disable_ligatures())
-                                    .bordered(false)
-                                    .readonly(document.generated())
-                                    .when(document.buffer.is_some(), |editor| {
-                                        let state = document.editor.clone();
-                                        let readonly = document.generated();
-                                        editor.context_menu(move |menu, _, cx| {
-                                            code::menu(menu, &state, readonly, cx)
-                                        })
-                                    }),
+                                div().h_full().ml(px(-page::INSET)).child(
+                                    Editor::new(&document.editor)
+                                        // The size without space above the code.
+                                        .xsmall()
+                                        .gutter_style(page::gutter_style())
+                                        .h_full()
+                                        .line_height(px(look::CODE_LINE))
+                                        .font_features(FontFeatures::disable_ligatures())
+                                        .bordered(false)
+                                        .readonly(document.generated())
+                                        .when(document.buffer.is_some(), |editor| {
+                                            let state = document.editor.clone();
+                                            let readonly = document.generated();
+                                            editor.context_menu(move |menu, _, cx| {
+                                                code::menu(menu, &state, readonly, cx)
+                                            })
+                                        }),
+                                ),
                             )
-                            .children(self.render_beside(document, cx)),
+                            .child(self.render_page(document, cx))
+                            .children(self.render_beside(document, cx))
+                            .children(self.render_tally(document, cx)),
                     ),
                 None => area
                     .items_center()
@@ -1280,22 +1286,24 @@ impl Workspace {
                     .text_color(cx.theme().muted_foreground)
                     .child(shortcuts(self.scan.is_some(), cx)),
             })
+            .child(corners())
+    }
+
+    fn render_output(&self) -> UniformList {
+        let lines = self.output.clone();
+        uniform_list("output", lines.len(), move |range, _, _| {
+            let line = |i: usize| div().px_3().whitespace_nowrap().child(lines[i].clone());
+            range.map(line).collect()
+        })
+        .track_scroll(&self.output_scroll)
     }
 
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
-            let on = shown == panel;
-            let edge = if on { rgb(look::EDGE).into() } else { transparent_black() };
-            div()
+            chosen_tab(shown == panel)
                 .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(edge)
-                .text_sm()
+                .px(px(8.))
                 .cursor_pointer()
-                .when(on, |tab| tab.bg(rgb(look::FRAME)))
                 .hover(|tab| tab.bg(rgb(look::FRAME)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1303,17 +1311,18 @@ impl Workspace {
                     cx.notify();
                 }))
         };
+        let searches = matches!(shown, Panel::Find | Panel::Usages);
+        let title = match shown {
+            Panel::Output => "Output",
+            Panel::Problems => "Problems",
+            Panel::Find | Panel::Usages => "Find",
+            Panel::Tests => "Unit Tests",
+            Panel::Debug => "Debug",
+        };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output => {
-                let lines = self.output.clone();
-                uniform_list("output", lines.len(), move |range, _, _| {
-                    let line = |i: usize| div().px_3().whitespace_nowrap().child(lines[i].clone());
-                    range.map(line).collect()
-                })
-                .track_scroll(&self.output_scroll)
-            }
+            Panel::Output => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1337,9 +1346,9 @@ impl Workspace {
                         .map(|i| {
                             let problem = problems[i].clone();
                             let this = this.clone();
-                            let (icon, color) = match problem.severity {
-                                Severity::Error => (IconName::CircleX, cx.theme().danger),
-                                Severity::Warning => (IconName::TriangleAlert, cx.theme().warning),
+                            let icon = match problem.severity {
+                                Severity::Error => icons::ERROR,
+                                Severity::Warning => icons::WARNING,
                             };
                             let file = problem.path.file_name().unwrap_or_default().to_string_lossy();
                             let place = format!("{file}:{}", problem.line);
@@ -1353,7 +1362,7 @@ impl Workspace {
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .hover(|row| row.bg(cx.theme().list_hover))
-                                .child(Icon::new(icon).small().text_color(color))
+                                .child(icon)
                                 .child(format!("{}  {}", problem.code, problem.message))
                                 .child(div().text_color(cx.theme().muted_foreground).child(place))
                                 .on_click(move |_, window, cx| {
@@ -1374,23 +1383,33 @@ impl Workspace {
         let list = if shown == Panel::Output { look::code(list, cx) } else { list };
         card(cx)
             .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .p_1()
-                    .child(tab("show-output", "Output".into(), Panel::Output))
-                    .child(tab(
-                        "show-problems",
-                        format!("Problems {}", self.problems.len()),
-                        Panel::Problems,
-                    ))
-                    .child(tab("show-find", "Find".into(), Panel::Find))
-                    .child(tab("show-tests", "Tests".into(), Panel::Tests))
-                    .child(tab("show-debug", "Debug".into(), Panel::Debug))
-                    .children(self.usages.as_ref().map(|found| {
-                        let label = format!("{} {}", found.title, found.list.len());
-                        tab("show-usages", label, Panel::Usages)
-                    })),
+                header()
+                    .gap(px(4.))
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .child(div().mr(px(16.)).pt(px(1.)).text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .when(searches, |row| {
+                        row.child(tab("show-find", "Find in Files".into(), Panel::Find)).children(
+                            self.usages.as_ref().map(|found| {
+                                let label = format!("{} {}", found.title, found.list.len());
+                                tab("show-usages", label, Panel::Usages)
+                            }),
+                        )
+                    })
+                    .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
+                    .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
+                        let count = self.problems.len().to_string();
+                        row.child(div().text_sm().text_color(cx.theme().muted_foreground).child(count))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        frame::tool("hide-panel", icons::HIDE, 24., "Hide", true)
+                            .mr(px(2.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.panel = None;
+                                cx.notify();
+                            })),
+                    ),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
@@ -1402,6 +1421,16 @@ impl Workspace {
                     .flex()
                     .map(|row| match shown == Panel::Debug && self.debugger.view != View::Frames {
                         true => row.child(self.render_view(cx)),
+                        false if shown == Panel::Debug => row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .children(self.render_threads(cx))
+                                .child(list.min_h_0()),
+                        ),
                         false => row.child(list),
                     })
                     .when(shown == Panel::Debug && self.debugger.view == View::Frames, |row| {
@@ -1409,87 +1438,16 @@ impl Workspace {
                     })
                     .when(shown == Panel::Tests, |row| row.child(self.render_details(cx))),
             )
-    }
-
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let place = self.documents.get(self.active).map(|document| {
-            let at = document.editor.read(cx).cursor_position();
-            let ending = if document.format.crlf { "CRLF" } else { "LF" };
-            format!("Ln {}, Col {}   {ending}   UTF-8", at.line + 1, at.character + 1)
-        });
-        StatusBar::new()
-            .text_sm()
-            .text_color(rgb(look::STATUS))
-            .left(self.breadcrumb())
-            .child(self.status.clone())
-            .right(format!("{}   {}", self.server_status, place.unwrap_or_default()))
-    }
-
-    /// Where the open file sits: solution, folders, project, path.
-    fn breadcrumb(&self) -> String {
-        let Some(Scan { solution, .. }) = &self.scan else {
-            return String::new();
-        };
-        let mut parts = vec![solution.name.clone()];
-        if let Some(document) = self.documents.get(self.active) {
-            let owner = solution
-                .projects
-                .iter()
-                .filter(|project| document.path.starts_with(project.dir()))
-                .max_by_key(|project| project.dir().components().count());
-            match owner {
-                Some(project) => {
-                    parts.extend(project.folders.iter().cloned());
-                    parts.push(project.name.clone());
-                    let inside = document.path.strip_prefix(project.dir()).unwrap_or(&document.path);
-                    parts.extend(
-                        inside.iter().map(|part| part.to_string_lossy().into_owned()),
-                    );
-                }
-                None if document.generated() => parts = vec![format!("{} (read-only)", document.name())],
-                None => parts = vec![document.path.display().to_string()],
-            }
-        }
-        parts.join("  ›  ")
-    }
-
-    /// The buttons at the left edge that show and hide each panel.
-    fn render_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let toggle = |id, icon, tooltip, panel| {
-            button(id, icon, tooltip).selected(self.panel == Some(panel)).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.panel = if this.panel == Some(panel) { None } else { Some(panel) };
-                    cx.notify();
-                },
-            ))
-        };
-        div()
-            .flex_none()
-            .w(px(38.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .py_1()
-            .child(
-                button("toggle-explorer", IconName::FolderTree, "Solution")
-                    .selected(self.explorer)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.explorer = !this.explorer;
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1())
-            .child(toggle("toggle-output", IconName::SquareTerminal, "Output", Panel::Output))
-            .child(toggle("toggle-problems", IconName::CircleAlert, "Problems", Panel::Problems))
-            .child(toggle("toggle-find", IconName::Search, "Find in files", Panel::Find))
-            .child(toggle("toggle-tests", IconName::FlaskConical, "Tests", Panel::Tests))
-            .child(toggle("toggle-debug", IconName::Bug, "Debug", Panel::Debug))
+            .child(corners())
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = |handle: FocusHandle| handle.is_focused(window);
+        let document = self.documents.get(self.active);
+        self.typing = document.is_some_and(|document| focused(document.editor.focus_handle(cx)));
+        self.debugger.filtering = focused(self.debugger.module_filter.focus_handle(cx));
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_solution))
@@ -1523,60 +1481,95 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StepOut, _, cx| this.go("stepOut", cx)))
             .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_job(cx)))
+            .on_action(cx.listener(|this, _: &Back, w, cx| this.walk(false, w, cx)))
+            .on_action(cx.listener(|this, _: &Forward, w, cx| this.walk(true, w, cx)))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .text_color(cx.theme().foreground)
             .bg(rgb(look::FRAME))
-            .child(self.render_title_bar(cx))
+            .child(frame::glow())
+            .child(self.render_title_bar(window, cx))
             .child(
-                div().flex_1().min_h_0().flex().pr_1().child(self.render_strip(cx)).child(
-                    div().flex_1().min_w_0().child(
-                        h_resizable("columns")
-                            .child(
-                                resizable_panel()
-                                    .visible(self.explorer)
-                                    .size(px(280.))
-                                    .size_range(px(160.)..px(600.))
-                                    .child(self.render_explorer(cx)),
-                            )
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.render_strip(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(
+                        // The space between the panels shows the frame's tint.
+                        v_resizable("rows")
+                            .with_handle_appearance(Rc::new(|_, _, _| Some(Empty.into_any_element())))
                             .child(
                                 resizable_panel().child(
-                                    v_resizable("rows")
-                                        .child(resizable_panel().child(self.render_editors(cx)))
-                                        .child(
-                                            resizable_panel()
-                                                .visible(self.panel.is_some())
-                                                .size(px(240.))
-                                                .size_range(px(80.)..px(600.))
-                                                .children(
-                                                    self.panel.map(|p| self.render_panel(p, cx)),
-                                                ),
-                                        ),
+                                    div().size_full().when(self.panel.is_some(), |area| area.pb(px(frame::GAP))).child(
+                                        h_resizable("columns")
+                                            .with_handle_appearance(Rc::new(|_, _, _| Some(Empty.into_any_element())))
+                                            .child(
+                                                resizable_panel()
+                                                    .visible(self.explorer)
+                                                    .size(px(323. + frame::GAP))
+                                                    .size_range(px(160.)..px(700.))
+                                                    .fixed()
+                                                    .child(
+                                                        div()
+                                                            .size_full()
+                                                            .pr(px(frame::GAP))
+                                                            .child(self.render_explorer(cx)),
+                                                    ),
+                                            )
+                                            .child(resizable_panel().child(self.render_editors(cx))),
+                                    ),
                                 ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .visible(self.panel.is_some())
+                                    .size(px(275.))
+                                    .size_range(px(120.)..px(700.))
+                                    .fixed()
+                                    .children(self.panel.map(|panel| self.render_panel(panel, cx))),
                             ),
-                    ),
-                ),
+                    ))
+                    .child(self.render_right_strip(cx)),
             )
             .child(self.render_status_bar(cx))
     }
 }
 
-fn button(id: &'static str, icon: IconName, tooltip: &'static str) -> Button {
-    Button::new(id).ghost().small().icon(Icon::new(icon)).tooltip(tooltip)
+fn button(id: &'static str, icon: icons::Glyph, tooltip: &'static str) -> Button {
+    frame::tool(id, icon, 24., tooltip, true)
 }
+
+/// How round a panel is.
+const CORNER: f32 = 10.;
 
 /// A rounded panel that sits on the window's frame.
 fn card(cx: &App) -> Div {
     div()
+        .relative()
         .size_full()
         .flex()
         .flex_col()
-        .rounded(px(8.))
+        .rounded(px(CORNER))
         .overflow_hidden()
-        .border_2()
-        .border_color(rgb(look::FRAME))
         .bg(cx.theme().background)
+}
+
+/// The frame around a panel's lower corners, for what is in it only ends at its edges.
+fn corners() -> Div {
+    div()
+        .absolute()
+        .bottom(px(-CORNER))
+        .left(px(-CORNER))
+        .right(px(-CORNER))
+        .h(px(5. * CORNER))
+        .rounded_b(px(2. * CORNER))
+        .border_color(rgb(look::FRAME))
+        .border_l(px(CORNER))
+        .border_r(px(CORNER))
+        .border_b(px(CORNER))
 }
 
 /// What the empty editor area offers.
@@ -1602,10 +1595,6 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
     }))
 }
 
-fn file_icon(path: &Path) -> IconName {
-    if path.extension().is_some_and(|e| e == "cs") { IconName::FileCode } else { IconName::File }
-}
-
 /// Whether the language server made the file, from an assembly.
 fn generated(path: &Path) -> bool {
     path.iter().any(|part| part == "MetadataAsSource")
@@ -1620,6 +1609,7 @@ fn count_projects(count: usize) -> SharedString {
 fn project_items(
     projects: Vec<(&Project, Vec<Node>)>,
     prefix: &str,
+    needs: &HashMap<&PathBuf, &Needs>,
     notes: &mut HashMap<SharedString, SharedString>,
 ) -> Vec<TreeItem> {
     let depth = prefix.matches('/').count();
@@ -1630,6 +1620,7 @@ fn project_items(
             None => here.push(
                 TreeItem::new(id(&project.path), project.name.clone())
                     .folder(true)
+                    .children(needs.get(&project.path).map(|needs| needs_item(project, needs)))
                     .children(nodes.into_iter().map(tree_item)),
             ),
         }
@@ -1642,11 +1633,28 @@ fn project_items(
             TreeItem::new(id.clone(), name.to_string())
                 .folder(true)
                 .expanded(true)
-                .children(project_items(inside, &id, notes))
+                .children(project_items(inside, &id, needs, notes))
         })
         .collect();
     items.extend(here);
     items
+}
+
+/// What a project depends on. The ids of the rows start with their kind.
+fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
+    let at = project.path.display();
+    let group = |kind: &str, label: &str, names: &[String]| {
+        (!names.is_empty()).then(|| {
+            TreeItem::new(format!("{kind}:{at}"), label.to_string()).folder(true).children(
+                names.iter().map(|name| TreeItem::new(format!("{kind}:{at}:{name}"), name.clone())),
+            )
+        })
+    };
+    TreeItem::new(format!("needs:{at}"), "Dependencies")
+        .folder(true)
+        .children(group("framework", "Frameworks", &needs.frameworks))
+        .children(group("package", "Packages", &needs.packages))
+        .children(group("project", "Projects", &needs.projects))
 }
 
 /// Opens and closes the folders in `new` as they are in `old`.
@@ -1667,8 +1675,38 @@ fn keep_expanded(old: &TreeItem, new: &TreeItem) {
     apply(new, &states);
 }
 
-fn heading(label: &'static str, cx: &App) -> impl IntoElement {
-    div().px_3().py_2().text_xs().text_color(cx.theme().muted_foreground).child(label)
+/// The row at the top of a card, over a line.
+fn header() -> Div {
+    div()
+        .flex_none()
+        .h(px(41.))
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(rgb(look::FRAME))
+}
+
+/// A boxed tab in a header.
+fn chosen_tab(on: bool) -> Div {
+    div()
+        .flex_none()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .text_sm()
+        .whitespace_nowrap()
+        .when(on, |tab| tab.bg(rgb(look::FRAME)).border_color(rgb(look::EDGE)))
+}
+
+/// Colors a tab that is on, stronger if what it shows is what keys go to.
+fn lit<E: Styled>(tab: E, focused: bool) -> E {
+    match focused {
+        true => tab.bg(rgb(look::TAB)).border_color(rgb(look::TAB_EDGE)),
+        false => tab.bg(rgb(look::FRAME)).border_color(rgb(look::EDGE)),
+    }
 }
 
 fn id(path: &Path) -> SharedString {

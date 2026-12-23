@@ -2,17 +2,16 @@
 
 use std::{collections::HashSet, path::PathBuf};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, IndexPath, WindowExt as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::{debug::Target, processes::{self, Process}};
+use crate::{debug::Target, icons, processes::{self, Process}};
 
 actions!([AttachToProcess]);
 
@@ -87,7 +86,7 @@ impl Render for Programs {
                     .items_center()
                     .gap_2()
                     .whitespace_nowrap()
-                    .child(Icon::new(IconName::Box).small().text_color(quiet))
+                    .child(icons::TASKS)
                     .child(div().flex_none().child(process.name.clone()))
                     .child(div().min_w_0().truncate().text_color(quiet).child(note))
             })

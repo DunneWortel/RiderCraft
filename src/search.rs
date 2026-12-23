@@ -8,10 +8,9 @@ use std::{
 };
 
 use anyhow::Result;
-use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, IndexPath, WindowExt as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
     input::Position,
 };
@@ -23,6 +22,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::{
+    icons,
     csharp::matched,
     lsp::{self, Client},
     solution::{Node, Scan},
@@ -243,10 +243,10 @@ impl Render for Search {
 fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
     let (hit, ranges) = (hit.clone(), ranges.clone());
     let icon = match hit.kind {
-        Kind::Type => IconName::Box,
-        Kind::Method => IconName::SquareFunction,
-        Kind::Member => IconName::Tag,
-        Kind::File => IconName::File,
+        Kind::Type => icons::TYPE,
+        Kind::Method => icons::METHOD,
+        Kind::Member => icons::PROPERTY,
+        Kind::File => icons::file(std::path::Path::new(hit.name.as_ref())),
     };
     CommandItem::new().label(hit.name.clone()).child(move |_, _| {
         let style = HighlightStyle {
@@ -263,7 +263,7 @@ fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
             .gap_2()
             .whitespace_nowrap()
             .pl(rems(hit.depth as f32))
-            .child(Icon::new(icon.clone()).small().text_color(quiet))
+            .child(icon)
             .child(div().flex_none().child(name))
             .child(div().min_w_0().truncate().text_color(quiet).child(hit.note.clone()))
     })

@@ -9,14 +9,13 @@ use std::{
 };
 
 use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver};
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{
-        EditorState, GutterColumn, Input, InputEditsEvent, InputEvent, InputHitArea, InputState,
-        LineDecorationCollection, Position, RopeExt as _,
+        EditorState, Input, InputEditsEvent, InputEvent, InputState,
+        Position, RopeExt as _,
     },
     menu::{DropdownMenu as _, PopupMenuItem},
 };
@@ -26,8 +25,7 @@ use serde_json::Value;
 
 use super::{
     Debug, MAX_OUTPUT_LINES, Panel, Task, Workspace,
-    breakpoints::{Gutter, SharedMarks},
-    button,
+    breakpoints::SharedMarks, chosen_tab, frame, lit,
     heap::Heap,
     graph::Zoom,
     tables::Sort,
@@ -35,7 +33,7 @@ use super::{
 };
 use crate::{
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
-    document, dotnet, look, processes,
+    document, dotnet, icons, look, processes,
 };
 
 actions!([
@@ -79,6 +77,8 @@ pub(super) struct Debugger {
     /// Which classes or modules to list.
     pub class_filter: Entity<InputState>,
     pub module_filter: Entity<InputState>,
+    /// Whether keys go to the modules' filter.
+    pub filtering: bool,
     pub module_sort: Sort,
     pub task_sort: Sort,
     /// Whether tasks are drawn, not listed.
@@ -114,6 +114,8 @@ pub(super) struct Session {
     /// Where to stop once, besides at the breakpoints.
     until: Option<(PathBuf, usize)>,
     applying: bool,
+    /// Whether to run past all breakpoints.
+    muted: bool,
     /// Whether to list the frames outside the user's code one by one.
     all_frames: bool,
     /// Counts stops and goes, to tell what an answer is about.
@@ -124,7 +126,7 @@ pub(super) struct Session {
     /// Whether stopping leaves the program running.
     pub lets_go: bool,
     /// Whether it is a test host, one of those that a test run starts.
-    tests: bool,
+    pub(super) tests: bool,
     exit: Option<i64>,
     /// Whether the last output ended in the middle of a line.
     partial: bool,
@@ -162,7 +164,7 @@ impl Row {
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Expression to watch (Enter)"));
-        let mut filter = || cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let mut filter = || cx.new(|cx| InputState::new(window, cx));
         let (class_filter, module_filter) = (filter(), filter());
         let filters = [&class_filter, &module_filter].map(|filter| {
             cx.subscribe(filter, |_, _, event: &InputEvent, cx| {
@@ -194,6 +196,7 @@ impl Debugger {
             _filters: filters,
             class_filter,
             module_filter,
+            filtering: false,
             module_sort: Sort::new(3),
             task_sort: Sort::new(0),
             task_graph: false,
@@ -262,7 +265,7 @@ pub(super) fn value_line(id: usize, row: &Row, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     let quiet = theme.muted_foreground;
     let variable = &row.variable;
-    let arrow = if row.open { IconName::ChevronDown } else { IconName::ChevronRight };
+    let arrow = if row.open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
     let color = match variable.value.chars().next() {
         _ if row.failed => theme.danger,
         Some('"' | '\'') => rgb(look::STRING).into(),
@@ -288,9 +291,9 @@ pub(super) fn value_line(id: usize, row: &Row, cx: &App) -> Stateful<Div> {
             div()
                 .flex_none()
                 .w(px(14.))
-                .when(variable.holds(), |slot| slot.child(Icon::new(arrow).xsmall().text_color(quiet))),
+                .when(variable.holds(), |slot| slot.child(arrow)),
         )
-        .when(row.watch.is_some(), |line| line.child(Icon::new(IconName::Eye).xsmall().text_color(quiet)))
+        .when(row.watch.is_some(), |line| line.child(icons::WATCHED))
         .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
         .child(div().flex_none().text_color(quiet).child("="))
         .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
@@ -317,26 +320,30 @@ fn stored() -> Value {
     text.and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
 }
 
+/// `Task[3]` for `System.Threading.Tasks.Task[3]`. Leaves all but arrays alone.
+fn without_namespace(value: &str) -> &str {
+    let name = value.split(['[', '<']).next().unwrap_or_default();
+    let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_');
+    match name.rfind('.').filter(|_| plain && value.ends_with(']')) {
+        Some(dot) => &value[dot + 1..],
+        None => value,
+    }
+}
+
 impl Workspace {
     // Breakpoints
 
-    /// Shows a C# file's breakpoints, and keeps them with their lines.
+    /// Keeps a C# file's breakpoints with their lines.
     pub(super) fn show_breakpoints(
         &self,
         path: &Path,
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
-    ) -> Option<(LineDecorationCollection, Subscription)> {
+    ) -> Option<Subscription> {
         if document::language(path) != "csharp" || super::generated(path) {
             return None;
         }
         let path = path.to_path_buf();
-        let gutter = Rc::new(Gutter { path: path.clone(), marks: self.debugger.marks.clone() });
-        let lines = editor.update(cx, |editor, cx| {
-            let order = [GutterColumn::FoldIcons, GutterColumn::Icons, GutterColumn::LineNumbers];
-            editor.set_gutter_order(order, cx);
-            editor.create_line_decorations_collection(gutter, cx)
-        });
         let edits = cx.subscribe(editor, move |this, _, event: &InputEditsEvent, _| {
             let mut marks = this.debugger.marks.borrow_mut();
             for (edit, text) in event.edits() {
@@ -347,7 +354,7 @@ impl Workspace {
                 session.beside = Rc::default();
             }
         });
-        Some((lines, edits))
+        Some(edits)
     }
 
     pub(super) fn load_breakpoints(&mut self, solution: &Path) {
@@ -371,7 +378,7 @@ impl Workspace {
 
     /// The active file, if it can have breakpoints.
     fn breakable(&self) -> Option<&super::Document> {
-        self.documents.get(self.active).filter(|document| document.lines.is_some())
+        self.documents.get(self.active).filter(|document| document.stops.is_some())
     }
 
     pub(super) fn toggle_breakpoint(&mut self, _: &ToggleBreakpoint, _: &mut Window, cx: &mut Context<Self>) {
@@ -397,17 +404,15 @@ impl Workspace {
             files.retain(|file| file != path);
             files.iter().for_each(|file| self.send_breakpoints(file, cx));
         }
-        for document in self.documents.iter().filter(|document| document.path == path) {
-            document.editor.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
+        self.redraw(cx);
     }
 
     fn send_breakpoints(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(client) = self.debugger.session.as_ref().and_then(|s| s.client.clone()) else { return };
         let marks = self.debugger.marks.borrow();
         let points: Vec<_> = marks.files.get(path).into_iter().flatten().collect();
-        let on = points.iter().filter(|point| !point.rule.off);
+        let muted = self.debugger.session.as_ref().is_some_and(|session| session.muted);
+        let on = points.iter().filter(|point| !point.rule.off && !muted);
         let mut points: Vec<_> = on.map(|p| (p.row, p.rule.clone())).collect();
         drop(marks);
         let until = self.debugger.session.as_ref().and_then(|session| session.until.as_ref());
@@ -440,7 +445,10 @@ impl Workspace {
     }
 
     /// Editors draw breakpoints and the current line, but do not know when they change.
-    fn redraw(&self, cx: &mut Context<Self>) {
+    pub(super) fn redraw(&self, cx: &mut Context<Self>) {
+        for document in &self.documents {
+            self.show_stops(document, cx);
+        }
         if let Some(document) = self.documents.get(self.active) {
             document.editor.update(cx, |_, cx| cx.notify());
         }
@@ -449,22 +457,20 @@ impl Workspace {
 
     /// A click beside the text: the left button toggles, the right one asks
     /// what the breakpoint is to do.
-    pub(super) fn click_gutter(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(document) = self.breakable() else { return };
-        let Some(hit) = document.editor.read(cx).hit_test(event.position) else { return };
-        let (
-            InputHitArea::Gutter { column: Some(GutterColumn::Icons | GutterColumn::LineNumbers), .. },
-            Some(row),
-        ) = (hit.area, hit.row)
-        else {
-            return;
-        };
-        match event.button {
+    pub(super) fn click_gutter(
+        &mut self,
+        row: usize,
+        button: MouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match button {
+            _ if self.breakable().is_none() => return false,
             MouseButton::Left => self.toggle_at(row, cx),
             MouseButton::Right => self.ask_rule(row, window, cx),
-            _ => return,
+            _ => return false,
         }
-        cx.stop_propagation();
+        true
     }
 
     /// Asks what a breakpoint is to do.
@@ -860,6 +866,7 @@ impl Workspace {
         let mut marks = self.debugger.marks.borrow_mut();
         (marks.at, marks.live) = (None, false);
         drop(marks);
+        self.redraw(cx);
         let results = tests && self.job.is_none() && !self.tests.list.is_empty();
         if self.panel == Some(Panel::Debug) {
             self.panel = Some(if results { Panel::Tests } else { Panel::Output });
@@ -911,6 +918,28 @@ impl Workspace {
                     return;
                 }
                 cx.background_executor().timer(HOST_DELAY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Ends the program, then builds and debugs it once more.
+    pub(super) fn debug_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_job(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // A program that does not end within this time is left alone.
+            for _ in 0..200 {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let over = this.update_in(cx, |this, window, cx| {
+                    let over = !this.busy();
+                    if over {
+                        this.start(Task::Debug, window, cx);
+                    }
+                    over
+                });
+                if over.unwrap_or(true) {
+                    return;
+                }
             }
         })
         .detach();
@@ -1024,6 +1053,18 @@ impl Workspace {
         if let Some(client) = self.debugger.session.as_ref().and_then(|session| session.client.as_ref()) {
             client.stop_at_exceptions(self.debugger.all_exceptions);
         }
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.debugger.session else { return };
+        session.muted ^= true;
+        let mut marks = self.debugger.marks.borrow_mut();
+        marks.files.values_mut().flatten().for_each(|point| point.bound = false);
+        let files: Vec<PathBuf> = marks.files.keys().cloned().collect();
+        drop(marks);
+        files.iter().for_each(|file| self.send_breakpoints(file, cx));
+        self.redraw(cx);
         cx.notify();
     }
 
@@ -1165,20 +1206,22 @@ impl Workspace {
         *self.debugger.paused.borrow_mut() = session.client.clone().map(|client| (client, frame.id));
         let status = match (&session.error, &frame.path) {
             (Some(error), _) => error.lines().next().unwrap_or_default().to_string(),
-            (None, Some(path)) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                format!("Stopped at {name}:{}", frame.row + 1)
-            }
+            // The code shows it.
+            (None, Some(_)) => String::new(),
             (None, None) => format!("Stopped in {}", frame.name),
         };
         if open {
             self.set_status(status, cx);
         }
         let source = frame.path.filter(|path| path.is_file());
-        self.debugger.marks.borrow_mut().at =
-            source.as_ref().map(|path| (path.clone(), frame.row, index == 0));
+        let mut marks = self.debugger.marks.borrow_mut();
+        marks.at = source.as_ref().map(|path| (path.clone(), frame.row, index == 0));
+        marks.statement = frame.statement;
+        drop(marks);
         if let Some(path) = source.filter(|_| open) {
-            self.open_file(&path, Some(Position::new(frame.row as u32, 0)), window, cx);
+            let start = frame.statement.map(|(start, _)| start).filter(|at| at.line as usize == frame.row);
+            let at = start.unwrap_or(Position::new(frame.row as u32, 0));
+            self.open_file(&path, Some(at), window, cx);
         }
         self.redraw(cx);
         self.list_values(cx);
@@ -1204,7 +1247,8 @@ impl Workspace {
         }));
     }
 
-    /// The locals' values, by the lines above the program's that mention them.
+    /// The locals' values, by the lines above the program's where they start, and
+    /// by its own line if it mentions them.
     fn beside(&self, rows: &[Row], cx: &App) -> Vec<(usize, SharedString)> {
         let at = self.debugger.marks.borrow().at.clone();
         let Some((path, row, _)) = at else { return Vec::new() };
@@ -1218,14 +1262,19 @@ impl Workspace {
             .map(|row| (&*row.variable.name, &*row.variable.value))
             .collect();
         let mut found: Vec<(usize, String)> = Vec::new();
-        for (row, name) in debugger::names(&text, row) {
+        let mut seen = HashSet::new();
+        for (at, name) in debugger::names(&text, row) {
             let Some(value) = locals.get(&*name) else { continue };
+            if !seen.insert(name.clone()) && at != row {
+                continue;
+            }
+            let value = without_namespace(value);
             let short: String = value.chars().take(MAX_BESIDE).collect();
             let more = if short.len() < value.len() { "…" } else { "" };
             let shown = format!("{name}: {short}{more}");
             match found.last_mut() {
-                Some((last, text)) if *last == row => *text += &format!("   {shown}"),
-                _ => found.push((row, shown)),
+                Some((last, text)) if *last == at => *text += &format!("    {shown}"),
+                _ => found.push((at, shown)),
             }
         }
         found.into_iter().map(|(row, text)| (row, text.into())).collect()
@@ -1234,7 +1283,7 @@ impl Workspace {
     /// Paints values behind the lines. Comes after the editor, whose layout it needs.
     pub(super) fn render_beside(&self, document: &super::Document, cx: &App) -> Option<impl IntoElement + use<>> {
         let session = self.debugger.session.as_ref().filter(|session| !session.beside.is_empty())?;
-        let at = self.debugger.marks.borrow().at.clone().filter(|(path, ..)| *path == document.path)?.1;
+        self.debugger.marks.borrow().at.as_ref().filter(|(path, ..)| *path == document.path)?;
         let (beside, editor) = (session.beside.clone(), document.editor.clone());
         let font = Font { style: FontStyle::Italic, ..font(cx.theme().mono_font_family.clone()) };
         let size = cx.theme().mono_font_size;
@@ -1246,21 +1295,21 @@ impl Workspace {
             for (row, text) in beside.iter().filter(|(row, _)| rows.contains(row)) {
                 let end = state.text().line_end_offset(*row);
                 if let Some(place) = state.range_to_bounds(&(end..end)) {
-                    lines.push((place, text.clone(), if *row == at { look::BESIDE_AT } else { look::BESIDE }));
+                    lines.push((place, text.clone()));
                 }
             }
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
-                for (place, text, color) in lines {
+                for (place, text) in lines {
                     let run = TextRun {
                         len: text.len(),
                         font: font.clone(),
-                        color: rgb(color).into(),
+                        color: rgb(look::BESIDE).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
                     };
                     let line = window.text_system().shape_line(text, size, &[run], None);
-                    let origin = point(place.right() + px(24.), place.top());
+                    let origin = point(place.right() + px(20.), place.top());
                     line.paint(origin, px(look::CODE_LINE), TextAlign::Left, None, window, cx).ok();
                 }
             });
@@ -1307,81 +1356,148 @@ impl Workspace {
 
     // The panel
 
+    /// What is being debugged, in the panel's header.
+    pub(super) fn render_session_tab(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let session = self.debugger.session.as_ref()?;
+        Some(
+            lit(chosen_tab(false), !self.typing)
+                .gap(px(5.))
+                .pl(px(8.))
+                .pr(px(1.))
+                .child(icons::RUN_CONFIG_LIVE)
+                .child(div().pt(px(1.)).child(session.name.clone()))
+                .child(
+                    frame::tool("end-session", icons::CLOSE, 18., "Stop (Shift+F5)", true)
+                        .ml(px(2.))
+                        .rounded(px(4.))
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
+                ),
+        )
+    }
+
     pub(super) fn render_debug_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let session = self.debugger.session.as_ref();
         let stopped = session.is_some_and(|session| session.stopped);
         let running = session.is_some_and(|session| session.client.is_some() && !session.stopped);
         let lets_go = session.is_some_and(|session| session.lets_go);
         let step = |id, icon, tooltip, how| {
-            button(id, icon, tooltip)
-                .disabled(!stopped)
+            frame::tool(id, icon, 24., tooltip, stopped)
                 .on_click(cx.listener(move |this, _, _, cx| this.go(how, cx)))
         };
-        let threads = session.map(|session| session.threads.clone()).unwrap_or_default();
-        let thread = session.map_or(0, |session| session.thread);
-        let name = |(id, name): &(i64, String)| thread_name(*id, name);
-        let current = threads.iter().find(|(id, _)| *id == thread).map(name);
+        let restarts = session.is_some_and(|session| !session.lets_go && !session.tests);
+        let applies = session.is_some_and(|session| !session.framework.is_empty() && !session.applying);
+        let stop = if lets_go { "Detach (Shift+F5)" } else { "Stop (Shift+F5)" };
+        let line = || frame::line(20.).mx(px(2.));
+        let muted = session.is_some_and(|session| session.muted);
+        let caught = self.debugger.all_exceptions;
         let this = cx.entity();
+        let points: Vec<(PathBuf, usize, bool)> = {
+            let marks = self.debugger.marks.borrow();
+            let files = marks.files.iter();
+            files.flat_map(|(path, points)| points.iter().map(|p| (path.clone(), p.row, !p.rule.off))).collect()
+        };
+        let breakpoints = frame::tool("breakpoints", icons::BREAKPOINTS, 24., "Breakpoints", !points.is_empty())
+            .dropdown_menu({
+                let this = this.clone();
+                move |menu, _, _| {
+                    points.iter().fold(menu, |menu, (path, row, on)| {
+                        let (this, path, row) = (this.clone(), path.clone(), *row);
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let item = PopupMenuItem::new(format!("{name}:{}", row + 1)).checked(*on);
+                        menu.item(item.on_click(move |_, window, cx| {
+                            let at = Some(Position::new(row as u32, 0));
+                            this.update(cx, |this, cx| this.open_file(&path, at, window, cx))
+                        }))
+                    })
+                }
+            });
+        let more = frame::tool("debug-more", icons::MORE, 24., "More", true).dropdown_menu(move |menu, _, _| {
+            let (stops, changes) = (this.clone(), this.clone());
+            menu.item(PopupMenuItem::new("Stop at exceptions that are caught too").checked(caught).on_click(
+                move |_, _, cx| stops.update(cx, |this, cx| this.toggle_exceptions(cx)),
+            ))
+            .item(PopupMenuItem::new("Apply changes to the running program").disabled(!applies).on_click(
+                move |_, window, cx| {
+                    changes.update(cx, |this, cx| this.apply_changes(&ApplyChanges, window, cx))
+                },
+            ))
+        });
         div()
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .pb_1()
-            .child(self.render_views(cx))
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
+            .flex_none()
+            .h(px(35.))
+            .gap(px(2.))
+            .pl(px(11.))
+            .pr(px(12.))
+            .border_b_1()
+            .border_color(rgb(look::FRAME))
             .child(
-                step("resume", IconName::StepForward, "Resume (F5)", "continue")
-                    .when(stopped, |button| button.text_color(cx.theme().success)),
+                frame::tool("restart", icons::RESTART_DEBUG, 24., "Debug again", restarts)
+                    .on_click(cx.listener(|this, _, w, cx| this.debug_again(w, cx))),
             )
             .child(
-                button("pause", IconName::Pause, "Pause")
-                    .disabled(!running)
-                    .on_click(cx.listener(|this, _, w, cx| this.pause(&Pause, w, cx))),
-            )
-            .child(
-                button("stop-debugging", IconName::Square, if lets_go { "Detach (Shift+F5)" } else { "Stop (Shift+F5)" })
-                    .when(session.is_some(), |button| button.text_color(cx.theme().danger))
-                    .disabled(session.is_none())
+                frame::tool("stop-debugging", icons::STOP, 24., stop, session.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_debugging(cx))),
             )
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
-            .child(step("step-over", IconName::RedoDot, "Step over (F10)", "next"))
-            .child(step("step-into", IconName::ArrowDownToDot, "Step into (F11)", "stepIn"))
-            .child(step("step-out", IconName::ArrowUpFromDot, "Step out (Shift+F11)", "stepOut"))
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
+            .child(line())
+            .child(step("resume-program", icons::RESUME, "Resume (F5)", "continue"))
             .child(
-                button("apply", IconName::Flame, "Apply changes to the running program (Alt+F10)")
-                    .disabled(session.is_none_or(|session| session.framework.is_empty() || session.applying))
-                    .on_click(cx.listener(|this, _, w, cx| this.apply_changes(&ApplyChanges, w, cx))),
+                frame::tool("pause", icons::PAUSE, 24., "Pause", running)
+                    .on_click(cx.listener(|this, _, w, cx| this.pause(&Pause, w, cx))),
             )
+            .child(step("step-over", icons::STEP_OVER, "Step over (F10)", "next"))
+            .child(step("step-into", icons::STEP_INTO, "Step into (F11)", "stepIn"))
+            .child(step("step-out", icons::STEP_OUT, "Step out (Shift+F11)", "stepOut"))
+            .child(line())
+            .child(breakpoints)
             .child(
-                button("exceptions", IconName::Zap, "Stop at exceptions that are caught too")
-                    .selected(self.debugger.all_exceptions)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_exceptions(cx))),
+                frame::tool("mute", icons::MUTE, 24., "Mute breakpoints", session.is_some())
+                    .selected(muted)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
             )
-            .when(stopped && threads.len() > 1, |bar| {
-                bar.child(
-                    Button::new("threads")
-                        .ghost()
-                        .small()
-                        .label(current.unwrap_or_else(|| "Threads".into()))
-                        .dropdown_menu(move |menu, _, _| {
-                            threads.iter().fold(menu, |menu, entry| {
-                                let (this, id) = (this.clone(), entry.0);
-                                menu.item(PopupMenuItem::new(name(entry)).checked(id == thread).on_click(
-                                    move |_, window, cx| {
-                                        this.update(cx, |this, cx| this.look_at(id, None, true, window, cx))
-                                    },
-                                ))
-                            })
-                        }),
-                )
-            })
+            .child(more)
+            .child(div().w(px(13.)))
+            .child(self.render_views(cx))
             .children(session.and_then(|session| session.error.clone()).map(|error| {
                 let first = error.lines().next().unwrap_or_default().to_string();
                 div().pl_2().min_w_0().truncate().text_sm().text_color(cx.theme().danger).child(first)
             }))
+    }
+
+    /// Which thread's frames are listed below, and the others to choose from.
+    pub(super) fn render_threads(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let session = self.debugger.session.as_ref().filter(|session| session.stopped)?;
+        let (threads, thread) = (session.threads.clone(), session.thread);
+        let name = |(id, name): &(i64, String)| thread_name(*id, name);
+        let current = threads.iter().find(|(id, _)| *id == thread).map(name)?;
+        let this = cx.entity();
+        let choice = Button::new("threads")
+            .ghost()
+            .w_full()
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .gap(px(6.))
+                    .text_sm()
+                    .child(icons::THREADS)
+                    .child(div().flex_1().min_w_0().truncate().child(current))
+                    .child(icons::CHEVRON_DOWN),
+            )
+            .dropdown_menu(move |menu, _, _| {
+                threads.iter().fold(menu, |menu, entry| {
+                    let (this, id) = (this.clone(), entry.0);
+                    menu.item(PopupMenuItem::new(name(entry)).checked(id == thread).on_click(move |_, window, cx| {
+                        this.update(cx, |this, cx| this.look_at(id, None, true, window, cx))
+                    }))
+                })
+            });
+        Some(div().flex_none().w_full().p(px(3.)).child(choice))
     }
 
     pub(super) fn render_frames(&self, cx: &Context<Self>) -> UniformList {
@@ -1450,7 +1566,7 @@ impl Workspace {
                 value_line(i, row, cx)
                     .children(row.watch.map(|index| {
                         div().flex_1().flex().justify_end().child(
-                            button("unwatch", IconName::X, "Remove").xsmall().on_click(
+                            frame::tool("unwatch", icons::CLOSE, 18., "Remove", true).on_click(
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     remove.update(cx, |this, cx| {
@@ -1483,7 +1599,7 @@ impl Workspace {
             .flex_col()
             .border_l_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().px_2().pb_1().child(Input::new(&self.debugger.input).small()))
+            .child(div().flex_none().px_2().py_1().child(Input::new(&self.debugger.input).small()))
             .child(look::code(list.flex_1().min_h_0().w_full(), cx))
     }
 }
