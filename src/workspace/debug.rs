@@ -35,6 +35,7 @@ use crate::{
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
     document, dotnet, icons, look, processes,
     settings::Settings,
+    terminal::{Link, Terminal},
 };
 
 actions!([
@@ -69,6 +70,8 @@ pub(super) struct Debugger {
     /// Values that are unfolded, by path. Outlives steps.
     open: HashSet<String>,
     pub log: Log,
+    /// The terminal of the program that is or was debugged last.
+    pub console: Option<Entity<Terminal>>,
     /// What the panel shows.
     pub view: View,
     /// Where to read memory, and how many pages after that.
@@ -211,6 +214,7 @@ impl Debugger {
             watches: Vec::new(),
             open: HashSet::new(),
             log: Log::default(),
+            console: None,
             view: View::default(),
             pages: 0,
             memory_scroll: UniformListScrollHandle::new(),
@@ -739,6 +743,21 @@ impl Workspace {
         let Some(session) = &mut self.debugger.session else { return };
         session.client = Some(client.clone());
         self.debugger.log = Log::default();
+        let old = self.debugger.console.take();
+        self.debugger.console = matches!(target, Target::Program(_))
+            .then(|| cx.new(|cx| Terminal::new(Link::Debugged(client.clone()), cx)));
+        if self.debugger.console.is_some() {
+            self.debugger.view = View::Console;
+            self.panel = Some(Panel::Debug);
+        }
+        let console = self.debugger.console.clone();
+        // Whoever typed into the last one goes on in this one.
+        if old.is_some_and(|old| old.read(cx).focus.is_focused(window)) {
+            match &console {
+                Some(console) => console.focus_handle(cx).focus(window, cx),
+                None => self.focus.focus(window, cx),
+            }
+        }
         let line = match &target {
             Target::Program(launch) => {
                 session.framework = launch.framework.clone();
@@ -757,6 +776,9 @@ impl Workspace {
                 let status = format!("Debugging failed: {error:#}");
                 this.update(cx, |this, cx| this.end_session(status, cx)).ok();
                 return;
+            }
+            if let Some(console) = console {
+                console.update(cx, |console, _| console.tell_size());
             }
             while let Some(first) = events.next().await {
                 let mut batch = vec![first];
@@ -817,7 +839,14 @@ impl Workspace {
                     self.breakpoints_changed(&path, cx);
                 }
             }
+            // Text of others would put the program's in the wrong place.
+            Event::Output(text) if self.debugger.console.is_some() => self.log(&text),
             Event::Output(text) => self.print(&text),
+            Event::Terminal(text) => {
+                if let Some(console) = &self.debugger.console {
+                    console.update(cx, |console, cx| console.feed(text.as_bytes(), cx));
+                }
+            }
             Event::Log(text) => self.log(&text),
             Event::Stopped { thread, reason, text } => {
                 (session.stopped, session.thread) = (true, thread);
@@ -825,6 +854,9 @@ impl Workspace {
                 session.error = None;
                 let until = session.until.take();
                 self.panel = Some(Panel::Debug);
+                if reason != "step" && self.debugger.view == View::Console {
+                    self.debugger.view = View::Frames;
+                }
                 if let Some((path, _)) = until {
                     self.send_breakpoints(&path, cx);
                 }
@@ -852,6 +884,13 @@ impl Workspace {
             }
             Event::Ended => {
                 let name = &session.name;
+                if let Some(console) = &self.debugger.console {
+                    let note = match session.exit {
+                        Some(code) if !session.ending => format!("Process finished with exit code {code}."),
+                        _ => "The process was stopped.".into(),
+                    };
+                    console.update(cx, |console, cx| console.finish(&note, cx));
+                }
                 let status = match session.exit {
                     _ if session.ending && session.lets_go => format!("Detached from {name}, which runs on"),
                     _ if session.ending => format!("Stopped debugging {name}"),
@@ -894,7 +933,12 @@ impl Workspace {
         self.redraw(cx);
         let results = tests && self.job.is_none() && !self.tests.list.is_empty();
         // What was logged can be read afterwards too.
-        if self.panel == Some(Panel::Debug) && self.debugger.view != View::Log {
+        let console = self.debugger.console.is_some() && !tests;
+        if self.panel == Some(Panel::Debug) && console {
+            if self.debugger.view != View::Log {
+                self.debugger.view = View::Console;
+            }
+        } else if self.panel == Some(Panel::Debug) && self.debugger.view != View::Log {
             self.panel = Some(if results { Panel::Tests } else { Panel::Output });
         }
         self.redraw(cx);
@@ -952,6 +996,11 @@ impl Workspace {
     /// Ends the program, then builds and debugs it once more.
     pub(super) fn debug_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_job(cx);
+        self.start_when_idle(Task::Debug, window, cx);
+    }
+
+    /// Starts a task as soon as what is being stopped has ended.
+    pub(super) fn start_when_idle(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             // A program that does not end within this time is left alone.
             for _ in 0..200 {
@@ -959,7 +1008,7 @@ impl Workspace {
                 let over = this.update_in(cx, |this, window, cx| {
                     let over = !this.busy();
                     if over {
-                        this.start(Task::Debug, window, cx);
+                        this.start(task, window, cx);
                     }
                     over
                 });

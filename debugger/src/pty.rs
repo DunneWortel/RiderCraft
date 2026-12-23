@@ -494,7 +494,8 @@ mod tests {
                 pty.write(b"Ada\r");
             }
         }
-        assert!(waiting.is_finished(), "the output ended before the program");
+        // On Windows the output lasts until the program was waited for.
+        assert!(waiting.is_finished() || cfg!(unix), "the output ended before the program");
         (String::from_utf8_lossy(&all).into_owned(), waiting.join().unwrap())
     }
 

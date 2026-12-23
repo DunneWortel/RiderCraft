@@ -299,7 +299,15 @@ impl Workspace {
             .child(div().flex_none().w(px(24.)).h(px(1.)).bg(rgb(look::LINE)))
             .child(div().flex_1())
             .child(self.toggle("toggle-debug", icons::DEBUG_WINDOW, "Debug", Panel::Debug, cx))
+            .child(self.toggle("toggle-run", icons::RUN_WINDOW, "Run", Panel::Run, cx))
             .child(self.toggle("toggle-output", icons::BUILD, "Output", Panel::Output, cx))
+            .child(self.toggle(
+                "toggle-terminal",
+                icons::TERMINAL_WINDOW,
+                "Terminal (Alt+F12)",
+                Panel::Terminal,
+                cx,
+            ))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems", Panel::Problems, cx))
             .child(self.toggle("toggle-git", icons::GIT_WINDOW, "Git (Alt+9)", Panel::Git, cx))
     }
@@ -351,11 +359,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let shown = self.panel == Some(panel) || (panel == Panel::Find && self.panel == Some(Panel::Usages));
-        let live = panel == Panel::Debug && self.debugger.session.is_some();
+        let live = match panel {
+            Panel::Debug => self.debugger.session.is_some(),
+            Panel::Run => self.running.as_ref().is_some_and(|running| running.live),
+            _ => false,
+        };
         let button = strip_button(id, icon, tooltip, shown)
             .when(shown, |button| button.bg(rgb(look::CHOSEN)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.panel = if shown { None } else { Some(panel) };
+                if this.panel == Some(Panel::Terminal) {
+                    this.show_terminal(&ShowTerminal, window, cx);
+                }
                 if this.panel == Some(Panel::Git) {
                     this.read_log(cx);
                 }

@@ -60,6 +60,7 @@ mod graph;
 mod hint;
 mod page;
 mod preferences;
+mod terminal;
 mod testing;
 mod heap;
 mod history;
@@ -88,6 +89,7 @@ use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use page::Page;
 use preferences::ShowSettings;
+use terminal::{Running, Shells, ShowTerminal};
 use testing::{TestRun, Tests};
 use vcs::Vcs;
 use views::View;
@@ -99,7 +101,7 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 29] = [
+    let keys: [(&str, Box<dyn Action>); 30] = [
         ("secondary-alt-left", Box::new(Back)),
         ("secondary-alt-right", Box::new(Forward)),
         ("secondary-shift-o", Box::new(OpenSolution)),
@@ -126,6 +128,7 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-alt-k", Box::new(ShowCommit)),
         ("secondary-shift-k", Box::new(vcs::Push)),
         ("alt-9", Box::new(ShowLog)),
+        ("alt-f12", Box::new(ShowTerminal)),
         ("f7", Box::new(NextChange)),
         ("shift-f7", Box::new(PreviousChange)),
         ("secondary-alt-s", Box::new(ShowSettings)),
@@ -258,6 +261,10 @@ enum Panel {
     Tests,
     Debug,
     Git,
+    /// The program that was run.
+    Run,
+    /// Shells.
+    Terminal,
 }
 
 /// What stands left of the code.
@@ -270,7 +277,7 @@ enum Left {
 #[derive(Clone, Copy, PartialEq)]
 enum Task {
     Build,
-    /// The build that comes before debugging.
+    /// The build that comes before debugging, or running.
     Debug,
     Run,
     Test,
@@ -281,8 +288,7 @@ enum Task {
 impl Task {
     fn label(self) -> &'static str {
         match self {
-            Task::Build | Task::Debug => "Build",
-            Task::Run => "Run",
+            Task::Build | Task::Debug | Task::Run => "Build",
             Task::Test | Task::DebugTests => "Test",
         }
     }
@@ -321,6 +327,10 @@ pub struct Workspace {
     find: Find,
     tests: Tests,
     debugger: Debugger,
+    shells: Shells,
+    running: Option<Running>,
+    /// What a program that is about to run waits for.
+    starting: Option<gpui_kit::Task<()>>,
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
     notices: Notices,
@@ -377,6 +387,9 @@ impl Workspace {
             find: Find::new(window, cx),
             tests: Tests::default(),
             debugger: Debugger::new(window, cx),
+            shells: Shells::default(),
+            running: None,
+            starting: None,
             hint: None,
             job: None,
             notices: Notices::default(),
@@ -1156,13 +1169,9 @@ impl Workspace {
                 (command.args, solution.path.clone(), solution.dir().to_path_buf())
             }
             Task::Run | Task::Debug => match runnable.get(self.startup) {
-                Some(project) if task == Task::Debug => {
+                Some(project) => {
                     self.debugger.project = Some(project.path.clone());
                     (vec!["build".to_string()], project.path.clone(), project.dir().to_path_buf())
-                }
-                Some(project) => {
-                    let args = vec!["run".to_string(), "--project".to_string()];
-                    (args, project.path.clone(), project.dir().to_path_buf())
                 }
                 None => return self.set_status("No project here can be run", cx),
             },
@@ -1270,13 +1279,15 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if task == Task::Debug && code == Some(0) && !self.stopped => {
-                    if let Some(project) = self.debugger.project.take() {
-                        self.launch(project, window, cx);
+                None if matches!(task, Task::Debug | Task::Run) && code == Some(0) && !self.stopped => {
+                    match self.debugger.project.take() {
+                        Some(project) if task == Task::Debug => self.launch(project, window, cx),
+                        Some(project) => self.run_program(project, window, cx),
+                        None => {}
                     }
                 }
                 None => {
-                    if task != Task::Run && code != Some(0) && !self.stopped {
+                    if code != Some(0) && !self.stopped {
                         let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
                         let notice = match errors {
@@ -1299,13 +1310,14 @@ impl Workspace {
 
     /// Whether something runs that the solution's files are needed for.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.debugger.session.is_some()
+        self.job.is_some() || self.debugger.session.is_some() || self.runs()
     }
 
     fn stop_job(&mut self, cx: &mut Context<Self>) {
         // A program that was attached to may be what the job runs.
         let only_detach = self.debugger.session.as_ref().is_some_and(|session| session.lets_go);
         self.stop_debugging(cx);
+        self.stop_program(cx);
         if only_detach {
             return;
         }
@@ -1546,11 +1558,13 @@ impl Workspace {
             Panel::Tests => "Unit Tests",
             Panel::Debug => "Debug",
             Panel::Git => "Git",
+            Panel::Run => "Run",
+            Panel::Terminal => "Terminal",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output | Panel::Git => self.render_output(),
+            Panel::Output | Panel::Git | Panel::Run | Panel::Terminal => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1625,6 +1639,8 @@ impl Workspace {
                         )
                     })
                     .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
+                    .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
+                    .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
                         let count = self.problems.len().to_string();
                         row.child(div().text_sm().text_color(cx.theme().muted_foreground).child(count))
@@ -1641,6 +1657,7 @@ impl Workspace {
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
+            .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
                 div()
@@ -1648,6 +1665,8 @@ impl Workspace {
                     .min_h_0()
                     .flex()
                     .map(|row| match shown == Panel::Debug && self.debugger.view != View::Frames {
+                        _ if shown == Panel::Run => row.child(self.render_run(cx)),
+                        _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
@@ -1673,6 +1692,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_focus(window, cx);
         let focused = |handle: FocusHandle| handle.is_focused(window);
         let document = self.documents.get(self.active);
         self.typing = document.is_some_and(|document| focused(document.editor.focus_handle(cx)));
@@ -1724,6 +1744,7 @@ impl Render for Workspace {
             .bg(rgb(look::FRAME))
             .children(Settings::of(cx).tint.then(frame::glow))
             .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::show_log))

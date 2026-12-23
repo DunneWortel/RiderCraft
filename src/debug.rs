@@ -26,6 +26,8 @@ use lsp_types::Position;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use debugger::pty::Size;
+
 use crate::{dotnet, lsp, symbols::Symbols};
 
 /// The argument that makes this program a debugger.
@@ -42,6 +44,8 @@ pub enum Event {
     Ready,
     Stopped { thread: i64, reason: String, text: String },
     Output(String),
+    /// What it wrote to its terminal.
+    Terminal(String),
     /// What it told only the debugger.
     Log(String),
     /// A breakpoint was bound to code, or lost it.
@@ -223,6 +227,10 @@ impl Variable {
     }
 }
 
+fn terminal(size: Size) -> Value {
+    json!({ "columns": size.columns, "rows": size.rows })
+}
+
 type Reply = oneshot::Sender<Result<Value>>;
 
 /// A debugger with a program. Both end when the last clone is dropped, and
@@ -317,6 +325,7 @@ impl Client {
                     "cwd": launch.dir,
                     "justMyCode": true,
                     "stopAtEntry": false,
+                    "terminal": terminal(Size::default()),
                 });
                 self.request("launch", ask).await?;
             }
@@ -362,6 +371,15 @@ impl Client {
             let set = answer["breakpoints"].as_array().context("no breakpoints")?;
             Ok(set.iter().map(|b| (number(&b["id"]), b["verified"] == true)).collect())
         }
+    }
+
+    /// Gives the program's terminal what is typed there.
+    pub fn type_text(&self, text: &str) {
+        drop(self.request("type", json!({ "text": text })));
+    }
+
+    pub fn resize(&self, size: Size) {
+        drop(self.request("resize", terminal(size)));
     }
 
     /// Lets the program run once its breakpoints are sent.
@@ -622,6 +640,7 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
         "output" => match body["category"].as_str() {
             // The debugger's own are what breakpoints print.
             Some("stdout" | "stderr" | "console") => Event::Output(string(&body["output"])),
+            Some("terminal") => Event::Terminal(string(&body["output"])),
             Some("debug") => Event::Log(string(&body["output"])),
             _ => return log::debug!("debugger: {}", string(&body["output"]).trim_end()),
         },

@@ -135,6 +135,13 @@ impl AssetSource for Assets {
     }
 }
 
+/// Text in a terminal, and the sixteen colors that programs choose from.
+pub const CONSOLE: u32 = 0xbcbec4;
+pub const ANSI: [u32; 16] = [
+    0x000000, 0xf0524f, 0x5c962c, 0xa68a0d, 0x3993d4, 0xa771bf, 0x00a3a3, 0x808080, //
+    0x595959, 0xff4050, 0x4fc414, 0xe5bf00, 0x1fb0ff, 0xed7eed, 0x00e5e5, 0xffffff,
+];
+
 /// Colors of code, by the highlighter's names.
 const CODE: [(&str, u32); 24] = [
     ("attribute", 0xc191ff),

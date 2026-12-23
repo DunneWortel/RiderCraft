@@ -152,6 +152,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 | Ctrl+F5 | Run without the debugger |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
+| Alt+F12 | Show the terminal and type there, or hide it |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |
 | Ctrl+F10 | Run to the cursor |
@@ -179,7 +180,7 @@ Undo takes a rename back only in open files, and nothing warns about a new name 
 
 ## Status
 
-RiderCraft is early work in progress. The terminal, NuGet, plugins and rebinding of keys are missing, and
+RiderCraft is early work in progress. NuGet, plugins and rebinding of keys are missing, and
 so are parts of git such as stash and blame.
 
 | Platform | State |

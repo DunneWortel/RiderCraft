@@ -37,6 +37,8 @@ glyphs! {
     SOLUTION_WINDOW = 20. "expui/toolwindows/project@20x20",
     STRUCTURE = 20. "expui/toolwindows/structure@20x20",
     DEBUG_WINDOW = 20. "expui/toolwindows/debug@20x20",
+    RUN_WINDOW = 20. "expui/toolwindows/run@20x20",
+    TERMINAL_WINDOW = 20. "expui/toolwindows/terminal@20x20",
     PROBLEMS_WINDOW = 20. "expui/toolwindows/problems@20x20",
     FIND_WINDOW = 20. "expui/toolwindows/find@20x20",
     TESTS_WINDOW = 20. "own/tests",
@@ -98,6 +100,7 @@ glyphs! {
     READY = 16. "own/ready",
     // Running and debugging.
     RUN = 16. "own/run",
+    RERUN = 16. "expui/run/rerun",
     ERROR = 16. "expui/status/error",
     WARNING = 16. "own/warning",
     NO_PROBLEMS = 16. "expui/general/inspections/inspectionsOK",

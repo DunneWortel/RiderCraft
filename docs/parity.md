@@ -28,7 +28,8 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | window, test, server |
 | Parameter info | Yes | window, test, server |
 | Go to implementation, file structure | Yes | window, test, server |
-| Build, run, test | Through `dotnet`, as text output | window |
+| Build, test | Through `dotnet`, as text output | window |
+| Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; one at a time | window, test |
 | Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
@@ -37,8 +38,8 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; not from the editor | window |
 | Dependent breakpoints, remove once hit | Yes; a breakpoint can wait for another once or each time | window, test |
 | Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
-| More debugging | Missing: input to the program | |
-| Terminal | Missing | |
+| Console of a debugged program | A terminal too | window, test |
+| Terminal | Tabs with any shell of this computer, colours, mouse, selection, history; no search, split or links to files | window, test |
 | Git | Commit with amend, rollback, branches, tags, merge, rebase, conflicts by whole file, fetch, update, push, the log, differences, marks beside the code; no stash, blame, change lists, or merging within a file | window, test |
 | Files tab | The folder as it is on disk, with the colours of version control | window, test |
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |

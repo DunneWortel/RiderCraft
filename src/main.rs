@@ -15,6 +15,7 @@ mod search;
 mod settings;
 mod solution;
 mod symbols;
+mod terminal;
 mod testing;
 mod workspace;
 

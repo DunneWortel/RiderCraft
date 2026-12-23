@@ -289,6 +289,11 @@ impl Workspace {
             let list = lines("log", log.lines.clone()).track_scroll(&log.scroll);
             return look::code(list.size_full().py(px(4.)), cx).into_any_element();
         }
+        if let Some(console) = &self.debugger.console
+            && self.debugger.view == View::Console
+        {
+            return console.clone().into_any_element();
+        }
         let Some(session) = session else { return say("Nothing is being debugged".into()) };
         let (view, found) = (self.debugger.view, &session.found);
         if view == View::Memory {

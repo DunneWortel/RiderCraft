@@ -23,6 +23,7 @@ use crate::{
 mod files;
 mod git;
 mod settings;
+mod terminal;
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
@@ -1018,7 +1019,10 @@ fn serve(
                 }
                 _ => String::new(),
             };
-            commands.push(format!("{}{arguments}", ask["command"].as_str().unwrap()));
+            // How large the screen is changes with the window only.
+            if ask["command"] != "resize" {
+                commands.push(format!("{}{arguments}", ask["command"].as_str().unwrap()));
+            }
             client.answer(&ask, body);
         }
     }
@@ -1068,6 +1072,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     send(debug::Event::Breakpoint { id: 103, verified: true });
     send(debug::Event::Output("half".into()));
     send(debug::Event::Output(" a line\nnext\n".into()));
+    send(debug::Event::Terminal("hello".into()));
     send(debug::Event::Log("Sales: ".into()));
     send(debug::Event::Log("3\n".into()));
     let stop = |reason: &str| debug::Event::Stopped { thread: 7, reason: reason.into(), text: String::new() };
@@ -1082,8 +1087,8 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     };
     this.read_with(cx, |this, _| {
         assert!(this.panel == Some(Panel::Debug));
-        assert!(this.output.ends_with(&["half a line".into(), "next".into()]));
-        assert_eq!(*this.debugger.log.lines, ["Sales: 3"]);
+        assert!(this.debugger.view == View::Frames);
+        assert_eq!(*this.debugger.log.lines, ["half a line", "next", "Sales: 3"]);
         // The innermost frame has no source, so its caller is shown.
         assert_eq!(this.debugger.marks.borrow().at, Some((program.clone(), 1, false)));
         assert_eq!(&*this.status, "");
@@ -1218,7 +1223,7 @@ fn debugging_shows_where_the_program_stands(cx: &mut TestAppContext) {
     this.read_with(cx, |this, _| {
         assert!(this.debugger.session.is_none() && !this.debugger.marks.borrow().live);
         assert!(this.status.ends_with("exited with code 3"), "{}", this.status);
-        assert_eq!(this.output.last().unwrap(), "last");
+        assert_eq!(this.debugger.log.lines.last().unwrap(), "last");
     });
 }
 
