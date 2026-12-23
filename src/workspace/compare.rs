@@ -1,0 +1,310 @@
+//! A tab that shows how a file changed.
+
+use gpui_kit::component::diff::{
+    Diff, DiffChangeIndicator, DiffFile, DiffHunkSeparator, DiffLinePosition, DiffMode, DiffSide, DiffState,
+};
+
+use super::*;
+use crate::git::{self, Change, Commit, Kind};
+
+actions!([NextChange, PreviousChange]);
+
+/// How many lines around a change are shown when the rest is folded.
+const AROUND: usize = 3;
+
+/// What is compared.
+#[derive(Clone, PartialEq)]
+pub(super) enum Source {
+    /// The file as it is now, with the last commit.
+    Now(Change),
+    /// The file in a commit, with the one before that.
+    Then(Commit, Change),
+}
+
+impl Source {
+    fn change(&self) -> &Change {
+        match self {
+            Self::Now(change) | Self::Then(_, change) => change,
+        }
+    }
+}
+
+/// The two texts, without one that did not exist. An error says why it cannot be shown.
+type Sides = Result<[Option<String>; 2], &'static str>;
+
+pub(super) struct Compare {
+    pub source: Source,
+    pub state: Entity<DiffState>,
+    pub sides: Option<Sides>,
+    pub folded: bool,
+    _read: gpui_kit::Task<()>,
+}
+
+impl Compare {
+    fn title(&self) -> String {
+        let name = self.source.change().path.file_name().unwrap_or_default().to_string_lossy();
+        match &self.source {
+            Source::Now(_) => format!("Diff {name}"),
+            Source::Then(commit, _) => format!("{name} ({})", short(&commit.id)),
+        }
+    }
+}
+
+pub(super) fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+fn decoded(bytes: Option<Vec<u8>>) -> Result<Option<String>, &'static str> {
+    let decode = |bytes| document::decode(bytes).map(|(text, _)| text).map_err(|_| "This is not a text file");
+    bytes.map(decode).transpose()
+}
+
+impl Workspace {
+    pub(super) fn comparing(&self) -> bool {
+        self.compare.is_some() && self.active == self.documents.len()
+    }
+
+    /// Shows a change in the tab for that, which there is one of.
+    pub(super) fn show_change(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare.as_ref().is_none_or(|compare| compare.source != source) {
+            let mode = if Settings::of(cx).side_by_side { DiffMode::Split } else { DiffMode::Unified };
+            let folded = self.compare.as_ref().is_some_and(|compare| compare.folded);
+            let lines = folded.then_some(AROUND);
+            let state = cx.new(|cx| DiffState::new([], cx).with_mode(mode).with_context_lines(lines));
+            let _read = gpui_kit::Task::ready(());
+            self.compare = Some(Compare { source, state, sides: None, folded, _read });
+            self.reread_change(cx);
+        }
+        self.activate(self.documents.len(), window, cx);
+    }
+
+    /// Reads both sides again, and leaves the tab alone if they are the same.
+    pub(super) fn reread_change(&mut self, cx: &mut Context<Self>) {
+        let (Some(compare), Some(repo)) = (&mut self.compare, self.vcs.repo.clone()) else { return };
+        let source = compare.source.clone();
+        let old = compare.sides.clone();
+        let read = cx.background_spawn(async move {
+            let change = source.change();
+            let before = change.from.as_ref().unwrap_or(&change.path);
+            let sides = match &source {
+                Source::Now(_) => [repo.text("HEAD", before), std::fs::read(&change.path).ok()],
+                Source::Then(commit, _) => {
+                    let parent = commit.parents.first();
+                    [parent.and_then(|parent| repo.text(parent, before)), repo.text(&commit.id, &change.path)]
+                }
+            };
+            let [before, after] = sides.map(decoded);
+            let sides: Sides = before.and_then(|before| Ok([before, after?]));
+            if old.as_ref() == Some(&sides) {
+                return None;
+            }
+            let name = change.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let files = match &sides {
+                Ok([before, after]) if before != after => {
+                    DiffFile::parse(&git::patch(&name, before.as_deref(), after.as_deref())).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let language = document::language(&change.path);
+            Some((sides, files.into_iter().map(|file| file.with_language(language)).collect::<Vec<_>>()))
+        });
+        compare._read = cx.spawn(async move |this, cx| {
+            let Some((sides, files)) = read.await else { return };
+            this.update(cx, |this, cx| {
+                let Some(compare) = &mut this.compare else { return };
+                compare.sides = Some(sides);
+                compare.state.update(cx, |state, cx| state.set_files(files, cx));
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    pub(super) fn close_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.comparing();
+        self.compare = None;
+        if shown {
+            self.activate(self.documents.len().saturating_sub(1), window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(true, window, cx);
+    }
+
+    pub(super) fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(false, window, cx);
+    }
+
+    fn step_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.compare {
+            Some(compare) if self.comparing() => compare.state.update(cx, |state, cx| match forward {
+                true => state.next_change(cx),
+                false => state.previous_change(cx),
+            }),
+            _ => self.go_to_hunk(forward, window, cx),
+        }
+    }
+
+    /// Opens the file itself, at a line counted from 1.
+    fn open_changed(&mut self, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(compare) = &self.compare else { return };
+        let path = compare.source.change().path.clone();
+        if !path.exists() {
+            return self.set_status(format!("{} no longer exists", path.display()), cx);
+        }
+        let at = line.map(|line| Position::new(line.saturating_sub(1) as u32, 0));
+        self.open_file(&path, at, window, cx);
+    }
+
+    pub(super) fn render_change_tab(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let compare = self.compare.as_ref()?;
+        Some(
+            chosen_tab(false)
+                .id("change")
+                .gap(px(5.))
+                .pl(px(7.))
+                .pr(px(2.))
+                .map(|tab| match self.comparing() {
+                    true => lit(tab, true),
+                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                })
+                .on_click(cx.listener(|this, _, w, cx| this.activate(this.documents.len(), w, cx)))
+                .child(icons::DIFF)
+                .child(div().pt(px(1.)).child(compare.title()))
+                .child(
+                    frame::tool("close-change", icons::CLOSE, 18., "Close (Ctrl+W)", true)
+                        .ml(px(-3.))
+                        .rounded(px(4.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_change(window, cx);
+                        })),
+                ),
+        )
+    }
+
+    pub(super) fn render_change(&self, compare: &Compare, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let quiet = cx.theme().muted_foreground;
+        let split = compare.state.read(cx).mode() == DiffMode::Split;
+        let folded = compare.folded;
+        let change = compare.source.change();
+        let (before, after) = match &compare.source {
+            Source::Now(_) => ("Last commit".to_string(), "Your version".to_string()),
+            Source::Then(commit, _) => {
+                let parent = commit.parents.first().map(|parent| short(parent).to_string());
+                (parent.unwrap_or_default(), short(&commit.id).to_string())
+            }
+        };
+        let hunks = match &compare.sides {
+            Some(Ok(_)) => {
+                let state = compare.state.read(cx);
+                state.files().first().map(|file| (file.additions(), file.deletions()))
+            }
+            _ => None,
+        };
+        let step = |id, icon, tooltip, forward| {
+            button(id, icon, tooltip)
+                .on_click(cx.listener(move |this, _, window, cx| this.step_change(forward, window, cx)))
+        };
+        let bar = div()
+            .flex_none()
+            .h(px(34.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .text_sm()
+            .border_b_1()
+            .border_color(rgb(look::FRAME))
+            .child(step("change-before", icons::UP, "Previous difference (Shift+F7)", false))
+            .child(step("change-after", icons::DOWN, "Next difference (F7)", true))
+            .child(
+                button("change-source", icons::EDIT, "Jump to source")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_changed(None, window, cx))),
+            )
+            .child(
+                button("change-split", icons::SPLIT, "Side by side").selected(split).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let Some(compare) = &this.compare else { return };
+                        let mode = if split { DiffMode::Unified } else { DiffMode::Split };
+                        compare.state.update(cx, |state, cx| state.set_mode(mode, cx));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("change-fold", icons::FOLD, "Fold what is unchanged").selected(folded).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let Some(compare) = &mut this.compare else { return };
+                        compare.folded = !folded;
+                        let lines = compare.folded.then_some(AROUND);
+                        compare.state.update(cx, |state, cx| state.set_context_lines(lines, cx));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .ml(px(10.))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(quiet)
+                    .child(format!("{before}  →  {after}   {}", self.within(&change.path))),
+            )
+            .children(hunks.map(|(added, removed)| {
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .child(div().text_color(rgb(look::ADDED)).child(format!("+{added}")))
+                    .child(div().text_color(rgb(look::CONFLICT)).child(format!("−{removed}")))
+            }));
+        let said = |text: &'static str| {
+            div().size_full().flex().items_center().justify_center().text_color(quiet).child(text).into_any_element()
+        };
+        let body = match &compare.sides {
+            None => said("Reading…"),
+            Some(Err(why)) => said(why),
+            Some(Ok([None, None])) => said("The file does not exist here"),
+            Some(Ok([before, after])) if before == after => said("Contents are identical"),
+            // Such as a new file without text.
+            Some(Ok(_)) if compare.state.read(cx).files().is_empty() => said("The file is empty"),
+            Some(Ok(_)) => {
+                let this = cx.entity().downgrade();
+                let there = change.kind != Kind::Deleted;
+                look::code(div(), cx)
+                    .size_full()
+                    .child(
+                        Diff::new(&compare.state)
+                            .header_visible(false)
+                            .hunk_separator(DiffHunkSeparator::LineInfo)
+                            .change_indicator(DiffChangeIndicator::Bars)
+                            .on_line_click(move |at: &DiffLinePosition, click, window, cx| {
+                                if click.click_count() == 2 && there && at.side() == DiffSide::Modified {
+                                    let line = at.line();
+                                    this.update(cx, |this, cx| this.open_changed(Some(line), window, cx)).ok();
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            }
+        };
+        div()
+            .id("compare")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// A path from the repository's folder, or the solution's.
+    pub(super) fn within(&self, path: &Path) -> String {
+        let root = self.vcs.repo.as_ref().map(|repo| &*repo.root);
+        root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string()
+    }
+}

@@ -50,6 +50,10 @@ glyphs! {
     NOTICES_WINDOW = 20. "expui/toolwindows/notifications@20x20",
     SETTINGS = 20. "expui/general/settings@20x20",
     // Version control.
+    OUTGOING = 10. "own/outgoing",
+    INCOMING = 10. "own/incoming",
+    EDIT = 16. "expui/general/edit",
+    COPY = 16. "own/copy",
     BRANCH = 16. "expui/general/vcs",
     TAG = 16. "expui/nodes/tag",
     FETCH = 16. "expui/vcs/fetch",

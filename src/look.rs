@@ -46,6 +46,16 @@ pub const GUIDE: u32 = 0x404040;
 pub const ERROR: u32 = 0xdb5c5c;
 /// Text that does something when it is clicked.
 pub const LINK: u32 = 0x6b9bfa;
+/// Names of files, by what was done to them since the last commit.
+pub const MODIFIED: u32 = 0x70aeff;
+pub const ADDED: u32 = 0x73bd79;
+pub const DELETED: u32 = 0x6f737a;
+pub const CONFLICT: u32 = 0xde6a66;
+pub const UNVERSIONED: u32 = 0xde6a66;
+/// Marks beside the code, for the same.
+pub const MARK_MODIFIED: u32 = 0x375fad;
+pub const MARK_ADDED: u32 = 0x436946;
+pub const MARK_DELETED: u32 = 0x868a91;
 pub const WARNING: u32 = 0xd9b72b;
 /// On breakpoints that the debugger found code for.
 pub const CHECK: u32 = 0xdfe1e5;

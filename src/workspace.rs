@@ -3,8 +3,10 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -31,6 +33,7 @@ use crate::{
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
+    git,
     icons,
     look,
     lsp::{self, Client},
@@ -41,7 +44,10 @@ use crate::{
 
 mod attach;
 mod breakpoints;
+mod changes;
 mod code;
+mod commit;
+mod compare;
 mod debug;
 mod disk;
 mod find;
@@ -51,13 +57,18 @@ mod hint;
 mod page;
 mod testing;
 mod heap;
+mod history;
 mod notices;
 mod tables;
+mod vcs;
 mod views;
 #[cfg(test)]
 mod tests;
 
 use attach::AttachToProcess;
+use changes::Peek;
+use commit::{Committing, ShowCommit};
+use compare::{Compare, NextChange, PreviousChange};
 use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
 use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
@@ -67,9 +78,11 @@ use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut
 use disk::Disk;
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
+use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use page::Page;
 use testing::{TestRun, Tests};
+use vcs::Vcs;
 use views::View;
 
 actions!([OpenSolution, SearchEverywhere, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
@@ -79,7 +92,7 @@ const MAX_OUTPUT_LINES: usize = 20_000;
 const CHECK_DELAY: Duration = Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 23] = [
+    let keys: [(&str, Box<dyn Action>); 28] = [
         ("secondary-alt-left", Box::new(Back)),
         ("secondary-alt-right", Box::new(Forward)),
         ("secondary-shift-o", Box::new(OpenSolution)),
@@ -103,6 +116,11 @@ pub fn bind_keys(cx: &mut App) {
         ("shift-f11", Box::new(StepOut)),
         ("secondary-shift-t", Box::new(Test)),
         ("shift-f5", Box::new(Stop)),
+        ("secondary-alt-k", Box::new(ShowCommit)),
+        ("secondary-shift-k", Box::new(vcs::Push)),
+        ("alt-9", Box::new(ShowLog)),
+        ("f7", Box::new(NextChange)),
+        ("shift-f7", Box::new(PreviousChange)),
     ];
     // `load` resolves `secondary` to Cmd on macOS and Ctrl elsewhere.
     let bindings: Vec<KeyBinding> = keys
@@ -156,6 +174,10 @@ struct Document {
     page: Rc<Page>,
     /// Colors the lines of breakpoints, in files that can have them.
     stops: Option<page::Stops>,
+    /// The text in the last commit, and where this one differs from it.
+    base: Option<Arc<str>>,
+    hunks: Rc<Vec<git::Hunk>>,
+    _hunks: gpui_kit::Task<()>,
     _check: gpui_kit::Task<()>,
     _events: Vec<Subscription>,
 }
@@ -223,6 +245,14 @@ enum Panel {
     Find,
     Tests,
     Debug,
+    Git,
+}
+
+/// What stands left of the code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Explorer,
+    Commit,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -253,10 +283,16 @@ pub struct Workspace {
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
-    explorer: bool,
+    left: Option<Left>,
     disk: Disk,
     documents: Vec<Document>,
+    /// The tab in front. The one of `compare` comes after the documents.
     active: usize,
+    compare: Option<Compare>,
+    vcs: Vcs,
+    committing: Committing,
+    log: Log,
+    peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
     output: Rc<Vec<SharedString>>,
@@ -302,10 +338,15 @@ impl Workspace {
             startup: 0,
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
-            explorer: true,
+            left: Some(Left::Explorer),
             disk: Disk::new(cx),
             documents: Vec::new(),
             active: 0,
+            compare: None,
+            vcs: Vcs::new(window, cx),
+            committing: Committing::new(window, cx),
+            log: Log::new(window, cx),
+            peek: None,
             trail: Trail::default(),
             panel: None,
             output: Rc::default(),
@@ -358,6 +399,7 @@ impl Workspace {
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
                     this.start_server(scan.solution.path.clone(), cx);
+                    crate::settings::opened(&scan.solution.path);
                     this.show(scan, cx);
                     this.set_status("", cx);
                 }
@@ -383,6 +425,7 @@ impl Workspace {
         self.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
         if let Some(folder) = solution.path.parent() {
             self.show_folder(folder, cx);
+            self.show_git(folder, cx);
         }
         self.scan = Some(scan);
         cx.notify();
@@ -391,6 +434,7 @@ impl Workspace {
     /// Takes over what other programs did to the files in the meantime.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reread_files(cx);
+        self.reread_git(cx);
         let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
         let open: Vec<(PathBuf, Stamp)> =
             self.documents.iter().map(|d| (d.path.clone(), d.stamp)).collect();
@@ -721,6 +765,8 @@ impl Workspace {
                         cx.notify();
                         let index = this.documents.iter().position(|d| d.editor == editor);
                         this.check(index.unwrap_or_default(), CHECK_DELAY, cx);
+                        this.find_hunks(index.unwrap_or_default(), changes::HUNK_DELAY, cx);
+                        this.peek = None;
                     }
                 });
                 let mut events = vec![changes, typed, moved];
@@ -746,12 +792,16 @@ impl Workspace {
                     buffer: None,
                     page,
                     stops,
+                    base: None,
+                    hunks: Rc::default(),
+                    _hunks: gpui_kit::Task::ready(()),
                     _check: gpui_kit::Task::ready(()),
                     _events: events,
                 });
                 let index = self.documents.len() - 1;
                 self.connect(index, cx);
                 self.show_stops(&self.documents[index], cx);
+                self.read_bases(cx);
                 index
             }
         };
@@ -768,6 +818,7 @@ impl Workspace {
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        self.peek = None;
         self.tab_scroll.scroll_to_item(index);
         match self.documents.get(index) {
             Some(document) => document.editor.update(cx, |editor, cx| editor.focus(window, cx)),
@@ -800,6 +851,7 @@ impl Workspace {
         let lines = document.editor.read(cx).text().lines_len();
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
+        self.find_hunks(index, Duration::ZERO, cx);
         let document = &self.documents[index];
         if let Some(buffer) = &document.buffer {
             buffer.saved(document.editor.read(cx).text());
@@ -829,6 +881,9 @@ impl Workspace {
             }
             Err(error) => format!("Could not save {name}: {error}"),
         };
+        if saved {
+            self.reread_git(cx);
+        }
         self.set_status(status, cx);
         saved
     }
@@ -881,7 +936,10 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(self.active, window, cx);
+        match self.comparing() {
+            true => self.close_change(window, cx),
+            false => self.close(self.active, window, cx),
+        }
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -931,7 +989,8 @@ impl Workspace {
             self.list_problems();
         }
         let active = if index < self.active { self.active - 1 } else { self.active };
-        self.activate(active.min(self.documents.len().saturating_sub(1)), window, cx);
+        let last = if self.compare.is_some() { self.documents.len() } else { self.documents.len().saturating_sub(1) };
+        self.activate(active.min(last), window, cx);
     }
 
     /// Asks about unsaved files; closes the window itself once answered.
@@ -1174,6 +1233,7 @@ impl Workspace {
         let this = cx.entity();
         let notes = self.notes.clone();
         let files = self.disk.shown;
+        let kinds = self.vcs.kinds.clone();
         card(cx)
             .child(header().px(px(8.)).gap(px(2.)).children([("Solution", false), ("Files", true)].map(
                 |(name, files)| {
@@ -1228,7 +1288,11 @@ impl Workspace {
                                     div().w(px(18.)).h(px(16.)).flex_none().when(!is_file, |slot| slot.child(arrow)),
                                 )
                                 .child(icon)
-                                .child(item.label.clone())
+                                .child(
+                                    div()
+                                        .when_some(kinds.get(&path), |name, kind| name.text_color(vcs::color(*kind)))
+                                        .child(item.label.clone()),
+                                )
                                 .children(
                                     notes
                                         .get(&item.id)
@@ -1264,10 +1328,17 @@ impl Workspace {
                     this.trail.left(here, this.here(cx));
                 }))
                 .child(icons::file(&document.path))
-                .child(div().pt(px(1.)).child(match document.dirty {
-                    true => format!("{} •", document.name()),
-                    false => document.name(),
-                }))
+                .child(
+                    div()
+                        .pt(px(1.))
+                        .when_some(self.vcs.kinds.get(&document.path), |name, kind| {
+                            name.text_color(vcs::color(*kind))
+                        })
+                        .child(match document.dirty {
+                            true => format!("{} •", document.name()),
+                            false => document.name(),
+                        }),
+                )
                 .child(
                     frame::tool(("close", index), icons::CLOSE, 18., "Close (Ctrl+W)", true)
                         .ml(px(-3.))
@@ -1279,18 +1350,18 @@ impl Workspace {
                 )
         });
         let tabs: Vec<_> = tabs.collect();
+        let tabs = header()
+            .id("documents")
+            .gap(px(4.))
+            .px(px(6.))
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .children(tabs)
+            .children(self.render_change_tab(cx));
         card(cx)
             .map(|area| match self.documents.get(self.active) {
                 Some(document) => area
-                    .child(
-                        header()
-                            .id("documents")
-                            .gap(px(4.))
-                            .px(px(6.))
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tab_scroll)
-                            .children(tabs),
-                    )
+                    .child(tabs)
                     .child(
                         self.with_hint(div(), &document.editor, cx)
                             .flex_1()
@@ -1320,8 +1391,10 @@ impl Workspace {
                             )
                             .child(self.render_page(document, cx))
                             .children(self.render_beside(document, cx))
-                            .children(self.render_tally(document, cx)),
+                            .children(self.render_tally(document, cx))
+                            .children(self.render_peek(cx)),
                     ),
+                None if let Some(compare) = &self.compare => area.child(tabs).child(self.render_change(compare, cx)),
                 None => area
                     .items_center()
                     .justify_center()
@@ -1355,11 +1428,12 @@ impl Workspace {
             Panel::Find | Panel::Usages => "Find",
             Panel::Tests => "Unit Tests",
             Panel::Debug => "Debug",
+            Panel::Git => "Git",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
-            Panel::Output => self.render_output(),
+            Panel::Output | Panel::Git => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1457,6 +1531,7 @@ impl Workspace {
                     .min_h_0()
                     .flex()
                     .map(|row| match shown == Panel::Debug && self.debugger.view != View::Frames {
+                        _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -1527,6 +1602,15 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .bg(rgb(look::FRAME))
             .child(frame::glow())
+            .on_action(cx.listener(Self::create_repository))
+            .on_action(cx.listener(Self::show_commit))
+            .on_action(cx.listener(Self::show_log))
+            .on_action(cx.listener(Self::next_change))
+            .on_action(cx.listener(Self::previous_change))
+            .on_action(cx.listener(Self::update_project))
+            .on_action(cx.listener(Self::push))
+            .on_action(cx.listener(Self::fetch))
+            .on_action(cx.listener(Self::new_branch))
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -1545,7 +1629,7 @@ impl Render for Workspace {
                                             .with_handle_appearance(Rc::new(|_, _, _| Some(Empty.into_any_element())))
                                             .child(
                                                 resizable_panel()
-                                                    .visible(self.explorer)
+                                                    .visible(self.left.is_some())
                                                     .size(px(323. + frame::GAP))
                                                     .size_range(px(160.)..px(700.))
                                                     .fixed()
@@ -1553,7 +1637,10 @@ impl Render for Workspace {
                                                         div()
                                                             .size_full()
                                                             .pr(px(frame::GAP))
-                                                            .child(self.render_explorer(cx)),
+                                                            .map(|side| match self.left {
+                                                                Some(Left::Commit) => side.child(self.render_commit(cx)),
+                                                                _ => side.child(self.render_explorer(cx)),
+                                                            }),
                                                     ),
                                             )
                                             .child(resizable_panel().child(self.render_editors(cx)))

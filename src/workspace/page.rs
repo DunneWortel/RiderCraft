@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{Document, Task, Workspace, breakpoints, code::Place, frame};
-use crate::{csharp::Buffer, dotnet::Severity, icons, look};
+use crate::{csharp::Buffer, dotnet::Severity, icons, look, settings::Settings};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -327,6 +327,12 @@ impl Workspace {
         let from = |bounds: Bounds<Pixels>| event.position.x - bounds.left();
         match hit.area {
             InputHitArea::Gutter { column, .. } if column != Some(GutterColumn::FoldIcons) => {
+                let edge = editor.input_bounds().left() + editor.line_number_width();
+                if left && event.position.x > edge - px(EDGE + 7.) && self.peek_at(row, event.position, cx) {
+                    return cx.stop_propagation();
+                }
+                let Some(document) = self.documents.get(self.active) else { return };
+                let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
                 if left && entry && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.) {
                     self.start(Task::Run, window, cx);
@@ -361,6 +367,7 @@ impl Workspace {
             .iter()
             .map(|p| (p.line.saturating_sub(1) as usize, if p.severity == Severity::Error { look::ERROR } else { look::WARNING }))
             .collect();
+        let hunks = if Settings::of(cx).changes { document.hunks.clone() } else { Rc::default() };
         let (editor, page) = (document.editor.clone(), document.page.clone());
         let inter = font(cx.theme().font_family.clone());
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
@@ -384,6 +391,31 @@ impl Workspace {
             let mut labels = Vec::new();
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                 window.paint_quad(line(code - px(EDGE), area.top(), area.bottom()));
+                for hunk in hunks.iter().filter(|hunk| hunk.new.start <= rows.end && hunk.new.end >= rows.start) {
+                    if hunk.new.is_empty() {
+                        // Lines are gone from between two rows.
+                        let last = text.lines_len().saturating_sub(1);
+                        let row = state.row_bounds(hunk.new.start.min(last));
+                        let Some(row) = row else { continue };
+                        let y = if hunk.new.start > last { row.bottom() } else { row.top() };
+                        let x = code - px(EDGE);
+                        let mut path = PathBuilder::fill();
+                        path.move_to(point(x, y - px(4.)));
+                        path.line_to(point(x + px(5.), y));
+                        path.line_to(point(x, y + px(4.)));
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, rgb(look::MARK_DELETED));
+                        }
+                        continue;
+                    }
+                    let mut seen = hunk.new.clone().filter_map(|row| state.row_bounds(row));
+                    let Some(top) = seen.next() else { continue };
+                    let bottom = seen.last().unwrap_or(top).bottom();
+                    let color = if hunk.old.is_empty() { look::MARK_ADDED } else { look::MARK_MODIFIED };
+                    let bar = Bounds::from_corners(point(code - px(EDGE), top.top()), point(code + px(1.), bottom));
+                    window.paint_quad(fill(bar, rgb(color)).corner_radii(px(2.)));
+                }
                 let end = first + px(LONGEST * ADVANCE);
                 if end > code {
                     window.paint_quad(line(end, area.top(), area.bottom()));

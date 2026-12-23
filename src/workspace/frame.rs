@@ -177,7 +177,8 @@ impl Workspace {
                     .ml(px(10.))
                     .on_click(cx.listener(|this, _, w, cx| this.walk(true, w, cx))),
             )
-            .child(div().ml(px(14.)).child(name));
+            .child(div().ml(px(14.)).child(name))
+            .children(self.render_branch(cx).map(|branch| div().ml(px(4.)).child(branch)));
 
         let build = div()
             .flex()
@@ -284,18 +285,15 @@ impl Workspace {
         strip()
             .pt(px(3.))
             .child(
-                strip_button("toggle-explorer", icons::SOLUTION_WINDOW, "Solution", self.explorer).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.explorer = !this.explorer;
-                        cx.notify();
-                    }),
-                ),
+                self.toggle_left("toggle-explorer", icons::SOLUTION_WINDOW, "Solution", Left::Explorer, cx),
             )
+            .child(self.toggle_left("toggle-commit", icons::COMMIT_WINDOW, "Commit", Left::Commit, cx))
             .child(div().flex_none().w(px(24.)).h(px(1.)).bg(rgb(look::LINE)))
             .child(div().flex_1())
             .child(self.toggle("toggle-debug", icons::DEBUG_WINDOW, "Debug", Panel::Debug, cx))
             .child(self.toggle("toggle-output", icons::BUILD, "Output", Panel::Output, cx))
             .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems", Panel::Problems, cx))
+            .child(self.toggle("toggle-git", icons::GIT_WINDOW, "Git (Alt+9)", Panel::Git, cx))
     }
 
     pub(super) fn render_right_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -317,6 +315,25 @@ impl Workspace {
         div().flex_none().relative().child(bell).children(dot)
     }
 
+    fn toggle_left(
+        &self,
+        id: &'static str,
+        icon: Glyph,
+        tooltip: &'static str,
+        left: Left,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shown = self.left == Some(left);
+        strip_button(id, icon, tooltip, shown).on_click(cx.listener(move |this, _, window, cx| {
+            match (shown, left) {
+                (true, _) => this.left = None,
+                (false, Left::Commit) => this.show_commit(&ShowCommit, window, cx),
+                (false, left) => this.left = Some(left),
+            }
+            cx.notify();
+        }))
+    }
+
     fn toggle(
         &self,
         id: &'static str,
@@ -331,6 +348,9 @@ impl Workspace {
             .when(shown, |button| button.bg(rgb(look::CHOSEN)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.panel = if shown { None } else { Some(panel) };
+                if this.panel == Some(Panel::Git) {
+                    this.read_log(cx);
+                }
                 cx.notify();
             }));
         let dot = live.then(|| {
