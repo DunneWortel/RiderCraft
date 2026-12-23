@@ -1,50 +1,143 @@
-# RiderCraft
+<p align="center">
+  <img src="assets/app-icon/ridercraft.png" width="128" height="128" alt="RiderCraft icon: an engraved horse in a bridle on a purple tile">
+</p>
 
-A native .NET IDE written in Rust with [gpui](https://www.gpui.rs), rendered with Vulkan.
+<h1 align="center">RiderCraft</h1>
 
-Early work in progress. It opens `.sln`, `.slnx` and project files, edits C#, and
-builds, runs and tests through the `dotnet` command line, and debugs with breakpoints.
+<p align="center">
+  <b>A native .NET IDE, written in Rust and drawn with Vulkan.</b>
+</p>
 
-## Build
+<p align="center">
+  Open a solution, edit C# with completion and live errors, build, test, debug and commit,
+  in one native window. It is built on <a href="https://www.gpui.rs">gpui</a>, has its own
+  .NET debugger, and is made to feel familiar if you know JetBrains Rider.
+</p>
 
-Needs a Rust toolchain, the .NET SDK, and a graphics driver with Vulkan support.
+<p align="center">
+  <img alt="Status: early work in progress" src="https://img.shields.io/badge/status-early%20work%20in%20progress-7a14c8?style=flat-square">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b83a24?style=flat-square&logo=rust&logoColor=white">
+  <img alt="Drawn with Vulkan" src="https://img.shields.io/badge/drawn%20with-Vulkan-a41e22?style=flat-square&logo=vulkan&logoColor=white">
+  <img alt="Runs on Windows; Linux in progress" src="https://img.shields.io/badge/runs%20on-Windows%20%C2%B7%20Linux%20(in%20progress)-555555?style=flat-square">
+</p>
 
+<br>
+
+<p align="center">
+  <img src="docs/images/debugger.png" alt="RiderCraft stopped at a breakpoint in Cart.cs: changed files and the commit message on the left, C# code with the values of name and price beside it in the middle, and the calls and variables of the program below" width="100%">
+  <br><sub><b>Stopped at a breakpoint</b>: changed files, code with live values, calls and variables</sub>
+</p>
+
+> [!NOTE]
+> RiderCraft is an independent project. It is not made or endorsed by JetBrains.
+
+<p align="center">
+  <a href="#a-look-around">A look around</a> ·
+  <a href="#why-ridercraft">Why RiderCraft</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#using-it">Using it</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#status">Status</a> ·
+  <a href="#license-and-credits">License and credits</a>
+</p>
+
+## A look around
+
+<table>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/images/differences.png" alt="The last commit and the current version of Cart.cs side by side, with added, removed and changed lines coloured" width="100%">
+  <p align="center"><sub><b>Differences</b>: the last commit beside your version</sub></p>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/images/log.png" alt="The Git panel with branches and tags on the left and the graph of commits in the middle" width="100%">
+  <p align="center"><sub><b>The log</b>: branches, tags and the graph of commits</sub></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/images/branches.png" alt="The branch menu in the title bar, with update, commit, push and fetch above the local and remote branches and tags" width="100%">
+  <p align="center"><sub><b>Branches</b>: update, commit, push and switch from the title bar</sub></p>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/images/settings.png" alt="The settings dialog with its search field, the list of pages and the Appearance page" width="100%">
+  <p align="center"><sub><b>Settings</b>: with search</sub></p>
+</td>
+</tr>
+</table>
+
+## Why RiderCraft
+
+- **Familiar.** The layout, colours, fonts and text sizes follow Rider and are compared with it side
+  by side. Many shortcuts are the ones you know.
+- **Native.** One Rust program draws the whole window through Vulkan. There is no browser and no
+  Java underneath.
+- **Real C#.** Completion, live errors, fixes, refactorings, rename and find usages come from
+  Microsoft's Roslyn language server.
+- **Its own debugger.** Written in Rust on .NET's debugging interface: breakpoints with conditions,
+  changing code while it runs, parallel stacks, memory, modules and tasks.
+- **Git built in.** Commit, branch, merge, rebase, push, read the log and take back single changes
+  from the edge of the editor.
+- **Honest about gaps.** [docs/parity.md](docs/parity.md) compares it with Rider job by job, and says
+  how each part was checked.
+
+## Quick start
+
+You need a recent stable Rust toolchain, the .NET SDK, git, and a graphics driver with Vulkan support.
+
+```sh
+git clone https://github.com/DunneWortel/RiderCraft
+cd RiderCraft
+
+cargo build --release --workspace              # the IDE and its debugger
+cargo run --release -- path/to/App.sln         # open a solution
 ```
-cargo run -- path/to/App.sln
-```
 
-Completion, hover, go to definition (F12) and live errors in C# come from Microsoft's
-[Roslyn language server](https://www.nuget.org/packages/roslyn-language-server). It is downloaded
-with `dotnet tool install` the first time a solution opens; set `RIDERCRAFT_CSHARP_SERVER` to use
-your own copy.
+There are no ready-made downloads yet. Two parts from Microsoft are fetched when they are first needed:
 
-The debugger is part of RiderCraft: the crate in `debugger/` drives .NET's own debugging interface,
-ICorDebug, and runs in a process of its own. It needs Microsoft's library
-[dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim) to find a program's runtime,
-which is downloaded from NuGet, and checked against a known hash, the first time you debug; set
-`RIDERCRAFT_DBGSHIM` to use your own copy.
+| Part | When | Use your own copy |
+| --- | --- | --- |
+| [Roslyn language server](https://www.nuget.org/packages/roslyn-language-server), through `dotnet tool install` | A solution opens | `RIDERCRAFT_CSHARP_SERVER` |
+| [dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim), checked against a known hash | You debug | `RIDERCRAFT_DBGSHIM` |
+
+## Using it
+
+### Debugging
 
 Click beside a line number for a breakpoint, or right-click there to give it a condition or a
 hit count, to have it print something instead of stopping, to let it wait until another breakpoint
 was hit, or to remove it after its first stop. While the program is stopped, hover over code for its
 value; double-click a value in the Debug panel to change it. The panel also shows the stacks of all
-threads together, memory (the objects on the heap by class, what was added since the last look, and each object), bytes (by address or C#; double-click one to change it), modules and tasks.
+threads together, memory (the objects on the heap by class, what was added since the last look, and
+each object), bytes (by address or C#; double-click one to change it), modules and tasks.
 
 Right-click a module to load its symbols. If they are not beside it, RiderCraft downloads them from
 Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks can be listed or drawn
 as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
 Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
 
+Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
+that RiderCraft attached to lets it run on.
+
+### Version control
+
 Version control is git, through the `git` command. The button with the branch in the title bar has
 the branches and what can be done with them; the Commit panel stands where the explorer is. Coloured
 marks beside the line numbers show what changed since the last commit; click one to see what was
 there, or to take it back.
 
+### Files
+
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
 
-Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
-that RiderCraft attached to lets it run on.
+Undo takes a rename back only in open files, and nothing warns about a new name that is already taken.
+
+## Shortcuts
+
+<details>
+<summary><b>All of them</b></summary>
+<br>
 
 | Shortcut | |
 | --- | --- |
@@ -74,28 +167,42 @@ that RiderCraft attached to lets it run on.
 | F7, Shift+F7 | Next and previous change in the differences |
 | Ctrl+Alt+S | Settings |
 
-The right-click menu has the last three too. Undo takes a rename back only in open files, and
-nothing warns about a new name that is already taken.
+</details>
 
-`cargo test` opens no windows. `cargo test -- --include-ignored` also tests against the real
-language server and debugger, which have to be installed.
+## Status
 
-`cargo run --example gpu` opens a small window that shows which GPU and driver are in use.
+RiderCraft is early work in progress. The terminal, NuGet, plugins and rebinding of keys are missing, and
+so are parts of git such as stash and blame.
 
 | Platform | State |
 | --- | --- |
 | Windows | Main development platform |
-| Linux | Vulkan; being brought up |
+| Linux | Opens and loads solutions on Arch; C# support and the debugger are not checked there yet |
 | macOS | Not supported yet |
 
-[docs/parity.md](docs/parity.md) compares it with Rider, job by job.
+### Working on it
 
-Vulkan on Windows comes from patched gpui crates: see [vendor/README.md](vendor/README.md).
+```sh
+cargo test --workspace             # opens no windows
+cargo test -- --include-ignored    # also the real language server and debugger, which have to be installed
+cargo run --example gpu            # shows which GPU and driver are in use
+```
 
-## Credits
+| Folder | |
+| --- | --- |
+| `src/` | The IDE |
+| `debugger/` | The .NET debugger, a program of its own on ICorDebug |
+| `vendor/` | Patched gpui crates, for Vulkan on Windows and the look of text: [vendor/README.md](vendor/README.md) |
+| `scripts/` | Tools that drive the window and compare pictures of it with Rider |
+
+## License and credits
+
+No licence has been chosen for RiderCraft's own code yet.
 
 The icons in `assets/icons/expui` come from
 [IntelliJ IDEA Community Edition](https://github.com/JetBrains/intellij-community), copyright JetBrains
 s.r.o. and contributors, under the [Apache License 2.0](assets/icons/expui/LICENSE); files that were
 changed say so. The other icons are RiderCraft's own. The fonts are described in
-[assets/fonts/README.md](assets/fonts/README.md). RiderCraft is not made or endorsed by JetBrains.
+[assets/fonts/README.md](assets/fonts/README.md).
+
+JetBrains, Rider and IntelliJ IDEA are trademarks of JetBrains s.r.o.
