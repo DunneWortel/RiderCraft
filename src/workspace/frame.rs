@@ -1,7 +1,10 @@
 //! What surrounds the panels: the title bar, the strips at the sides and the status bar.
 
 use super::*;
-use crate::icons::{self, Glyph};
+use crate::{
+    icons::{self, Glyph},
+    look::Shade,
+};
 
 /// How wide the strips with buttons are, and the space between panels.
 pub(super) const STRIP: f32 = 41.;
@@ -11,17 +14,17 @@ const BAR: f32 = 43.;
 const DARK: f32 = 295.;
 
 /// The tint behind everything, from the left edge on.
-const GLOW: [(f32, u32); 10] = [
-    (0., 0x26282c),
-    (40., 0x29312e),
-    (115., 0x2f4233),
-    (180., 0x344f37),
-    (250., 0x334a35),
-    (340., 0x314434),
-    (450., 0x2e3d32),
-    (600., 0x2a332f),
-    (780., 0x26282c),
-    (781., 0x26282c),
+const GLOW: [(f32, Shade); 10] = [
+    (0., Shade(0x26282c, 0xe9eaee)),
+    (40., Shade(0x29312e, 0xe0e8e5)),
+    (115., Shade(0x2f4233, 0xd0e3d5)),
+    (180., Shade(0x344f37, 0xc3e0c8)),
+    (250., Shade(0x334a35, 0xc8e1cd)),
+    (340., Shade(0x314434, 0xcee3d3)),
+    (450., Shade(0x2e3d32, 0xd5e5da)),
+    (600., Shade(0x2a332f, 0xdee7e3)),
+    (780., Shade(0x26282c, 0xe9eaee)),
+    (781., Shade(0x26282c, 0xe9eaee)),
 ];
 
 pub(super) fn glow() -> impl IntoElement {
@@ -29,12 +32,12 @@ pub(super) fn glow() -> impl IntoElement {
         let [(from, left), (to, right)] = [ends[0], ends[1]];
         let fade = linear_gradient(
             90.,
-            linear_color_stop(rgb(left), 0.),
-            linear_color_stop(rgb(right), 1.),
+            linear_color_stop(left.rgb(), 0.),
+            linear_color_stop(right.rgb(), 1.),
         );
         div().absolute().top_0().left(px(from)).w(px(to - from)).h(px(DARK)).bg(fade)
     });
-    let frame = Hsla::from(rgb(look::FRAME));
+    let frame = Hsla::from(look::FRAME.rgb());
     let fade = linear_gradient(
         180.,
         linear_color_stop(frame.opacity(0.1), 0.),
@@ -52,18 +55,16 @@ pub(super) fn tool(
     tooltip: impl Into<SharedString>,
     ready: bool,
 ) -> Button {
-    Button::new(id)
-        .ghost()
-        .size(px(size))
-        .p_0()
-        .rounded(px(6.))
-        .disabled(!ready)
-        .tooltip(tooltip)
-        .child(icon.into_element().when(!ready, |icon| icon.opacity(0.35)))
+    let icon = icon.into_element().when(!ready, |icon| icon.opacity(0.35));
+    square(id, size, tooltip).disabled(!ready).child(icon)
+}
+
+fn square(id: impl Into<ElementId>, size: f32, tooltip: impl Into<SharedString>) -> Button {
+    Button::new(id).ghost().size(px(size)).p_0().rounded(px(6.)).tooltip(tooltip)
 }
 
 /// A filled button of the title bar, there while something runs.
-fn filled(id: &'static str, icon: Glyph, color: u32, tooltip: &'static str) -> Stateful<Div> {
+fn filled(id: &'static str, icon: Glyph, color: Shade, tooltip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -73,7 +74,7 @@ fn filled(id: &'static str, icon: Glyph, color: u32, tooltip: &'static str) -> S
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .bg(rgb(color))
+        .bg(color.rgb())
         .hover(|button| button.opacity(0.85))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx))
@@ -81,7 +82,7 @@ fn filled(id: &'static str, icon: Glyph, color: u32, tooltip: &'static str) -> S
 }
 
 pub(super) fn line(height: f32) -> Div {
-    div().flex_none().w(px(1.)).h(px(height)).bg(rgb(look::LINE))
+    div().flex_none().w(px(1.)).h(px(height)).bg(look::LINE.rgb())
 }
 
 /// Up to two letters that stand for a solution.
@@ -325,7 +326,7 @@ impl Workspace {
                 self.toggle_left("toggle-explorer", icons::SOLUTION_WINDOW, "Solution", Left::Explorer, cx),
             )
             .child(self.toggle_left("toggle-commit", icons::COMMIT_WINDOW, "Commit", Left::Commit, cx))
-            .child(div().flex_none().w(px(24.)).h(px(1.)).bg(rgb(look::LINE)))
+            .child(div().flex_none().w(px(24.)).h(px(1.)).bg(look::LINE.rgb()))
             .child(div().flex_1())
             .child(self.toggle("toggle-debug", icons::DEBUG_WINDOW, "Debug", Panel::Debug, cx))
             .child(self.toggle("toggle-run", icons::RUN_WINDOW, "Run", Panel::Run, cx))
@@ -356,7 +357,7 @@ impl Workspace {
         let bell = strip_button("toggle-notices", icons::NOTICES_WINDOW, "Notifications", shown)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_notices(cx)));
         let dot = self.notices.unread.then(|| {
-            div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(rgb(look::CHOSEN))
+            div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(look::CHOSEN.rgb())
         });
         div().flex_none().relative().child(bell).children(dot)
     }
@@ -394,8 +395,11 @@ impl Workspace {
             Panel::Run => self.running.as_ref().is_some_and(|running| running.live),
             _ => false,
         };
-        let button = strip_button(id, icon, tooltip, shown)
-            .when(shown, |button| button.bg(rgb(look::CHOSEN)))
+        let button = match shown {
+            true => square(id, 30., tooltip).selected(true).bg(look::CHOSEN.rgb()).child(icon.tinted(look::ON.rgb())),
+            false => strip_button(id, icon, tooltip, false),
+        };
+        let button = button
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.panel = if shown { None } else { Some(panel) };
                 if this.panel == Some(Panel::Terminal) {
@@ -410,7 +414,7 @@ impl Workspace {
                 cx.notify();
             }));
         let dot = live.then(|| {
-            div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(rgb(look::LIVE))
+            div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(look::LIVE.rgb())
         });
         div().flex_none().relative().child(button).children(dot)
     }
@@ -453,7 +457,7 @@ impl Workspace {
             .pl(px(14.))
             .pr(px(48.))
             .text_sm()
-            .text_color(rgb(look::STATUS))
+            .text_color(look::STATUS.rgb())
             .whitespace_nowrap()
             .children(Settings::of(cx).breadcrumb.then(|| self.render_breadcrumb(cx)))
             .child(div().flex_1().min_w_0().flex().justify_end().child(div().truncate().child(self.status.clone())))
@@ -508,7 +512,7 @@ fn strip() -> Div {
 }
 
 fn strip_button(id: &'static str, icon: Glyph, tooltip: &'static str, shown: bool) -> Button {
-    tool(id, icon, 30., tooltip, true).selected(shown).when(shown, |button| button.bg(rgb(look::PRESSED)))
+    tool(id, icon, 30., tooltip, true).selected(shown).when(shown, |button| button.bg(look::PRESSED.rgb()))
 }
 
 /// Minimize, maximize and close, where the system does not draw them.
@@ -527,7 +531,7 @@ fn controls(window: &Window, cx: &mut Context<Workspace>) -> Option<impl IntoEle
         ("close", icons::CLOSE_WINDOW, WindowControlArea::Close),
     ];
     Some(div().flex_none().h_full().flex().children(buttons.map(|(id, icon, area)| {
-        let hover = if id == "close" { rgb(0xc42b1c) } else { rgba(0xffffff18) };
+        let hover = if id == "close" { rgb(0xc42b1c) } else { Shade(0xffffff18, 0x00000012).rgba() };
         div()
             .id(id)
             .w(px(47.))

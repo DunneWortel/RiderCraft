@@ -300,8 +300,8 @@ pub(super) fn value_line(id: usize, row: &Row, cx: &App) -> Stateful<Div> {
     let arrow = if row.open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
     let color = match variable.value.chars().next() {
         _ if row.failed => theme.danger,
-        Some('"' | '\'') => rgb(look::STRING).into(),
-        Some('0'..='9' | '-') => rgb(look::NUMBER).into(),
+        Some('"' | '\'') => look::STRING.rgb().into(),
+        Some('0'..='9' | '-') => look::NUMBER.rgb().into(),
         _ => theme.foreground,
     };
     // One line each, and no longer than anyone reads.
@@ -326,7 +326,7 @@ pub(super) fn value_line(id: usize, row: &Row, cx: &App) -> Stateful<Div> {
                 .when(variable.holds(), |slot| slot.child(arrow)),
         )
         .when(row.watch.is_some(), |line| line.child(icons::WATCHED))
-        .child(div().flex_none().text_color(rgb(look::NAME)).child(variable.name.clone()))
+        .child(div().flex_none().text_color(look::NAME.rgb()).child(variable.name.clone()))
         .child(div().flex_none().text_color(quiet).child("="))
         .when(!variable.kind.is_empty() && !variable.value.starts_with('{'), |line| {
             let kind = format!("{{{}}}", variable.short_kind());
@@ -1386,7 +1386,7 @@ impl Workspace {
                     let run = TextRun {
                         len: text.len(),
                         font: font.clone(),
-                        color: rgb(look::BESIDE).into(),
+                        color: look::BESIDE.rgb().into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -1514,7 +1514,7 @@ impl Workspace {
             .pl(px(11.))
             .pr(px(12.))
             .border_b_1()
-            .border_color(rgb(look::FRAME))
+            .border_color(look::FRAME.rgb())
             .child(
                 frame::tool("restart", icons::RESTART_DEBUG, 24., "Debug again", restarts)
                     .on_click(cx.listener(|this, _, w, cx| this.debug_again(w, cx))),

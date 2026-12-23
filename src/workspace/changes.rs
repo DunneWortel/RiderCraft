@@ -204,7 +204,7 @@ impl Workspace {
                 .px(px(10.))
                 .py(px(4.))
                 .border_t_1()
-                .border_color(rgb(look::EDGE))
+                .border_color(look::EDGE.rgb())
                 .whitespace_nowrap()
                 .children(rows.collect::<Vec<_>>())
         });
@@ -215,9 +215,9 @@ impl Workspace {
             .flex_col()
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(rgb(look::FRAME))
+            .bg(look::POPUP.rgb())
             .border_1()
-            .border_color(rgb(look::EDGE))
+            .border_color(look::EDGE.rgb())
             .shadow_lg()
             .text_color(cx.theme().foreground)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

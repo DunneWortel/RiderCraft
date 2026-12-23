@@ -377,6 +377,7 @@ pub struct Workspace {
     /// The last question about usages, a rename or formatting.
     _code: gpui_kit::Task<()>,
     _activation: Subscription,
+    _appearance: Subscription,
 }
 
 impl Workspace {
@@ -436,6 +437,7 @@ impl Workspace {
             _server: gpui_kit::Task::ready(()),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
+            _appearance: cx.observe_window_appearance(window, |this, window, cx| this.repaint(window, cx)),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh(window, cx);
@@ -1559,7 +1561,7 @@ impl Workspace {
                 .id(id)
                 .px(px(8.))
                 .cursor_pointer()
-                .hover(|tab| tab.bg(rgb(look::FRAME)))
+                .hover(|tab| tab.bg(look::FRAME.rgb()))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.panel = Some(panel);
@@ -1767,7 +1769,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .text_color(cx.theme().foreground)
-            .bg(rgb(look::FRAME))
+            .bg(look::FRAME.rgb())
             .children(Settings::of(cx).tint.then(frame::glow))
             .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::edit_configurations))
@@ -1875,7 +1877,7 @@ fn corners() -> Div {
         .right(px(-CORNER))
         .h(px(5. * CORNER))
         .rounded_b(px(2. * CORNER))
-        .border_color(rgb(look::FRAME))
+        .border_color(look::FRAME.rgb())
         .border_l(px(CORNER))
         .border_r(px(CORNER))
         .border_b(px(CORNER))
@@ -2010,7 +2012,7 @@ fn header() -> Div {
         .flex()
         .items_center()
         .border_b_1()
-        .border_color(rgb(look::FRAME))
+        .border_color(look::FRAME.rgb())
 }
 
 /// A boxed tab in a header.
@@ -2025,14 +2027,14 @@ fn chosen_tab(on: bool) -> Div {
         .border_color(transparent_black())
         .text_sm()
         .whitespace_nowrap()
-        .when(on, |tab| tab.bg(rgb(look::FRAME)).border_color(rgb(look::EDGE)))
+        .when(on, |tab| tab.bg(look::FRAME.rgb()).border_color(look::EDGE.rgb()))
 }
 
 /// Colors a tab that is on, stronger if what it shows is what keys go to.
 fn lit<E: Styled>(tab: E, focused: bool) -> E {
     match focused {
-        true => tab.bg(rgb(look::TAB)).border_color(rgb(look::TAB_EDGE)),
-        false => tab.bg(rgb(look::FRAME)).border_color(rgb(look::EDGE)),
+        true => tab.bg(look::TAB.rgb()).border_color(look::TAB_EDGE.rgb()),
+        false => tab.bg(look::FRAME.rgb()).border_color(look::EDGE.rgb()),
     }
 }
 

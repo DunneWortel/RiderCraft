@@ -69,14 +69,15 @@ impl Vcs {
 
 /// The color of a file's name, by what was done to it.
 pub(super) fn color(kind: Kind) -> Rgba {
-    rgb(match kind {
+    let shade = match kind {
         Kind::Modified => look::MODIFIED,
         Kind::Renamed => look::MODIFIED,
         Kind::Added => look::ADDED,
         Kind::Deleted => look::DELETED,
         Kind::Conflict => look::CONFLICT,
         Kind::Unversioned => look::UNVERSIONED,
-    })
+    };
+    shade.rgb()
 }
 
 pub(super) fn icon(place: Place, current: bool) -> icons::Glyph {
@@ -550,9 +551,9 @@ impl Workspace {
         let popup = || {
             div()
                 .rounded(px(8.))
-                .bg(rgb(look::FRAME))
+                .bg(look::POPUP.rgb())
                 .border_1()
-                .border_color(rgb(look::EDGE))
+                .border_color(look::EDGE.rgb())
                 .shadow_lg()
                 .text_sm()
                 .text_color(cx.theme().foreground)
@@ -569,11 +570,11 @@ impl Workspace {
                 .gap(px(8.))
                 .rounded(px(5.))
                 .cursor_default()
-                .hover(|row| row.bg(rgb(look::TAB)))
+                .hover(|row| row.bg(look::TAB.rgb()))
                 .children(icon)
                 .child(div().flex_1().min_w_0().truncate().child(text))
         };
-        let separator = || div().flex_none().my(px(5.)).mx(px(12.)).h(px(1.)).bg(rgb(look::EDGE));
+        let separator = || div().flex_none().my(px(5.)).mx(px(12.)).h(px(1.)).bg(look::EDGE.rgb());
 
         type Do = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
         let actions: [(&str, icons::Glyph, &str, Do); 5] = [
@@ -612,7 +613,7 @@ impl Workspace {
                 list.push(
                     row(branch.full().into(), Some(icon), branch.name.clone().into())
                         .when(branch.current, |row| row.font_weight(FontWeight::SEMIBOLD))
-                        .when(chosen, |row| row.bg(rgb(look::TAB)))
+                        .when(chosen, |row| row.bg(look::TAB.rgb()))
                         .children((branch.ahead > 0).then_some(icons::OUTGOING))
                         .children((branch.behind > 0).then_some(icons::INCOMING))
                         .children(to)
@@ -639,7 +640,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(
-                div().flex_none().px(px(6.)).pb(px(4.)).border_b_1().border_color(rgb(look::EDGE)).child(
+                div().flex_none().px(px(6.)).pb(px(4.)).border_b_1().border_color(look::EDGE.rgb()).child(
                     Input::new(&self.vcs.filter).appearance(false).prefix(icons::SEARCH),
                 ),
             )

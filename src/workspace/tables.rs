@@ -136,7 +136,7 @@ pub(super) fn status_icon(status: &str) -> icons::Glyph {
 /// A cell of a column, which may have no width of its own.
 fn column(width: f32) -> Div {
     let column = if width < 0. { div().flex_1().flex_grow(-width).min_w_0() } else { div().flex_none().w(px(width)) };
-    column.overflow_hidden().h_full().px(px(8.)).border_r_1().border_color(rgb(look::FRAME))
+    column.overflow_hidden().h_full().px(px(8.)).border_r_1().border_color(look::FRAME.rgb())
 }
 
 /// A row of columns.
@@ -150,7 +150,7 @@ fn entry(height: f32) -> Div {
         .whitespace_nowrap()
         .overflow_hidden()
         .border_b_1()
-        .border_color(rgb(look::FRAME))
+        .border_color(look::FRAME.rgb())
 }
 
 impl Workspace {
@@ -340,7 +340,7 @@ fn table(
             .items_center()
             .gap(px(4.))
             .cursor_pointer()
-            .hover(|cell| cell.bg(rgb(look::FRAME)))
+            .hover(|cell| cell.bg(look::FRAME.rgb()))
             .child(div().min_w_0().truncate().child(*name))
             .when(sort.by == i, |cell| cell.child(arrow))
             .on_click(cx.listener(move |this, _, _, cx| {

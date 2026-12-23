@@ -154,7 +154,7 @@ impl Workspace {
             let act = act.clone();
             div()
                 .id(("notice-action", id * 8 + ix))
-                .text_color(rgb(look::LINK))
+                .text_color(look::LINK.rgb())
                 .cursor_pointer()
                 .hover(|link| link.underline())
                 .child(*label)
@@ -204,9 +204,9 @@ impl Workspace {
                     .occlude()
                     .w(px(360.))
                     .rounded(px(8.))
-                    .bg(rgb(look::FRAME))
+                    .bg(look::POPUP.rgb())
                     .border_1()
-                    .border_color(rgb(look::EDGE))
+                    .border_color(look::EDGE.rgb())
                     .shadow_lg()
                     .on_hover(cx.listener(move |this, on: &bool, _, _| {
                         if *on {

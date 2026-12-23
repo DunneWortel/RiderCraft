@@ -221,7 +221,7 @@ impl Workspace {
                 .cursor_pointer()
                 .map(|tab| match shown {
                     true => lit(tab, !self.typing),
-                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                    false => tab.hover(|tab| tab.bg(look::FRAME.rgb())),
                 })
                 .child(div().pt(px(1.)).child(shell.name.clone()))
                 .child(
@@ -417,7 +417,7 @@ impl Workspace {
             .pl(px(11.))
             .pr(px(12.))
             .border_b_1()
-            .border_color(rgb(look::FRAME))
+            .border_color(look::FRAME.rgb())
             .child(
                 frame::tool("run-again", icons::RERUN, 24., "Run again (Ctrl+F5)", ready)
                     .on_click(cx.listener(|this, _, w, cx| this.run_again(w, cx))),

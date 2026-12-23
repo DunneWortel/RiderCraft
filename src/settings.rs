@@ -44,6 +44,17 @@ pub enum Appears {
     Nowhere,
 }
 
+/// Dark or light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    #[default]
+    Dark,
+    Light,
+    /// As the system has it.
+    System,
+}
+
 /// How commits of others are brought into a branch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +68,7 @@ pub enum Update {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: Look,
     /// The colour behind the title bar.
     pub tint: bool,
     /// Where the open file is, in the status bar.
@@ -95,6 +107,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: Look::Dark,
             tint: true,
             breadcrumb: true,
             reopen: true,

@@ -1,87 +1,122 @@
-//! Rider's dark colors, as measured from its window, set over gpui-kit's theme.
+//! Rider's colors, set over gpui-kit's theme: the dark ones as measured from its window, the light
+//! ones as its themes have them.
+
+use std::cell::Cell;
 
 use gpui_kit::base::{ScrollbarStyles, ScrollbarThumbStyle};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, scroll::ScrollbarMode};
 use gpui_kit::*;
 
-use crate::settings::Settings;
+use crate::settings::{Look, Settings};
+
+thread_local! {
+    /// Everything is drawn from one thread.
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn is_light() -> bool {
+    LIGHT.get()
+}
+
+/// A color in the dark theme and in the light one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shade(pub u32, pub u32);
+
+impl Shade {
+    fn now(self) -> u32 {
+        if is_light() { self.1 } else { self.0 }
+    }
+
+    pub fn rgb(self) -> Rgba {
+        rgb(self.now())
+    }
+
+    /// Of a color with its opacity as the last byte.
+    pub fn rgba(self) -> Rgba {
+        rgba(self.now())
+    }
+}
 
 /// Behind and between the panels, and the lines on them.
-pub const FRAME: u32 = 0x26282c;
+pub const FRAME: Shade = Shade(0x26282c, 0xe9eaee);
+/// Behind popups.
+pub const POPUP: Shade = Shade(0x26282c, 0xffffff);
 /// Around tabs that are on, and popups.
-pub const EDGE: u32 = 0x3f4248;
+pub const EDGE: Shade = Shade(0x3f4248, 0xd1d3d9);
 /// What is chosen in a row of plain tabs, or among boxes.
-pub const CHOSEN: u32 = 0x3574f0;
+pub const CHOSEN: Shade = Shade(0x3574f0, 0x3574f0);
+/// What is drawn on it.
+pub const ON: Shade = Shade(0xc3c5cb, 0xffffff);
 /// The open file's tab, and its edge.
-pub const TAB: u32 = 0x233558;
-pub const TAB_EDGE: u32 = 0x2e4d89;
+pub const TAB: Shade = Shade(0x233558, 0xe3ebfe);
+pub const TAB_EDGE: Shade = Shade(0x2e4d89, 0xa7c5ff);
 /// The text of the status bar.
-pub const STATUS: u32 = 0x9d9fa1;
+pub const STATUS: Shade = Shade(0x9d9fa1, 0x5f6269);
 /// Thin lines between buttons.
-pub const LINE: u32 = 0x434547;
+pub const LINE: Shade = Shade(0x434547, 0xccced3);
 /// Filled buttons: to start again, and to stop. The dot of what is running.
-pub const GO: u32 = 0x338555;
-pub const HALT: u32 = 0xc54e58;
-pub const LIVE: u32 = 0x5fb865;
+pub const GO: Shade = Shade(0x338555, 0x338555);
+pub const HALT: Shade = Shade(0xc54e58, 0xc54e58);
+pub const LIVE: Shade = Shade(0x5fb865, 0x4e9d6c);
 /// Breakpoints and their lines, and the lines where the program stands: in the
 /// innermost call, and in its callers.
-pub const STOP: u32 = 0xdb5c5c;
-pub const STOP_LINE: u32 = 0x4a2421;
-pub const AT: u32 = 0xf2c55c;
-pub const AT_LINE: u32 = 0x6b4c1b;
-pub const CALLER_LINE: u32 = 0x2b3a4f;
+pub const STOP: Shade = Shade(0xdb5c5c, 0xdb3b4b);
+pub const STOP_LINE: Shade = Shade(0x4a2421, 0xfae6e6);
+pub const AT: Shade = Shade(0xf2c55c, 0xffaf0f);
+pub const AT_LINE: Shade = Shade(0x6b4c1b, 0xffe8a8);
+pub const CALLER_LINE: Shade = Shade(0x2b3a4f, 0xd4e2ff);
 /// What stands beside code: boxes with the names of parameters and with types,
 /// how often members are used, and lines that show the blocks.
-pub const CHIP: u32 = 0x2b2c2d;
-pub const ASIDE: u32 = 0x84888f;
-pub const ASIDE_ICON: u32 = 0x6f757b;
-pub const CHIP_TEXT: u32 = 0x75787d;
+pub const CHIP: Shade = Shade(0x2b2c2d, 0xebecf0);
+pub const ASIDE: Shade = Shade(0x84888f, 0x73767c);
+pub const ASIDE_ICON: Shade = Shade(0x6f757b, 0x9fa2a8);
+pub const CHIP_TEXT: Shade = Shade(0x75787d, 0x7a7e85);
 /// The part of a scrollbar that moves.
 /// Lets what is below it through.
-const THUMB: u32 = 0x58576172;
-const THUMB_HELD: u32 = 0x8a8b9472;
-pub const CARET_MARK: u32 = 0x2e436e;
+const THUMB: Shade = Shade(0x58576172, 0x73767c50);
+const THUMB_HELD: Shade = Shade(0x8a8b9472, 0x5f626980);
+pub const CARET_MARK: Shade = Shade(0x2e436e, 0xa7c5ff);
 /// The number of the line with the cursor.
-pub const ACTIVE_NUMBER: u32 = 0x808080;
-pub const GUIDE: u32 = 0x404040;
+pub const ACTIVE_NUMBER: Shade = Shade(0x808080, 0x767a8a);
+pub const GUIDE: Shade = Shade(0x404040, 0xebecf0);
 /// Problems next to the scrollbar.
-pub const ERROR: u32 = 0xdb5c5c;
+pub const ERROR: Shade = Shade(0xdb5c5c, 0xdb3b4b);
 /// Text that does something when it is clicked.
-pub const LINK: u32 = 0x6b9bfa;
+pub const LINK: Shade = Shade(0x6b9bfa, 0x2f5eb9);
 /// Names of files, by what was done to them since the last commit.
-pub const MODIFIED: u32 = 0x6897bb;
-pub const ADDED: u32 = 0x629755;
-pub const DELETED: u32 = 0x6c6c6c;
-pub const CONFLICT: u32 = 0xd1675a;
-pub const UNVERSIONED: u32 = 0xd1675a;
+pub const MODIFIED: Shade = Shade(0x6897bb, 0x0033b3);
+pub const ADDED: Shade = Shade(0x629755, 0x067d17);
+pub const DELETED: Shade = Shade(0x6c6c6c, 0x6c707e);
+pub const CONFLICT: Shade = Shade(0xd1675a, 0xde1b2e);
+pub const UNVERSIONED: Shade = Shade(0xd1675a, 0xb23247);
 /// Marks beside the code, for the same.
-pub const MARK_MODIFIED: u32 = 0x293a5f;
-pub const MARK_ADDED: u32 = 0x2c4722;
-pub const MARK_DELETED: u32 = 0xbf3428;
-pub const WARNING: u32 = 0xd9b72b;
+pub const MARK_MODIFIED: Shade = Shade(0x293a5f, 0x88adf7);
+pub const MARK_ADDED: Shade = Shade(0x2c4722, 0x7fc784);
+pub const MARK_DELETED: Shade = Shade(0xbf3428, 0x767a8a);
+pub const WARNING: Shade = Shade(0xd9b72b, 0xe0a100);
 /// On breakpoints that the debugger found code for.
-pub const CHECK: u32 = 0xdfe1e5;
+pub const CHECK: Shade = Shade(0xdfe1e5, 0xffffff);
 /// Values shown behind the code.
-pub const BESIDE: u32 = 0x787878;
+pub const BESIDE: Shade = Shade(0x787878, 0x8c8c8c);
 /// Names that nothing uses.
-pub const UNUSED: u32 = 0x787878;
+pub const UNUSED: Shade = Shade(0x787878, 0x8c8c8c);
 /// Around a field that is typed in.
-pub const FOCUS: u32 = 0x3871e1;
+pub const FOCUS: Shade = Shade(0x3871e1, 0x3871e1);
 /// Values: their names, and text and numbers as in code.
-pub const NAME: u32 = 0xe0956a;
-pub const STRING: u32 = 0xc9a26d;
-pub const NUMBER: u32 = 0xed94c0;
+pub const NAME: Shade = Shade(0xe0956a, 0x7d3c3c);
+pub const STRING: Shade = Shade(0xc9a26d, 0x8c6c41);
+pub const NUMBER: Shade = Shade(0xed94c0, 0xab2f6b);
 /// Methods that are not the user's own.
-pub const OUTSIDE: u32 = 0x9876aa;
-pub const RUNS: u32 = 0x57965c;
-pub const PANEL: u32 = 0x191a1c;
+pub const OUTSIDE: Shade = Shade(0x9876aa, 0x6b2fba);
+pub const RUNS: Shade = Shade(0x57965c, 0x338555);
+pub const PANEL: Shade = Shade(0x191a1c, 0xffffff);
 /// 0x202424 on a panel, and lets the colors of other lines through.
-pub const CURRENT_LINE: u32 = 0x90c4a40f;
-pub const SELECTED: u32 = 0x33353b;
-pub const PRESSED: u32 = 0x494b4e;
-const TEXT: u32 = 0xd1d3d9;
-const QUIET: u32 = 0x73767c;
-const ACCENT: u32 = 0x3c5d9f;
+pub const CURRENT_LINE: Shade = Shade(0x90c4a40f, 0x3574f00d);
+pub const SELECTED: Shade = Shade(0x33353b, 0xdcdee3);
+pub const PRESSED: Shade = Shade(0x494b4e, 0xccced3);
+const TEXT: Shade = Shade(0xd1d3d9, 0x000000);
+const QUIET: Shade = Shade(0x73767c, 0x73767c);
+const ACCENT: Shade = Shade(0x3c5d9f, 0x3871e1);
 
 /// The size of code that everything around it is measured for.
 pub const CODE_SIZE: f32 = 13.;
@@ -136,38 +171,52 @@ impl AssetSource for Assets {
 }
 
 /// Text in a terminal, and the sixteen colors that programs choose from.
-pub const CONSOLE: u32 = 0xbcbec4;
-pub const ANSI: [u32; 16] = [
-    0x000000, 0xf0524f, 0x5c962c, 0xa68a0d, 0x3993d4, 0xa771bf, 0x00a3a3, 0x808080, //
-    0x595959, 0xff4050, 0x4fc414, 0xe5bf00, 0x1fb0ff, 0xed7eed, 0x00e5e5, 0xffffff,
+pub const CONSOLE: Shade = Shade(0xbcbec4, 0x080808);
+pub const ANSI: [Shade; 16] = [
+    Shade(0x000000, 0x000000),
+    Shade(0xf0524f, 0xce0505),
+    Shade(0x5c962c, 0x067d17),
+    Shade(0xa68a0d, 0xb28c00),
+    Shade(0x3993d4, 0x063fdb),
+    Shade(0xa771bf, 0xb309b3),
+    Shade(0x00a3a3, 0x028e8e),
+    Shade(0x808080, 0x929292),
+    Shade(0x595959, 0x656565),
+    Shade(0xff4050, 0xff1616),
+    Shade(0x4fc414, 0x16b42c),
+    Shade(0xe5bf00, 0xecc32c),
+    Shade(0x1fb0ff, 0x2d61f0),
+    Shade(0xed7eed, 0xe617e6),
+    Shade(0x00e5e5, 0x15c1c1),
+    Shade(0xffffff, 0xc9c9c9),
 ];
 
 /// Colors of code, by the highlighter's names.
-const CODE: [(&str, u32); 24] = [
-    ("attribute", 0xc191ff),
-    ("boolean", 0x6c95eb),
-    ("comment", 0x85c46c),
-    ("comment.doc", 0x85c46c),
-    ("constant", 0x66c3cc),
-    ("constructor", 0xc191ff),
-    ("embedded", 0xbdbdbd),
-    ("enum", 0xc191ff),
-    ("function", 0x39cc9b),
-    ("keyword", 0x6c95eb),
-    ("number", 0xed94c0),
-    ("operator", 0xbdbdbd),
-    ("preproc", 0x6c95eb),
-    ("primary", 0x66c3cc),
-    ("property", 0x66c3cc),
-    ("punctuation", 0xbdbdbd),
-    ("punctuation.bracket", 0xbdbdbd),
-    ("punctuation.delimiter", 0xbdbdbd),
-    ("string", 0xc9a26d),
-    ("string.escape", 0xd688d4),
-    ("string.special", 0xc9a26d),
-    ("type", 0xc191ff),
-    ("variable", 0xbdbdbd),
-    ("variable.special", 0x6c95eb),
+const CODE: [(&str, Shade); 24] = [
+    ("attribute", Shade(0xc191ff, 0x6b2fba)),
+    ("boolean", Shade(0x6c95eb, 0x0f54d6)),
+    ("comment", Shade(0x85c46c, 0x248700)),
+    ("comment.doc", Shade(0x85c46c, 0x248700)),
+    ("constant", Shade(0x66c3cc, 0x0093a1)),
+    ("constructor", Shade(0xc191ff, 0x6b2fba)),
+    ("embedded", Shade(0xbdbdbd, 0x383838)),
+    ("enum", Shade(0xc191ff, 0x6b2fba)),
+    ("function", Shade(0x39cc9b, 0x00855f)),
+    ("keyword", Shade(0x6c95eb, 0x0f54d6)),
+    ("number", Shade(0xed94c0, 0xab2f6b)),
+    ("operator", Shade(0xbdbdbd, 0x383838)),
+    ("preproc", Shade(0x6c95eb, 0x0f54d6)),
+    ("primary", Shade(0x66c3cc, 0x0093a1)),
+    ("property", Shade(0x66c3cc, 0x0093a1)),
+    ("punctuation", Shade(0xbdbdbd, 0x383838)),
+    ("punctuation.bracket", Shade(0xbdbdbd, 0x383838)),
+    ("punctuation.delimiter", Shade(0xbdbdbd, 0x383838)),
+    ("string", Shade(0xc9a26d, 0x8c6c41)),
+    ("string.escape", Shade(0xd688d4, 0x8f3b8c)),
+    ("string.special", Shade(0xc9a26d, 0x8c6c41)),
+    ("type", Shade(0xc191ff, 0x6b2fba)),
+    ("variable", Shade(0xbdbdbd, 0x383838)),
+    ("variable.special", Shade(0x6c95eb, 0x0f54d6)),
 ];
 
 /// Sets text in the code font, outside an editor.
@@ -197,21 +246,32 @@ pub fn resize(cx: &mut App) {
 
 pub fn apply(cx: &mut App) {
     Settings::start(cx);
-    let code_size = px(Settings::of(cx).code_size);
     if let Err(error) = cx.text_system().add_fonts(FONTS.map(std::borrow::Cow::Borrowed).into()) {
         log::error!("fonts: {error:#}");
     }
-    Theme::change(ThemeMode::Dark, None, cx);
+    repaint(cx);
+}
+
+/// Takes over the theme that the user chose, or that the system has.
+pub fn repaint(cx: &mut App) {
+    let light = match Settings::of(cx).theme {
+        Look::Dark => false,
+        Look::Light => true,
+        Look::System => matches!(cx.window_appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight),
+    };
+    LIGHT.set(light);
+    let code_size = px(Settings::of(cx).code_size);
+    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     Theme::update(cx, |theme| {
-        let hsla = |hex: u32| -> Hsla { rgb(hex).into() };
+        let hsla = |shade: Shade| -> Hsla { shade.rgb().into() };
         theme.font_family = "Inter".into();
         theme.font_size = px(TEXT_SIZE);
         theme.mono_font_family = "JetBrains Mono".into();
         theme.mono_font_size = code_size;
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));
-        code.editor_foreground = Some(hsla(0xbdbdbd));
-        code.editor_active_line = Some(rgba(CURRENT_LINE).into());
+        code.editor_foreground = Some(hsla(Shade(0xbdbdbd, 0x383838)));
+        code.editor_active_line = Some(CURRENT_LINE.rgba().into());
         code.editor_line_number = Some(hsla(QUIET));
         code.editor_active_line_number = Some(hsla(ACTIVE_NUMBER));
         let syntax = CODE.map(|(name, color)| {
@@ -224,8 +284,8 @@ pub fn apply(cx: &mut App) {
         // Squiggles, and their popup's text. Its frame is like any popup's.
         // The severities' fields are private, but come from theme files.
         let mut status = serde_json::Map::new();
-        for (severity, color) in [("error", 0xe8747c), ("warning", 0xdbb05a), ("info", 0x74abd8), ("hint", 0x949eab)] {
-            for (part, color) in [("", color), (".background", FRAME), (".border", EDGE)] {
+        for (severity, color) in [("error", Shade(0xe8747c, 0xdb3b4b)), ("warning", Shade(0xdbb05a, 0xa56906)), ("info", Shade(0x74abd8, 0x2f5eb9)), ("hint", Shade(0x949eab, 0x5f6269))] {
+            for (part, color) in [("", color), (".background", POPUP), (".border", EDGE)] {
                 let color = serde_json::to_value(hsla(color)).expect("a color");
                 status.insert(format!("{severity}{part}"), color);
             }
@@ -234,8 +294,8 @@ pub fn apply(cx: &mut App) {
         theme.scrollbar_mode = ScrollbarMode::Always;
         let colors = &mut theme.colors;
         colors.scrollbar = transparent_black();
-        colors.scrollbar_thumb = rgba(THUMB).into();
-        colors.scrollbar_thumb_hover = rgba(THUMB_HELD).into();
+        colors.scrollbar_thumb = THUMB.rgba().into();
+        colors.scrollbar_thumb_hover = THUMB_HELD.rgba().into();
         for color in [&mut colors.title_bar, &mut colors.status_bar] {
             *color = hsla(FRAME);
         }
@@ -251,7 +311,7 @@ pub fn apply(cx: &mut App) {
         ] {
             *color = hsla(PANEL);
         }
-        colors.popover = hsla(FRAME);
+        colors.popover = hsla(POPUP);
         colors.popover_foreground = hsla(TEXT);
         colors.tab_active = hsla(TAB);
         colors.border = hsla(FRAME);
@@ -263,15 +323,15 @@ pub fn apply(cx: &mut App) {
         colors.list_active_border = hsla(ACCENT);
         colors.ring = hsla(ACCENT);
         colors.list_hover = hsla(FRAME);
-        colors.success = hsla(0x57955c);
+        colors.success = hsla(Shade(0x57955c, 0x338555));
         // Ticked boxes, and the one button that does what its dialog is for.
         for (color, to) in [
-            (&mut colors.primary, 0x3574f0),
-            (&mut colors.primary_foreground, 0xffffff),
-            (&mut colors.button_primary, 0x3871e1),
-            (&mut colors.button_primary_hover, 0x467ff2),
-            (&mut colors.button_primary_active, 0x2e5fc2),
-            (&mut colors.button_primary_foreground, 0xffffff),
+            (&mut colors.primary, Shade(0x3574f0, 0x3574f0)),
+            (&mut colors.primary_foreground, Shade(0xffffff, 0xffffff)),
+            (&mut colors.button_primary, Shade(0x3871e1, 0x3871e1)),
+            (&mut colors.button_primary_hover, Shade(0x467ff2, 0x467ff2)),
+            (&mut colors.button_primary_active, Shade(0x2e5fc2, 0x2e5fc2)),
+            (&mut colors.button_primary_foreground, Shade(0xffffff, 0xffffff)),
         ] {
             *color = hsla(to);
         }
@@ -292,7 +352,7 @@ pub fn apply(cx: &mut App) {
         }
     });
     // The part of the theme that has the scrollbars' shape, which the update above made anew.
-    let thumb = |color: u32| move |style: ScrollbarThumbStyle| style.bg(rgba(color)).width(px(9.)).inset(px(2.)).radius(px(4.5));
+    let thumb = |color: Shade| move |style: ScrollbarThumbStyle| style.bg(color.rgba()).width(px(9.)).inset(px(2.)).radius(px(4.5));
     let styles = ScrollbarStyles::default()
         .track(|style| style.bg(transparent_black()).width(px(13.)))
         .thumb(thumb(THUMB))

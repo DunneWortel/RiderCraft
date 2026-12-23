@@ -7,6 +7,8 @@ use gpui_kit::*;
 #[derive(Clone, Copy, PartialEq)]
 pub struct Glyph {
     path: &'static str,
+    /// The same, for the light theme.
+    light: &'static str,
     size: f32,
     drawing: &'static str,
 }
@@ -15,6 +17,7 @@ macro_rules! glyphs {
     ($($name:ident = $size:literal $path:literal),* $(,)?) => {
         $(pub const $name: Glyph = Glyph {
             path: concat!("ridercraft/", $path, ".svg"),
+            light: concat!("ridercraft/light/", $path, ".svg"),
             size: $size,
             drawing: include_str!(concat!("../assets/icons/", $path, ".svg")),
         };)*
@@ -159,7 +162,7 @@ glyphs! {
 impl Glyph {
     /// In one colour, for buttons that are filled.
     pub fn tinted(self, color: impl Into<Hsla>) -> Svg {
-        svg().path(self.path).size(px(self.size)).flex_none().text_color(color)
+        svg().path(self.path()).size(px(self.size)).flex_none().text_color(color)
     }
 
     /// In another size than it was drawn for.
@@ -168,7 +171,7 @@ impl Glyph {
     }
 
     pub fn path(self) -> &'static str {
-        self.path
+        if crate::look::is_light() { self.light } else { self.path }
     }
 }
 
@@ -176,13 +179,49 @@ impl IntoElement for Glyph {
     type Element = Img;
 
     fn into_element(self) -> Img {
-        img(self.path).size(px(self.size)).flex_none()
+        img(self.path()).size(px(self.size)).flex_none()
     }
 }
 
+/// What the light theme's icons have for the colours of the dark ones.
+const LIGHT: [(&str, &str); 27] = [
+    ("#CED0D6", "#6C707E"),
+    ("#B4B8BF", "#818594"),
+    ("#9DA0A8", "#818594"),
+    ("#6F737A", "#A8ADBD"),
+    ("#6f757b", "#A8ADBD"),
+    ("#43454A", "#EBECF0"),
+    ("#191A1C", "#FFFFFF"),
+    ("#548AF7", "#3574F0"),
+    ("#25324D", "#EDF3FF"),
+    ("#57965C", "#208A3C"),
+    ("#4E9D6C", "#208A3C"),
+    ("#5FAD65", "#208A3C"),
+    ("#253627", "#F2FCF3"),
+    ("#DB5C5C", "#DB3B4B"),
+    ("#402929", "#FFF7F7"),
+    ("#5E3838", "#FFF7F7"),
+    ("#B589EC", "#834DF0"),
+    ("#A571E6", "#834DF0"),
+    ("#B568D9", "#834DF0"),
+    ("#2F2936", "#FAF5FF"),
+    ("#C77D55", "#E66D17"),
+    ("#F2C55C", "#FFAF0F"),
+    ("#D9B72B", "#FFAF0F"),
+    ("#CFA13F", "#FFAF0F"),
+    ("#5E4D33", "white"),
+    ("#30453C", "#F2FCF3"),
+    // The buttons of the window.
+    ("#fff", "#000"),
+];
+
 /// The drawing of an icon. The files have the grey of the usual dark theme, Rider's own is darker.
 pub fn load(path: &str) -> Option<String> {
-    let glyph = ALL.iter().find(|glyph| glyph.path == path)?;
+    let glyph = ALL.iter().find(|glyph| glyph.path == path || glyph.light == path)?;
+    if path == glyph.light {
+        let light = LIGHT.iter().fold(glyph.drawing.to_string(), |drawing, (dark, light)| drawing.replace(dark, light));
+        return Some(light);
+    }
     Some(glyph.drawing.replace("#CED0D6", "#C3C5CB"))
 }
 

@@ -276,7 +276,7 @@ impl ConfigurationEditor {
                 .h(px(26.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(at == self.shown, |line| line.bg(rgb(look::SELECTED)))
+                .when(at == self.shown, |line| line.bg(look::SELECTED.rgb()))
                 .child(icons::RUN_CONFIG)
                 .child(div().min_w_0().truncate().when(own, |name| name.font_weight(FontWeight::SEMIBOLD)).child(draft.name.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| this.show(at, window, cx)))

@@ -242,7 +242,7 @@ impl Render for TemplateEditor {
                 .py(px(3.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(at == self.shown, |row| row.bg(rgb(look::SELECTED)))
+                .when(at == self.shown, |row| row.bg(look::SELECTED.rgb()))
                 .when(one.body.is_empty(), |row| row.text_color(quiet).line_through())
                 .child(name)
                 .child(div().flex_1().min_w_0().truncate().text_color(quiet).child(one.about.clone()))

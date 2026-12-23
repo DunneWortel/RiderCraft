@@ -508,7 +508,7 @@ impl Terminal {
         }
         let step = |step: usize| if step == 0 { 0 } else { (55 + 40 * step) as u8 };
         match index {
-            0..16 => rgb(look::ANSI[index]).into(),
+            0..16 => look::ANSI[index].rgb().into(),
             16..232 => {
                 let index = index - 16;
                 own(step(index / 36), step(index / 6 % 6), step(index % 6))
@@ -517,11 +517,11 @@ impl Terminal {
                 let gray = (8 + 10 * (index - 232)) as u8;
                 own(gray, gray, gray)
             }
-            _ if index == NamedColor::Background as usize => rgb(look::PANEL).into(),
+            _ if index == NamedColor::Background as usize => look::PANEL.rgb().into(),
             _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&index) => {
-                Hsla::from(rgb(look::ANSI[index - NamedColor::DimBlack as usize])).opacity(0.7)
+                Hsla::from(look::ANSI[index - NamedColor::DimBlack as usize].rgb()).opacity(0.7)
             }
-            _ => rgb(look::CONSOLE).into(),
+            _ => look::CONSOLE.rgb().into(),
         }
     }
 
@@ -605,7 +605,7 @@ impl Terminal {
             let mut front = self.color(front);
             let mut behind = (!plain).then(|| self.color(cell.bg));
             if flags.contains(Flags::INVERSE) {
-                (front, behind) = (behind.unwrap_or(rgb(look::PANEL).into()), Some(front));
+                (front, behind) = (behind.unwrap_or(look::PANEL.rgb().into()), Some(front));
             }
             if flags.contains(Flags::DIM) {
                 front = front.opacity(0.7);
@@ -614,7 +614,7 @@ impl Terminal {
                 behind = Some(selected);
             }
             if shape == CursorShape::Block && cursor.point == cell.point {
-                (front, behind) = (rgb(look::PANEL).into(), Some(rgb(look::CONSOLE).into()));
+                (front, behind) = (look::PANEL.rgb().into(), Some(look::CONSOLE.rgb().into()));
             }
             let look = TextRun {
                 len: 0,
@@ -656,7 +656,7 @@ impl Terminal {
         let row = cursor.point.line.0 + offset;
         if (0..rows as i32).contains(&row) {
             let place = Bounds::new(at(row, cursor.point.column.0), self.cell);
-            let color = rgb(look::CONSOLE).into();
+            let color = look::CONSOLE.rgb().into();
             match shape {
                 CursorShape::HollowBlock => picture.frame = Some((place, color)),
                 CursorShape::Beam => {
@@ -672,7 +672,7 @@ impl Terminal {
                 let look = TextRun {
                     len: self.marked.len(),
                     font: base,
-                    color: rgb(look::CONSOLE).into(),
+                    color: look::CONSOLE.rgb().into(),
                     background_color: None,
                     underline: Some(UnderlineStyle { thickness: px(1.), ..Default::default() }),
                     strikethrough: None,
@@ -712,7 +712,7 @@ impl Picture {
             window.paint_quad(outline(bounds, color, BorderStyle::Solid));
         }
         if let Some((bounds, line)) = self.marked {
-            window.paint_quad(fill(bounds, rgb(look::PANEL)));
+            window.paint_quad(fill(bounds, look::PANEL.rgb()));
             write(bounds.origin, line, window, cx);
         }
     }

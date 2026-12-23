@@ -131,3 +131,30 @@ fn notifications_appear_where_they_should(cx: &mut TestAppContext) {
         assert_eq!(this.notices.balloons.len(), 1);
     });
 }
+
+#[gpui_kit::test]
+fn a_light_theme_colours_everything_again(cx: &mut TestAppContext) {
+    use crate::{icons, look};
+    use gpui_kit::component::ActiveTheme as _;
+
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let looks = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let theme = cx.theme();
+            let keyword = theme.highlight_theme.style.syntax.style("keyword").and_then(|style| style.color);
+            (theme.is_dark(), theme.background, keyword, icons::FOLDER.path())
+        })
+    };
+    let dark = looks(cx);
+    choose(&this, cx, |settings| settings.theme = crate::settings::Look::Light);
+    let light = looks(cx);
+    assert!(dark.0 && !light.0);
+    assert_eq!(light.1, look::PANEL.rgb().into());
+    assert_ne!(dark.2, light.2);
+    assert_ne!(dark.3, light.3);
+    assert_ne!(icons::load(dark.3), icons::load(light.3));
+    choose(&this, cx, |settings| settings.theme = crate::settings::Look::Dark);
+    assert_eq!(looks(cx), dark);
+}

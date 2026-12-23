@@ -171,7 +171,7 @@ impl Workspace {
                 .pr(px(2.))
                 .map(|tab| match shown {
                     true => lit(tab, self.comparing()),
-                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                    false => tab.hover(|tab| tab.bg(look::FRAME.rgb())),
                 })
                 .on_click(cx.listener(|this, _, w, cx| this.activate(this.documents.len(), w, cx)))
                 .child(icons::DIFF)
@@ -220,7 +220,7 @@ impl Workspace {
             .gap(px(2.))
             .text_sm()
             .border_b_1()
-            .border_color(rgb(look::FRAME))
+            .border_color(look::FRAME.rgb())
             .child(step("change-before", icons::UP, "Previous difference (Shift+F7)", false))
             .child(step("change-after", icons::DOWN, "Next difference (F7)", true))
             .child(
@@ -262,8 +262,8 @@ impl Workspace {
                     .flex()
                     .gap(px(6.))
                     .px(px(6.))
-                    .child(div().text_color(rgb(look::ADDED)).child(format!("+{added}")))
-                    .child(div().text_color(rgb(look::CONFLICT)).child(format!("−{removed}")))
+                    .child(div().text_color(look::ADDED.rgb()).child(format!("+{added}")))
+                    .child(div().text_color(look::CONFLICT.rgb()).child(format!("−{removed}")))
             }));
         let said = |text: &'static str| {
             div().size_full().flex().items_center().justify_center().text_color(quiet).child(text).into_any_element()

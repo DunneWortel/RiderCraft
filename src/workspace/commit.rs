@@ -262,7 +262,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(6.))
                 .rounded(px(6.))
-                .bg(rgb(look::FRAME))
+                .bg(look::FRAME.rgb())
                 .text_sm()
                 .child(icons::WARNING)
                 .child(div().flex_1().child(format!("{name} in progress")))
@@ -288,7 +288,7 @@ impl Workspace {
             .flex_col()
             .gap(px(8.))
             .border_t_1()
-            .border_color(rgb(look::FRAME))
+            .border_color(look::FRAME.rgb())
             .text_sm()
             .child(
                 Checkbox::new("amend")
@@ -434,7 +434,7 @@ impl Workspace {
             .text_sm()
             .whitespace_nowrap()
             .map(|row| match selected {
-                true => row.bg(rgb(look::TAB)),
+                true => row.bg(look::TAB.rgb()),
                 false => row.hover(|row| row.bg(cx.theme().list_hover)),
             })
             .when(sort != Sort::Conflicts, |row| {

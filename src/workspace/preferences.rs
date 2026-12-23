@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 
 use super::{snippets::TemplateEditor, *};
-use crate::settings::{Appears, Update};
+use crate::settings::{Appears, Look, Update};
 
 actions!([ShowSettings]);
 
@@ -28,6 +28,7 @@ enum Kind {
     Number(usize),
     Appears(Group),
     Update,
+    Theme,
     Preview,
 }
 
@@ -71,6 +72,7 @@ const SECTIONS: &[Section] = &[
         under: LOOK,
         name: "Appearance",
         rows: &[
+            row("Theme:", "", Kind::Theme),
             row("Show a colour behind the title bar", "", Kind::Flag(|s| &mut s.tint)),
             row("Show where the open file is in the status bar", "", Kind::Flag(|s| &mut s.breadcrumb)),
         ],
@@ -286,7 +288,7 @@ impl Preferences {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .when(under.is_empty(), |line| line.font_weight(FontWeight::SEMIBOLD))
-                .when(at == self.shown, |line| line.bg(rgb(look::SELECTED)))
+                .when(at == self.shown, |line| line.bg(look::SELECTED.rgb()))
                 .child(section.name)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shown = at;
@@ -324,6 +326,11 @@ impl Preferences {
                     draft.appears.insert(group, to);
                 }))
             }
+            Kind::Theme => {
+                let choices = [("Dark", Look::Dark), ("Light", Look::Light), ("Same as the system", Look::System)];
+                let choice = self.choice(at, self.draft.theme, choices, cx, |draft, to| draft.theme = to);
+                line.child(label(60.)).child(choice)
+            }
             Kind::Update => {
                 let choices = [
                     ("Ask each time", Update::Ask),
@@ -341,7 +348,7 @@ impl Preferences {
                 let code = look::code(div(), cx).font_features(features).text_size(px(size)).line_height(px(height.round()));
                 let lines = PREVIEW.lines().map(|line| div().whitespace_nowrap().child(line));
                 let code = code.w_full().p(px(12.)).overflow_hidden().rounded(px(6.)).border_1();
-                line.child(code.border_color(cx.theme().border).bg(rgb(look::PANEL)).children(lines))
+                line.child(code.border_color(cx.theme().border).bg(look::PANEL.rgb()).children(lines))
             }
         };
         let note = div().pl(px(24.)).text_xs().text_color(cx.theme().muted_foreground).child(row.note);
@@ -491,10 +498,21 @@ impl Workspace {
     }
 
     /// Takes over what was chosen, everywhere it shows.
+    /// Takes over the theme, also in what was coloured before.
+    pub(super) fn repaint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        look::repaint(cx);
+        for document in &self.documents {
+            document.editor.update(cx, |editor, cx| page::tint(editor, cx));
+            self.show_stops(document, cx);
+        }
+        window.refresh();
+    }
+
     pub(super) fn apply_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let wraps = settings.soft_wrap;
         settings.set(cx);
         look::resize(cx);
+        self.repaint(window, cx);
         for document in &self.documents {
             document.editor.update(cx, |editor, cx| {
                 editor.set_soft_wrap(wraps, window, cx);

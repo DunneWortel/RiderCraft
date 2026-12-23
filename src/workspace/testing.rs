@@ -306,7 +306,7 @@ impl Workspace {
                 run("run-selected", "Run Selected", "Run the selected test or class", self.tests.selected.is_some())
                     .on_click(cx.listener(|this, _, w, cx| this.run_selected(Task::Test, w, cx))),
             )
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(look::EDGE)))
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(look::EDGE.rgb()))
             .child(
                 run("debug-all", "Debug All", "Run all tests in the debugger", true)
                     .on_click(cx.listener(|this, _, w, cx| this.start(Task::DebugTests, w, cx))),

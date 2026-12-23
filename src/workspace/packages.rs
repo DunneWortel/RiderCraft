@@ -367,7 +367,7 @@ impl Workspace {
             Line::Installed(one) => {
                 let version = div().flex_none().flex().items_center().gap(px(6.)).child(one.version());
                 let newer = one.latest.clone().map(|latest| {
-                    div().text_color(rgb(look::LINK)).child(format!("→ {latest}"))
+                    div().text_color(look::LINK.rgb()).child(format!("→ {latest}"))
                 });
                 let risk = (!one.warnings.is_empty()).then_some(icons::WARNING);
                 (one.id.clone(), version.children(newer).children(risk), String::new())
@@ -387,7 +387,7 @@ impl Workspace {
             .pl(px(22.))
             .cursor_pointer()
             .map(|row| match selected {
-                true => row.bg(rgb(look::TAB)),
+                true => row.bg(look::TAB.rgb()),
                 false => row.hover(|row| row.bg(cx.theme().list_hover)),
             })
             .child(icons::LIBRARY)
@@ -425,7 +425,7 @@ impl Workspace {
 
     fn render_package_detail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quiet = cx.theme().muted_foreground;
-        let panel = div().id("package-detail").flex_none().w(px(440.)).h_full().border_l_1().border_color(rgb(look::FRAME));
+        let panel = div().id("package-detail").flex_none().w(px(440.)).h_full().border_l_1().border_color(look::FRAME.rgb());
         let Some(id) = self.packages.selected.clone() else {
             let text = div().size_full().flex().items_center().justify_center().text_color(quiet);
             return panel.child(text.child("Select a package to see its details"));
@@ -561,6 +561,6 @@ impl Workspace {
 }
 
 fn link_to(id: (&'static str, usize), label: &'static str, url: String) -> impl IntoElement {
-    let link = div().id(id).flex_none().text_color(rgb(look::LINK)).cursor_pointer().child(label);
+    let link = div().id(id).flex_none().text_color(look::LINK.rgb()).cursor_pointer().child(label);
     link.on_click(move |_, _, cx| cx.open_url(&url))
 }

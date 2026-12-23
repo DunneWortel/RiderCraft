@@ -206,7 +206,7 @@ pub(super) fn moved(row: usize, edit: &InputEdit, text: &Rope) -> Option<usize> 
 }
 
 /// The breakpoint's picture and color, and whether it shows that there is code for it.
-pub(super) fn icon(point: &Breakpoint, live: bool) -> (&'static str, u32, bool) {
+pub(super) fn icon(point: &Breakpoint, live: bool) -> (&'static str, look::Shade, bool) {
     let rule = &point.rule;
     let bound = live && point.bound && !rule.off;
     let icon = match () {

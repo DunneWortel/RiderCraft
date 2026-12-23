@@ -257,7 +257,7 @@ impl Workspace {
                 .cursor_pointer()
                 .map(|tab| match view == shown {
                     true => lit(tab, !self.typing),
-                    false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                    false => tab.hover(|tab| tab.bg(look::FRAME.rgb())),
                 })
                 .child(icon)
                 .child(div().pt(px(1.)).child(label))
@@ -325,7 +325,7 @@ impl Workspace {
             },
         };
         let search = (view == View::Modules).then(|| {
-            let edge = if self.debugger.filtering { rgb(look::FOCUS).into() } else { transparent_black() };
+            let edge = if self.debugger.filtering { look::FOCUS.rgb().into() } else { transparent_black() };
             div()
                 .flex_none()
                 .h(px(30.))
@@ -342,7 +342,7 @@ impl Workspace {
                 .child(icons::SEARCH)
                 .child(Input::new(&self.debugger.module_filter).small().appearance(false))
         });
-        let search = search.map(|field| div().flex_none().border_b_1().border_color(rgb(look::FRAME)).child(field));
+        let search = search.map(|field| div().flex_none().border_b_1().border_color(look::FRAME.rgb()).child(field));
         let bar = (view == View::Bytes).then(|| {
             let ready = stopped && found.memory.start != 0;
             let page = |id, icon, tooltip, pages| {
@@ -402,7 +402,7 @@ impl Workspace {
                     .whitespace_nowrap()
                     .child(div().flex_none().mr_4().text_color(quiet).child(address))
                     .children(cells)
-                    .child(div().flex_none().ml_4().text_color(rgb(look::STRING)).child(text))
+                    .child(div().flex_none().ml_4().text_color(look::STRING.rgb()).child(text))
             };
             range.map(row).collect()
         })

@@ -178,7 +178,7 @@ impl Workspace {
                     let chosen = this.log.of.as_ref().map(Branch::full) == of.as_ref().map(Branch::full);
                     let current = of.as_ref().is_some_and(|branch| branch.current);
                     row.map(|row| match chosen {
-                        true => row.bg(rgb(look::TAB)),
+                        true => row.bg(look::TAB.rgb()),
                         false => row.hover(|row| row.bg(cx.theme().list_hover)),
                     })
                     .when_some(of.as_ref(), |row, branch| {
@@ -203,7 +203,7 @@ impl Workspace {
             .h_full()
             .py(px(4.))
             .border_r_1()
-            .border_color(rgb(look::FRAME))
+            .border_color(look::FRAME.rgb())
             .child(list.size_full())
     }
 
@@ -239,7 +239,7 @@ impl Workspace {
                         .px(px(12.))
                         .flex()
                         .items_center()
-                        .text_color(rgb(look::LINK))
+                        .text_color(look::LINK.rgb())
                         .cursor_pointer()
                         .child("Show more commits")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -301,7 +301,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(2.))
                 .text_xs()
-                .text_color(rgb(look::STATUS))
+                .text_color(look::STATUS.rgb())
                 .when(*current, |name| name.font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().foreground))
                 .child(icon)
                 .child(name.clone())
@@ -318,7 +318,7 @@ impl Workspace {
             .gap(px(8.))
             .whitespace_nowrap()
             .map(|row| match selected {
-                true => row.bg(rgb(look::TAB)),
+                true => row.bg(look::TAB.rgb()),
                 false => row.hover(|row| row.bg(cx.theme().list_hover)),
             })
             .children(lanes.map(graph))
@@ -351,7 +351,7 @@ impl Workspace {
     /// What the selected commit changed, and what it says.
     fn render_commit_detail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quiet = cx.theme().muted_foreground;
-        let panel = div().flex_none().w(px(340.)).h_full().border_l_1().border_color(rgb(look::FRAME)).flex().flex_col();
+        let panel = div().flex_none().w(px(340.)).h_full().border_l_1().border_color(look::FRAME.rgb()).flex().flex_col();
         let selected = self.log.selected.as_ref();
         let commit = self.log.commits.iter().find(|commit| Some(&commit.id) == selected);
         let Some(commit) = commit.cloned() else {
@@ -374,7 +374,7 @@ impl Workspace {
                 .gap(px(6.))
                 .whitespace_nowrap()
                 .map(|row| match self.log.file.as_ref() == Some(&change.path) {
-                    true => row.bg(rgb(look::TAB)),
+                    true => row.bg(look::TAB.rgb()),
                     false => row.hover(|row| row.bg(cx.theme().list_hover)),
                 })
                 .child(icons::file(&change.path))
@@ -411,7 +411,7 @@ impl Workspace {
                     .overflow_y_scroll()
                     .p(px(10.))
                     .border_t_1()
-                    .border_color(rgb(look::FRAME))
+                    .border_color(look::FRAME.rgb())
                     .flex()
                     .flex_col()
                     .gap(px(6.))

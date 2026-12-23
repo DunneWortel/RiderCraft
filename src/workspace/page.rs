@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{Document, Task, Workspace, breakpoints, code::Place, frame};
-use crate::{csharp::Buffer, dotnet::Severity, icons, look, settings::Settings};
+use crate::{csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -200,7 +200,7 @@ pub(super) fn gutter_style(cx: &App) -> GutterStyle {
     let style = GutterStyle::default()
         .with_gap(px(GAP))
         .with_line_number_font_size(px(NUMBERS * settings.code_size / look::CODE_SIZE))
-        .with_active_line_number_color(rgb(look::ACTIVE_NUMBER).into());
+        .with_active_line_number_color(look::ACTIVE_NUMBER.rgb().into());
     if settings.line_numbers {
         return style;
     }
@@ -214,15 +214,20 @@ pub(super) fn dress(editor: &mut EditorState, page: &Rc<Page>, window: &mut Wind
     editor.set_indent_guides(false, window, cx);
     editor.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::LineNumbers], cx);
     editor.set_scrollbar_insets(Edges { top: px(TALLY - 1.), left: px(23.), right: px(22.), ..Edges::default() });
-    editor.set_unnecessary_color(Some(rgb(look::UNUSED).into()));
     editor.set_scroll_beyond_last_line(Some(BEYOND), window, cx);
     editor.set_spacer_height(Some(px(USAGES)), cx);
     editor.set_spacer_provider(Some(page.clone()), cx);
+    tint(editor, cx);
+}
+
+/// What of it has colors of its own.
+pub(super) fn tint(editor: &mut EditorState, cx: &mut Context<EditorState>) {
+    editor.set_unnecessary_color(Some(look::UNUSED.rgb().into()));
     editor.lsp_mut().inlay_hint_chip = Some(Rc::new(InlayHintChip {
         font: font(cx.theme().font_family.clone()),
         font_size: px(12.),
-        color: rgb(look::CHIP_TEXT).into(),
-        background: rgb(look::CHIP).into(),
+        color: look::CHIP_TEXT.rgb().into(),
+        background: look::CHIP.rgb().into(),
         height: px(14.),
         lowered: px(1.),
         radius: px(4.),
@@ -280,9 +285,9 @@ fn guides(text: &Rope, rows: Range<usize>) -> Vec<(usize, Range<usize>)> {
     found
 }
 
-fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: u32, cx: &App) {
+fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: Shade, cx: &App) {
     let bounds = Bounds::centered_at(at, gpui_kit::size(px(size), px(size)));
-    let color = rgb(color).into();
+    let color = color.rgb().into();
     window.paint_svg(bounds, path.into(), None, TransformationMatrix::unit(), color, cx).ok();
 }
 
@@ -317,7 +322,7 @@ impl Workspace {
         drop(marks);
         let fills = fills.into_iter().filter(|(range, _)| !range.is_empty());
         let fills = fills.map(|(range, color)| {
-            RangeDecoration::new(range).with_color(rgb(color).into()).with_style(RangeDecorationStyle::Fill)
+            RangeDecoration::new(range).with_color(color.rgb().into()).with_style(RangeDecorationStyle::Fill)
         });
         stops.fills.set(fills.collect(), cx);
         stops.bold.set(bold, cx);
@@ -407,7 +412,7 @@ impl Workspace {
             let text = state.text();
             let middle = |row| state.row_bounds(row).map(|bounds| bounds.top() + px(line_height / 2.));
             let line = |x: Pixels, top: Pixels, bottom: Pixels| {
-                fill(Bounds::from_corners(point(x, top), point(x + px(1.), bottom)), rgb(look::GUIDE))
+                fill(Bounds::from_corners(point(x, top), point(x + px(1.), bottom)), look::GUIDE.rgb())
             };
             let mut labels = Vec::new();
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
@@ -426,7 +431,7 @@ impl Workspace {
                         path.line_to(point(x, y + px(4.)));
                         path.close();
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, rgb(look::MARK_DELETED));
+                            window.paint_path(path, look::MARK_DELETED.rgb());
                         }
                         continue;
                     }
@@ -435,7 +440,7 @@ impl Workspace {
                     let bottom = seen.last().unwrap_or(top).bottom();
                     let color = if hunk.old.is_empty() { look::MARK_ADDED } else { look::MARK_MODIFIED };
                     let bar = Bounds::from_corners(point(code - px(EDGE), top.top()), point(code + px(1.), bottom));
-                    window.paint_quad(fill(bar, rgb(color)).corner_radii(px(2.)));
+                    window.paint_quad(fill(bar, color.rgb()).corner_radii(px(2.)));
                 }
                 let end = first + advance * settings.margin_at as f32;
                 if settings.margin && end > code {
@@ -459,9 +464,9 @@ impl Workspace {
                         point(left, y - px(line_height / 2.)),
                         point(left + px(BREAKPOINT * 2. - 4.), y + px(line_height / 2.)),
                     );
-                    window.paint_quad(fill(back, rgb(look::PANEL)));
+                    window.paint_quad(fill(back, look::PANEL.rgb()));
                     if state.cursor_position().line as usize == *row {
-                        window.paint_quad(fill(back, rgba(look::CURRENT_LINE)));
+                        window.paint_quad(fill(back, look::CURRENT_LINE.rgba()));
                     }
                     let at = point(left + px(BREAKPOINT), y);
                     stamp(window, at, 14., path, *color, app);
@@ -493,7 +498,7 @@ impl Workspace {
             for (row, color) in std::iter::once(&caret).chain(&problems) {
                 let y = whole_area.top() + px(TALLY) + track * (px(height(*row)) / whole);
                 let mark = Bounds::new(point(whole_area.right() - px(14.), y), gpui_kit::size(px(13.), px(2.)));
-                window.paint_quad(fill(mark, rgb(*color)));
+                window.paint_quad(fill(mark, color.rgb()));
             }
             let beside = Bounds::from_corners(point(code, area.top()), area.bottom_right());
             window.with_content_mask(Some(ContentMask { bounds: beside }), |window| {
@@ -503,7 +508,7 @@ impl Workspace {
                     let run = TextRun {
                         len: label.len(),
                         font: inter.clone(),
-                        color: rgb(look::ASIDE).into(),
+                        color: look::ASIDE.rgb().into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -539,7 +544,7 @@ impl Workspace {
                 .pl(px(8.))
                 .pr(px(3.))
                 .rounded_tl(px(6.))
-                .bg(rgb(look::PANEL))
+                .bg(look::PANEL.rgb())
                 .font_family(cx.theme().font_family.clone())
                 .text_sm()
                 .occlude()

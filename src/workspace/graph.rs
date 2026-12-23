@@ -384,8 +384,8 @@ impl Workspace {
             .flex_none()
             .rounded(drawing.px(6.))
             .map(|shape| if active.is_some() { shape.border_2() } else { shape.border_1() })
-            .border_color(rgb(if active.is_some() { look::CHOSEN } else { look::EDGE }))
-            .bg(rgb(look::FRAME))
+            .border_color(if active.is_some() { look::CHOSEN } else { look::EDGE }.rgb())
+            .bg(look::POPUP.rgb())
             .overflow_hidden()
             .when(active.is_some(), |shape| shape.child(mark))
             .child(
@@ -393,7 +393,7 @@ impl Workspace {
                     .px(drawing.px(8.))
                     .py(drawing.px(2.))
                     .border_b_1()
-                    .border_color(rgb(look::EDGE))
+                    .border_color(look::EDGE.rgb())
                     .whitespace_nowrap()
                     .child(title),
             )
@@ -447,7 +447,7 @@ fn tip(drawing: &Drawing, color: Hsla) -> impl IntoElement + use<> {
 
 /// Shows that a method is not the user's own.
 pub(super) fn outside(text: Div, is: bool) -> Div {
-    text.when(is, |text| text.italic().text_color(rgb(look::OUTSIDE)))
+    text.when(is, |text| text.italic().text_color(look::OUTSIDE.rgb()))
 }
 
 #[cfg(test)]

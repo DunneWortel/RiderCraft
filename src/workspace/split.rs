@@ -387,7 +387,7 @@ impl Workspace {
             .pr(px(2.))
             .map(|tab| match shown {
                 true => lit(tab, typing),
-                false => tab.hover(|tab| tab.bg(rgb(look::FRAME))),
+                false => tab.hover(|tab| tab.bg(look::FRAME.rgb())),
             })
             .on_click(cx.listener(move |this, _, w, cx| {
                 let here = this.here(cx);
