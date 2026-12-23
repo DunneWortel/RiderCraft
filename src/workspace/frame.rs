@@ -64,7 +64,8 @@ fn square(id: impl Into<ElementId>, size: f32, tooltip: impl Into<SharedString>)
 }
 
 /// A filled button of the title bar, there while something runs.
-fn filled(id: &'static str, icon: Glyph, color: Shade, tooltip: &'static str) -> Stateful<Div> {
+fn filled(id: &'static str, icon: Glyph, color: Shade, tooltip: impl Into<SharedString>) -> Stateful<Div> {
+    let tooltip = tooltip.into();
     div()
         .id(id)
         .flex_none()
@@ -77,7 +78,7 @@ fn filled(id: &'static str, icon: Glyph, color: Shade, tooltip: &'static str) ->
         .bg(color.rgb())
         .hover(|button| button.opacity(0.85))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
         .child(icon.tinted(white()))
 }
 
@@ -137,7 +138,7 @@ impl Workspace {
             .h(px(30.))
             .px(px(6.))
             .rounded(px(6.))
-            .tooltip("Open solution (Ctrl+Shift+O)")
+            .tooltip(keymap::tip("Open solution", &OpenSolution, cx))
             .child(
                 div()
                     .flex()
@@ -202,12 +203,12 @@ impl Workspace {
                 }),
             )
             .child(
-                tool("back", icons::BACK, 30., "Back (Ctrl+Alt+Left)", self.trail.can(false))
+                tool("back", icons::BACK, 30., keymap::tip("Back", &Back, cx), self.trail.can(false))
                     .ml(px(9.))
                     .on_click(cx.listener(|this, _, w, cx| this.walk(false, w, cx))),
             )
             .child(
-                tool("forward", icons::FORWARD, 30., "Forward (Ctrl+Alt+Right)", self.trail.can(true))
+                tool("forward", icons::FORWARD, 30., keymap::tip("Forward", &Forward, cx), self.trail.can(true))
                     .ml(px(10.))
                     .on_click(cx.listener(|this, _, w, cx| this.walk(true, w, cx))),
             )
@@ -218,7 +219,7 @@ impl Workspace {
             .flex()
             .items_center()
             .child(
-                tool("build", icons::BUILD, 28., "Build (Ctrl+Shift+B)", idle)
+                tool("build", icons::BUILD, 28., keymap::tip("Build", &Build, cx), idle)
                     .on_click(cx.listener(|this, _, w, cx| this.start(Task::Build, w, cx))),
             )
             .child(line(20.).ml(px(5.)))
@@ -262,9 +263,9 @@ impl Workspace {
                 })
         });
         let go = match session {
-            Some(_) => tool("resume", icons::RESUME_OUTLINED, 28., "Resume (F5)", stopped)
+            Some(_) => tool("resume", icons::RESUME_OUTLINED, 28., keymap::tip("Resume", &Debug, cx), stopped)
                 .on_click(cx.listener(|this, _, _, cx| this.go("continue", cx))),
-            None => tool("run", icons::RUN, 28., "Run (Ctrl+F5)", starts)
+            None => tool("run", icons::RUN, 28., keymap::tip("Run", &Run, cx), starts)
                 .on_click(cx.listener(|this, _, w, cx| this.start(Task::Run, w, cx))),
         };
         let restarts = session.is_some_and(|session| !session.lets_go && !session.tests);
@@ -273,13 +274,13 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.debug_again(w, cx)))
                 .into_any_element()
         } else {
-            tool("debug", icons::DEBUG, 28., "Debug (F5)", starts)
+            tool("debug", icons::DEBUG, 28., keymap::tip("Debug", &Debug, cx), starts)
                 .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx)))
                 .into_any_element()
         };
         let stop = running.then(|| {
             let detaches = session.is_some_and(|session| session.lets_go);
-            let tooltip = if detaches { "Detach (Shift+F5)" } else { "Stop (Shift+F5)" };
+            let tooltip = if detaches { keymap::tip("Detach", &Stop, cx) } else { keymap::tip("Stop", &Stop, cx) };
             filled("stop", icons::STOP_FILLED, look::HALT, tooltip)
                 .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx)))
         });
@@ -297,13 +298,13 @@ impl Workspace {
                 ),
             )
             .child(
-                tool("search", icons::SEARCH_LARGE, 30., "Search everywhere (Ctrl+T)", loaded)
+                tool("search", icons::SEARCH_LARGE, 30., keymap::tip("Search everywhere", &SearchEverywhere, cx), loaded)
                     .ml(px(if running { 24. } else { 58. }))
                     .mr(px(10.))
                     .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
             )
             .child(
-                tool("settings", icons::SETTINGS, 30., "Settings (Ctrl+Alt+S)", true)
+                tool("settings", icons::SETTINGS, 30., keymap::tip("Settings", &ShowSettings, cx), true)
                     .mr(px(9.))
                     .on_click(cx.listener(|this, _, w, cx| this.show_settings(&ShowSettings, w, cx))),
             )
@@ -328,19 +329,19 @@ impl Workspace {
             .child(self.toggle_left("toggle-commit", icons::COMMIT_WINDOW, "Commit", Left::Commit, cx))
             .child(div().flex_none().w(px(24.)).h(px(1.)).bg(look::LINE.rgb()))
             .child(div().flex_1())
-            .child(self.toggle("toggle-debug", icons::DEBUG_WINDOW, "Debug", Panel::Debug, cx))
-            .child(self.toggle("toggle-run", icons::RUN_WINDOW, "Run", Panel::Run, cx))
-            .child(self.toggle("toggle-output", icons::BUILD, "Output", Panel::Output, cx))
+            .child(self.toggle("toggle-debug", icons::DEBUG_WINDOW, "Debug".into(), Panel::Debug, cx))
+            .child(self.toggle("toggle-run", icons::RUN_WINDOW, "Run".into(), Panel::Run, cx))
+            .child(self.toggle("toggle-output", icons::BUILD, "Output".into(), Panel::Output, cx))
             .child(self.toggle(
                 "toggle-terminal",
                 icons::TERMINAL_WINDOW,
-                "Terminal (Alt+F12)",
+                keymap::tip("Terminal", &ShowTerminal, cx),
                 Panel::Terminal,
                 cx,
             ))
-            .child(self.toggle("toggle-packages", icons::PACKAGES_WINDOW, "NuGet", Panel::Packages, cx))
-            .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems", Panel::Problems, cx))
-            .child(self.toggle("toggle-git", icons::GIT_WINDOW, "Git (Alt+9)", Panel::Git, cx))
+            .child(self.toggle("toggle-packages", icons::PACKAGES_WINDOW, "NuGet".into(), Panel::Packages, cx))
+            .child(self.toggle("toggle-problems", icons::PROBLEMS_WINDOW, "Problems".into(), Panel::Problems, cx))
+            .child(self.toggle("toggle-git", icons::GIT_WINDOW, keymap::tip("Git", &ShowLog, cx), Panel::Git, cx))
     }
 
     pub(super) fn render_right_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -348,8 +349,8 @@ impl Workspace {
             .w(px(40.))
             .child(self.render_bell(cx))
             .child(div().flex_1())
-            .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests", Panel::Tests, cx))
-            .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files", Panel::Find, cx))
+            .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests".into(), Panel::Tests, cx))
+            .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files".into(), Panel::Find, cx))
     }
 
     fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -385,7 +386,7 @@ impl Workspace {
         &self,
         id: &'static str,
         icon: Glyph,
-        tooltip: &'static str,
+        tooltip: SharedString,
         panel: Panel,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -511,7 +512,7 @@ fn strip() -> Div {
     div().flex_none().w(px(STRIP)).h_full().flex().flex_col().items_center().gap(px(10.)).pb(px(3.))
 }
 
-fn strip_button(id: &'static str, icon: Glyph, tooltip: &'static str, shown: bool) -> Button {
+fn strip_button(id: &'static str, icon: Glyph, tooltip: impl Into<SharedString>, shown: bool) -> Button {
     tool(id, icon, 30., tooltip, true).selected(shown).when(shown, |button| button.bg(look::PRESSED.rgb()))
 }
 

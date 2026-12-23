@@ -419,11 +419,11 @@ impl Workspace {
             .border_b_1()
             .border_color(look::FRAME.rgb())
             .child(
-                frame::tool("run-again", icons::RERUN, 24., "Run again (Ctrl+F5)", ready)
+                frame::tool("run-again", icons::RERUN, 24., super::keymap::tip("Run again", &super::Run, cx), ready)
                     .on_click(cx.listener(|this, _, w, cx| this.run_again(w, cx))),
             )
             .child(
-                frame::tool("stop-program", icons::STOP, 24., "Stop (Shift+F5)", self.runs())
+                frame::tool("stop-program", icons::STOP, 24., super::keymap::tip("Stop", &super::Stop, cx), self.runs())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
             )
     }

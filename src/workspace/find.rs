@@ -325,7 +325,7 @@ impl Workspace {
                     Button::new("replace-all")
                         .small()
                         .label("Replace All")
-                        .tooltip("Replace every match (Alt+A)")
+                        .tooltip(super::keymap::tip("Replace every match", &ReplaceAll, cx))
                         .disabled(self.find.searching || self.find.list.is_empty())
                         .on_click(cx.listener(|this, _, w, cx| this.replace_all(&ReplaceAll, w, cx))),
                 )

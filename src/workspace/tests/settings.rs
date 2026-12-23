@@ -158,3 +158,90 @@ fn a_light_theme_colours_everything_again(cx: &mut TestAppContext) {
     choose(&this, cx, |settings| settings.theme = crate::settings::Look::Dark);
     assert_eq!(looks(cx), dark);
 }
+
+#[gpui_kit::test]
+fn a_command_gets_other_keys(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let open = |cx: &mut VisualTestContext| {
+        cx.dispatch_action(ShowSettings);
+        cx.run_until_parked();
+        this.read_with(cx, |this, _| this.preferences.upgrade().unwrap())
+    };
+    let tabs = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents.len());
+    let dialog = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+
+    let shown = open(cx);
+    let keys = shown.read_with(cx, |shown, _| shown.keys.clone());
+    keys.update_in(cx, |keys, window, cx| keys.record_for("CloseTab", window, cx));
+    // A letter alone would type it, and what the keys do now does not happen.
+    cx.simulate_keystrokes("x ctrl-shift-b enter");
+    assert_eq!(keys.read_with(cx, |keys, _| keys.note().map(String::from)).unwrap(), {
+        let taken = if cfg!(target_os = "macos") { return } else { "Ctrl+Shift+B was taken from “Build”." };
+        taken
+    });
+    assert!(dialog(cx), "enter ends the recording first");
+    keys.update_in(cx, |keys, window, cx| keys.record_for("Save", window, cx));
+    cx.simulate_keystrokes("f9 escape");
+    assert!(dialog(cx), "escape leaves the recording first");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!dialog(cx));
+
+    let own = cx.update(|_, cx| Settings::of(cx).keys.clone());
+    assert_eq!(own["CloseTab"], ["ctrl-w", "ctrl-shift-b"]);
+    assert!(own["Build"].is_empty());
+    assert_eq!(own.len(), 2, "{own:?}");
+    // The dialog fades before the editor has the focus again.
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-b");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 0);
+    assert!(this.read_with(cx, |this, _| this.job.is_none()));
+
+    // As it came, with the keys of the fields still there.
+    choose(&this, cx, |settings| settings.keys.clear());
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let before = text(&this, cx);
+    cx.simulate_keystrokes("x backspace ctrl-s");
+    assert_eq!(text(&this, cx), before);
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 0);
+}
+
+#[gpui_kit::test]
+fn keys_that_a_field_has_can_be_chosen(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| {
+        settings.keys.insert("CloseTab".into(), vec!["ctrl-z".into(), "ctrl-k ctrl-w".into(), "no-such-key-".into()]);
+    });
+    for keys in ["ctrl-z", "ctrl-k ctrl-w"] {
+        open_file(&this, sample.path("App/Program.cs"), cx);
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        assert_eq!(this.read_with(cx, |this, _| this.documents.len()), 0, "{keys}");
+    }
+}
+
+#[gpui_kit::test]
+fn restored_keys_are_taken_back(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| {
+        settings.keys.insert("Debug".into(), Vec::new());
+        settings.keys.insert("SplitDown".into(), vec!["f5".into(), "f8".into()]);
+    });
+    cx.dispatch_action(ShowSettings);
+    cx.run_until_parked();
+    let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+    let keys = shown.read_with(cx, |shown, _| shown.keys.clone());
+    keys.update(cx, |keys, cx| keys.restore_for("Debug", cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let own = cx.update(|_, cx| Settings::of(cx).keys.clone());
+    assert_eq!(own.into_iter().collect::<Vec<_>>(), [("SplitDown".to_string(), vec!["f8".to_string()])]);
+}

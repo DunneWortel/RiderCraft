@@ -63,6 +63,7 @@ mod find;
 mod frame;
 mod graph;
 mod hint;
+mod keymap;
 mod packages;
 mod page;
 mod preferences;
@@ -95,6 +96,7 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
+pub use keymap::bind as bind_keys;
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use packages::{Packages, ShowPackages};
 use page::Page;
@@ -111,90 +113,6 @@ actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(300);
-
-pub fn bind_keys(cx: &mut App) {
-    let keys: [(&str, Box<dyn Action>); 31] = [
-        ("secondary-alt-left", Box::new(Back)),
-        ("secondary-alt-right", Box::new(Forward)),
-        ("secondary-shift-o", Box::new(OpenSolution)),
-        ("secondary-t", Box::new(SearchEverywhere)),
-        ("secondary-e", Box::new(RecentFiles)),
-        ("secondary-shift-f", Box::new(FindInFiles)),
-        ("secondary-shift-h", Box::new(ReplaceInFiles)),
-        ("secondary-p", Box::new(ParameterInfo)),
-        ("secondary-s", Box::new(Save)),
-        ("secondary-shift-s", Box::new(SaveAll)),
-        ("secondary-w", Box::new(CloseTab)),
-        ("secondary-shift-b", Box::new(Build)),
-        ("f5", Box::new(Debug)),
-        ("secondary-f5", Box::new(Run)),
-        ("secondary-alt-p", Box::new(AttachToProcess)),
-        ("f9", Box::new(ToggleBreakpoint)),
-        ("f10", Box::new(StepOver)),
-        ("secondary-f10", Box::new(RunToCursor)),
-        ("secondary-shift-f10", Box::new(JumpToCursor)),
-        ("alt-f10", Box::new(ApplyChanges)),
-        ("f11", Box::new(StepInto)),
-        ("shift-f11", Box::new(StepOut)),
-        ("secondary-shift-t", Box::new(Test)),
-        ("shift-f5", Box::new(Stop)),
-        ("secondary-alt-k", Box::new(ShowCommit)),
-        ("secondary-shift-k", Box::new(vcs::Push)),
-        ("alt-9", Box::new(ShowLog)),
-        ("alt-f12", Box::new(ShowTerminal)),
-        ("f7", Box::new(NextChange)),
-        ("shift-f7", Box::new(PreviousChange)),
-        ("secondary-alt-s", Box::new(ShowSettings)),
-    ];
-    // `load` resolves `secondary` to Cmd on macOS and Ctrl elsewhere.
-    let bindings: Vec<KeyBinding> = keys
-        .into_iter()
-        .map(|(keys, action)| {
-            KeyBinding::load(keys, action, None, false, None, cx).expect("valid keystroke")
-        })
-        .collect();
-    cx.bind_keys(bindings);
-    let editor = Some("Input && mode == editor");
-    let find = Some("Find > Input");
-    let hint = Some("Hint > Input");
-    let template = Some("Template > Input && mode == editor");
-    let filling = Some("Filling > Input && mode == editor");
-    let graph = Some("Graph");
-    let explorer = Some("Explorer > Tree");
-    let [larger, smaller, fit] =
-        if cfg!(target_os = "macos") { ["cmd-=", "cmd--", "cmd-0"] } else { ["ctrl-=", "ctrl--", "ctrl-0"] };
-    cx.bind_keys([
-        KeyBinding::new("f12", GoToDefinition, editor),
-        KeyBinding::new("ctrl-f12", GoToImplementation, editor),
-        KeyBinding::new("shift-f12", FindUsages, editor),
-        KeyBinding::new("alt-\\", FileMembers, editor),
-        KeyBinding::new("alt-enter", ToggleCodeActions, editor),
-        KeyBinding::new("f2", Rename, editor),
-        KeyBinding::new("ctrl-r ctrl-r", Rename, editor),
-        KeyBinding::new("ctrl-k ctrl-d", FormatFile, editor),
-        KeyBinding::new("ctrl-space", ShowCompletions, editor),
-        KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
-        KeyBinding::new("ctrl-shift-space", ParameterInfo, editor),
-        KeyBinding::new("tab", NextPlace, template),
-        KeyBinding::new("shift-tab", PreviousPlace, filling),
-        KeyBinding::new("enter", AcceptPlace, filling),
-        KeyBinding::new("escape", LeaveTemplate, filling),
-        KeyBinding::new("down", NextSignature, hint),
-        KeyBinding::new("up", PreviousSignature, hint),
-        KeyBinding::new("escape", HideHint, hint),
-        KeyBinding::new("alt-a", ReplaceAll, find),
-        KeyBinding::new("down", NextMatch, find),
-        KeyBinding::new("up", PreviousMatch, find),
-        KeyBinding::new("escape", LeaveFind, find),
-        KeyBinding::new(larger, ZoomIn, graph),
-        KeyBinding::new(smaller, ZoomOut, graph),
-        KeyBinding::new(fit, ZoomToFit, graph),
-        KeyBinding::new("ctrl-space", ZoomToActive, graph),
-        KeyBinding::new("enter", OpenFile, explorer),
-        KeyBinding::new("delete", DeleteFile, explorer),
-        KeyBinding::new("f2", RenameFile, explorer),
-    ]);
-}
 
 struct Document {
     path: PathBuf,
@@ -1849,7 +1767,7 @@ impl Render for Workspace {
     }
 }
 
-fn button(id: &'static str, icon: icons::Glyph, tooltip: &'static str) -> Button {
+fn button(id: &'static str, icon: icons::Glyph, tooltip: impl Into<SharedString>) -> Button {
     frame::tool(id, icon, 24., tooltip, true)
 }
 
@@ -1885,17 +1803,18 @@ fn corners() -> Div {
 
 /// What the empty editor area offers.
 fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
-    let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
-    let mut rows = vec![("Open solution", format!("{ctrl}+Shift+O"))];
+    let mut rows: Vec<(&str, &dyn Action)> = vec![("Open solution", &OpenSolution)];
     if loaded {
         rows.extend([
-            ("Search everywhere", format!("{ctrl}+T")),
-            ("Build", format!("{ctrl}+Shift+B")),
-            ("Debug", "F5".into()),
-            ("Run", format!("{ctrl}+F5")),
-            ("Test", format!("{ctrl}+Shift+T")),
+            ("Search everywhere", &SearchEverywhere as &dyn Action),
+            ("Recent files", &RecentFiles),
+            ("Build", &Build),
+            ("Debug", &Debug),
+            ("Run", &Run),
+            ("Test", &Test),
         ]);
     }
+    let rows: Vec<_> = rows.into_iter().filter_map(|(name, action)| Some((name, keymap::keys_of(action, cx)?))).collect();
     let keys = cx.theme().foreground;
     div().flex().flex_col().gap_3().children(rows.into_iter().map(move |(name, key)| {
         div()

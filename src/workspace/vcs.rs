@@ -577,19 +577,19 @@ impl Workspace {
         let separator = || div().flex_none().my(px(5.)).mx(px(12.)).h(px(1.)).bg(look::EDGE.rgb());
 
         type Do = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
-        let actions: [(&str, icons::Glyph, &str, Do); 5] = [
-            ("Update project…", icons::UPDATE, "", |this, w, cx| this.update_project(&UpdateProject, w, cx)),
-            ("Commit…", icons::COMMIT, "Ctrl+Alt+K", |this, w, cx| this.show_commit(&ShowCommit, w, cx)),
-            ("Push…", icons::PUSH, "Ctrl+Shift+K", |this, w, cx| this.push(&Push, w, cx)),
-            ("Fetch", icons::FETCH, "", |this, w, cx| this.fetch(&Fetch, w, cx)),
-            ("New branch…", icons::ADD, "", |this, w, cx| this.new_branch(&NewBranch, w, cx)),
+        let actions: [(&str, icons::Glyph, &dyn Action, Do); 5] = [
+            ("Update project…", icons::UPDATE, &UpdateProject, |this, w, cx| this.update_project(&UpdateProject, w, cx)),
+            ("Commit…", icons::COMMIT, &ShowCommit, |this, w, cx| this.show_commit(&ShowCommit, w, cx)),
+            ("Push…", icons::PUSH, &Push, |this, w, cx| this.push(&Push, w, cx)),
+            ("Fetch", icons::FETCH, &Fetch, |this, w, cx| this.fetch(&Fetch, w, cx)),
+            ("New branch…", icons::ADD, &NewBranch, |this, w, cx| this.new_branch(&NewBranch, w, cx)),
         ];
         let actions: Vec<_> = actions
             .into_iter()
             .filter(|(name, ..)| name.to_lowercase().contains(&typed))
-            .map(|(name, icon, keys, act)| {
+            .map(|(name, icon, action, act)| {
                 row(name.into(), Some(icon), name.into())
-                    .child(div().text_color(quiet).child(keys))
+                    .child(div().text_color(quiet).children(keymap::keys_of(action, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_branches(window, cx);
                         act(this, window, cx);

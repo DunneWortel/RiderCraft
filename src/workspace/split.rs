@@ -406,7 +406,7 @@ impl Workspace {
                     }),
             )
             .child(
-                frame::tool(("close", index), icons::CLOSE, 18., "Close (Ctrl+W)", true)
+                frame::tool(("close", index), icons::CLOSE, 18., keymap::tip("Close", &CloseTab, cx), true)
                     .ml(px(-3.))
                     .rounded(px(4.))
                     .on_click(cx.listener(move |this, _, window, cx| {

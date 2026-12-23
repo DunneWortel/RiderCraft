@@ -1450,7 +1450,7 @@ impl Workspace {
                 .child(icons::RUN_CONFIG_LIVE)
                 .child(div().pt(px(1.)).child(session.name.clone()))
                 .child(
-                    frame::tool("end-session", icons::CLOSE, 18., "Stop (Shift+F5)", true)
+                    frame::tool("end-session", icons::CLOSE, 18., super::keymap::tip("Stop", &super::Stop, cx), true)
                         .ml(px(2.))
                         .rounded(px(4.))
                         .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
@@ -1469,7 +1469,7 @@ impl Workspace {
         };
         let restarts = session.is_some_and(|session| !session.lets_go && !session.tests);
         let applies = session.is_some_and(|session| !session.framework.is_empty() && !session.applying);
-        let stop = if lets_go { "Detach (Shift+F5)" } else { "Stop (Shift+F5)" };
+        let stop = if lets_go { super::keymap::tip("Detach", &super::Stop, cx) } else { super::keymap::tip("Stop", &super::Stop, cx) };
         let line = || frame::line(20.).mx(px(2.));
         let muted = session.is_some_and(|session| session.muted);
         let caught = self.debugger.all_exceptions;
@@ -1524,14 +1524,14 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.stop_debugging(cx))),
             )
             .child(line())
-            .child(step("resume-program", icons::RESUME, "Resume (F5)", "continue"))
+            .child(step("resume-program", icons::RESUME, super::keymap::tip("Resume", &super::Debug, cx), "continue"))
             .child(
                 frame::tool("pause", icons::PAUSE, 24., "Pause", running)
                     .on_click(cx.listener(|this, _, w, cx| this.pause(&Pause, w, cx))),
             )
-            .child(step("step-over", icons::STEP_OVER, "Step over (F10)", "next"))
-            .child(step("step-into", icons::STEP_INTO, "Step into (F11)", "stepIn"))
-            .child(step("step-out", icons::STEP_OUT, "Step out (Shift+F11)", "stepOut"))
+            .child(step("step-over", icons::STEP_OVER, super::keymap::tip("Step over", &StepOver, cx), "next"))
+            .child(step("step-into", icons::STEP_INTO, super::keymap::tip("Step into", &StepInto, cx), "stepIn"))
+            .child(step("step-out", icons::STEP_OUT, super::keymap::tip("Step out", &StepOut, cx), "stepOut"))
             .child(line())
             .child(breakpoints)
             .child(

@@ -177,7 +177,7 @@ impl Workspace {
                 .child(icons::DIFF)
                 .child(div().pt(px(1.)).child(compare.title()))
                 .child(
-                    frame::tool("close-change", icons::CLOSE, 18., "Close (Ctrl+W)", true)
+                    frame::tool("close-change", icons::CLOSE, 18., keymap::tip("Close", &CloseTab, cx), true)
                         .ml(px(-3.))
                         .rounded(px(4.))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -221,8 +221,8 @@ impl Workspace {
             .text_sm()
             .border_b_1()
             .border_color(look::FRAME.rgb())
-            .child(step("change-before", icons::UP, "Previous difference (Shift+F7)", false))
-            .child(step("change-after", icons::DOWN, "Next difference (F7)", true))
+            .child(step("change-before", icons::UP, keymap::tip("Previous difference", &PreviousChange, cx), false))
+            .child(step("change-after", icons::DOWN, keymap::tip("Next difference", &NextChange, cx), true))
             .child(
                 button("change-source", icons::EDIT, "Jump to source")
                     .on_click(cx.listener(|this, _, window, cx| this.open_changed(None, window, cx))),

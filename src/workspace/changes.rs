@@ -157,8 +157,8 @@ impl Workspace {
             .flex()
             .gap(px(2.))
             .p(px(3.))
-            .child(step("hunk-before", icons::UP, "Previous change (Shift+F7)", false))
-            .child(step("hunk-after", icons::DOWN, "Next change (F7)", true))
+            .child(step("hunk-before", icons::UP, keymap::tip("Previous change", &PreviousChange, cx), false))
+            .child(step("hunk-after", icons::DOWN, keymap::tip("Next change", &NextChange, cx), true))
             .child(button("hunk-undo", icons::REVERT, "Rollback lines").on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.peek = None;

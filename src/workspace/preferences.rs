@@ -1,15 +1,12 @@
 //! The settings dialog.
 
-use std::collections::BTreeMap;
-
 use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, InputState},
-    kbd::Kbd,
     scroll::ScrollableElement as _,
 };
 
-use super::{snippets::TemplateEditor, *};
+use super::{keymap::KeymapEditor, snippets::TemplateEditor, *};
 use crate::settings::{Appears, Look, Update};
 
 actions!([ShowSettings]);
@@ -157,46 +154,10 @@ pub(super) struct Preferences {
     shown: usize,
     search: Entity<InputState>,
     numbers: [Entity<InputState>; NUMBERS.len()],
-    keys: Vec<(String, String)>,
+    pub(super) keys: Entity<KeymapEditor>,
     pub(super) templates: Entity<TemplateEditor>,
     workspace: WeakEntity<Workspace>,
     _typing: Vec<Subscription>,
-}
-
-/// `GoToDefinition` as `Go to definition`.
-fn words(name: &str) -> String {
-    let mut words = String::new();
-    for c in name.rsplit("::").next().unwrap_or(name).chars() {
-        if c.is_uppercase() && !words.is_empty() {
-            words.push(' ');
-            words.extend(c.to_lowercase());
-        } else {
-            words.push(c);
-        }
-    }
-    words
-}
-
-/// The actions of the IDE and the keys they have, by name.
-fn keys(cx: &App) -> Vec<(String, String)> {
-    let mut keys = BTreeMap::<String, Vec<String>>::new();
-    for binding in cx.key_bindings().borrow().bindings() {
-        let name = binding.action().name();
-        // The components have namespaces, and keys for every move of the cursor.
-        let ours = ["GoToDefinition", "ToggleCodeActions", "ShowCompletions", "ShowHover"];
-        if name.contains("::") && !ours.iter().any(|ours| name.ends_with(&format!("::{ours}"))) {
-            continue;
-        }
-        let strokes = binding.keystrokes().iter().map(|key| {
-            Kbd::format(&Keystroke { modifiers: *key.modifiers(), key: key.key().into(), key_char: None })
-        });
-        let strokes = strokes.collect::<Vec<_>>().join(", ");
-        let known = keys.entry(words(name)).or_default();
-        if !known.contains(&strokes) {
-            known.push(strokes);
-        }
-    }
-    keys.into_iter().map(|(name, keys)| (name, keys.join("  or  "))).collect()
 }
 
 impl Preferences {
@@ -210,8 +171,9 @@ impl Preferences {
         let mut typing = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = this.query(cx);
-                if !this.found(this.shown, &query) {
-                    this.shown = (0..SECTIONS.len()).find(|at| this.found(*at, &query)).unwrap_or(this.shown);
+                this.keys.update(cx, |keys, cx| keys.look_for(&query, cx));
+                if !this.found(this.shown, &query, cx) {
+                    this.shown = (0..SECTIONS.len()).find(|at| this.found(*at, &query, cx)).unwrap_or(this.shown);
                 }
                 cx.notify();
             }
@@ -227,7 +189,8 @@ impl Preferences {
             }));
         }
         let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
-        Self { draft, shown: 0, search, numbers, keys: keys(cx), templates, workspace, _typing: typing }
+        let keys = cx.new(|_| KeymapEditor::new(&draft.keys));
+        Self { draft, shown: 0, search, numbers, keys, templates, workspace, _typing: typing }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -235,12 +198,12 @@ impl Preferences {
     }
 
     /// Whether what is searched for is on a page.
-    fn found(&self, at: usize, query: &str) -> bool {
+    fn found(&self, at: usize, query: &str, cx: &App) -> bool {
         let section = &SECTIONS[at];
         let has = |text: &str| text.to_lowercase().contains(query);
         has(section.name)
             || section.rows.iter().any(|row| has(row.label) || has(row.note))
-            || at == KEYMAP && self.keys.iter().any(|(name, keys)| has(name) || has(keys))
+            || at == KEYMAP && self.keys.read(cx).finds(query, cx)
     }
 
     #[cfg(test)]
@@ -267,13 +230,14 @@ impl Preferences {
     fn save(&self, window: &mut Window, cx: &mut App) {
         let mut draft = self.draft.clone();
         draft.snippets = self.templates.read(cx).own();
+        draft.keys = self.keys.read(cx).own();
         self.workspace.update(cx, |this, cx| this.apply_settings(draft, window, cx)).ok();
     }
 
     fn render_tree(&self, query: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut tree = div().id("sections").flex_1().min_h_0().flex().flex_col().overflow_y_scroll();
         let mut under = "";
-        for (at, section) in SECTIONS.iter().enumerate().filter(|(at, _)| self.found(*at, query)) {
+        for (at, section) in SECTIONS.iter().enumerate().filter(|(at, _)| self.found(*at, query, cx)) {
             if section.under != under {
                 under = section.under;
                 if !under.is_empty() {
@@ -292,6 +256,7 @@ impl Preferences {
                 .child(section.name)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shown = at;
+                    this.keys.update(cx, |keys, cx| keys.leave(cx));
                     cx.notify();
                 }));
             tree = tree.child(line);
@@ -377,20 +342,6 @@ impl Preferences {
             })
         })
     }
-
-    fn render_keys(&self, query: &str, cx: &App) -> impl IntoElement + use<> {
-        let whole = SECTIONS[KEYMAP].name.to_lowercase().contains(query);
-        let has = |text: &str| whole || text.to_lowercase().contains(query);
-        let quiet = cx.theme().muted_foreground;
-        let rows = self.keys.iter().filter(|(name, keys)| has(name) || has(keys)).map(|(name, keys)| {
-            div()
-                .flex()
-                .py(px(3.))
-                .child(div().w(px(280.)).child(SharedString::from(name.clone())))
-                .child(div().text_color(quiet).child(SharedString::from(keys.clone())))
-        });
-        div().flex().flex_col().children(rows.collect::<Vec<_>>())
-    }
 }
 
 impl Render for Preferences {
@@ -409,7 +360,6 @@ impl Render for Preferences {
             .flex_col()
             .gap(px(4.))
             .children(section.rows.iter().enumerate().map(|(at, row)| self.render_row(at, row, cx)).collect::<Vec<_>>())
-            .when(self.shown == KEYMAP, |page| page.child(self.render_keys(&query, cx)))
             .overflow_y_scrollbar();
         let side = div()
             .w(px(SIDE))
@@ -441,7 +391,9 @@ impl Render for Preferences {
                         .flex_col()
                         .gap(px(12.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title)))
-                        .child(if self.shown == TEMPLATES {
+                        .child(if self.shown == KEYMAP {
+                            div().flex_1().min_h_0().child(self.keys.clone()).into_any_element()
+                        } else if self.shown == TEMPLATES {
                             div().flex_1().min_h_0().child(self.templates.clone()).into_any_element()
                         } else {
                             page.into_any_element()
@@ -497,7 +449,6 @@ impl Workspace {
         });
     }
 
-    /// Takes over what was chosen, everywhere it shows.
     /// Takes over the theme, also in what was coloured before.
     pub(super) fn repaint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         look::repaint(cx);
@@ -508,9 +459,11 @@ impl Workspace {
         window.refresh();
     }
 
+    /// Takes over what was chosen, everywhere it shows.
     pub(super) fn apply_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let wraps = settings.soft_wrap;
         settings.set(cx);
+        keymap::bind(cx);
         look::resize(cx);
         self.repaint(window, cx);
         for document in &self.documents {
@@ -530,13 +483,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not everything: `test` is something else there.
-    use super::{KEYMAP, SECTIONS, TEMPLATES, words};
-
-    #[test]
-    fn names_of_actions_are_words() {
-        assert_eq!(words("GoToDefinition"), "Go to definition");
-        assert_eq!(words("editor::ShowHover"), "Show hover");
-    }
+    use super::{KEYMAP, SECTIONS, TEMPLATES};
 
     #[test]
     fn the_keymap_has_its_place() {

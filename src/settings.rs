@@ -100,6 +100,8 @@ pub struct Settings {
     pub show_problems: bool,
     /// Live templates that are not as they came.
     pub snippets: Vec<Snippet>,
+    /// The keys of commands that do not have those they came with.
+    pub keys: BTreeMap<String, Vec<String>>,
     pub balloons: bool,
     pub appears: BTreeMap<Group, Appears>,
 }
@@ -129,6 +131,7 @@ impl Default for Settings {
             show_output: true,
             show_problems: true,
             snippets: Vec::new(),
+            keys: BTreeMap::new(),
             balloons: true,
             appears: BTreeMap::new(),
         }

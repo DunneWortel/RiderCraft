@@ -1,0 +1,493 @@
+//! Which keys do what, and the page of the settings that changes them.
+
+use std::collections::{BTreeMap, HashMap};
+
+use gpui_kit::component::{kbd::Kbd, scroll::ScrollableElement as _};
+
+use super::*;
+
+/// Where the keys of a command work.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Anywhere,
+    Editor,
+    Find,
+    Graph,
+    Explorer,
+}
+
+impl Place {
+    fn context(self) -> Option<&'static str> {
+        match self {
+            Self::Anywhere => None,
+            Self::Editor => Some("Input && mode == editor"),
+            Self::Find => Some("Find > Input"),
+            Self::Graph => Some("Graph"),
+            Self::Explorer => Some("Explorer > Tree"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Anywhere => "",
+            Self::Editor => "Editor",
+            Self::Find => "Find in files",
+            Self::Graph => "Parallel stacks",
+            Self::Explorer => "Explorer",
+        }
+    }
+
+    fn meets(self, other: Self) -> bool {
+        self == other || self == Self::Anywhere || other == Self::Anywhere
+    }
+}
+
+struct Command {
+    place: Place,
+    action: Box<dyn Action>,
+    /// As it comes. `secondary` is Cmd on macOS and Ctrl elsewhere.
+    keys: &'static [&'static str],
+}
+
+impl Command {
+    /// What it is called in the settings file.
+    fn id(&self) -> &'static str {
+        id(&*self.action)
+    }
+
+    fn keys(&self, own: &Own, cx: &App) -> Vec<String> {
+        match own.get(self.id()) {
+            Some(keys) => keys.iter().filter_map(|keys| normal(keys, cx)).collect(),
+            None => self.came(cx),
+        }
+    }
+
+    fn came(&self, cx: &App) -> Vec<String> {
+        self.keys.iter().filter_map(|keys| normal(keys, cx)).collect()
+    }
+}
+
+/// The keys of the commands that do not have those they came with.
+type Own = BTreeMap<String, Vec<String>>;
+
+fn id(action: &dyn Action) -> &'static str {
+    let name = action.name();
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+fn commands() -> Vec<Command> {
+    use Place::*;
+    fn row<A: Action>(place: Place, action: A, keys: &'static [&'static str]) -> Command {
+        Command { place, action: Box::new(action), keys }
+    }
+    vec![
+        row(Anywhere, NewSolution, &[]),
+        row(Anywhere, OpenSolution, &["secondary-shift-o"]),
+        row(Anywhere, SearchEverywhere, &["secondary-t"]),
+        row(Anywhere, RecentFiles, &["secondary-e"]),
+        row(Anywhere, FindInFiles, &["secondary-shift-f"]),
+        row(Anywhere, ReplaceInFiles, &["secondary-shift-h"]),
+        row(Anywhere, Back, &["secondary-alt-left"]),
+        row(Anywhere, Forward, &["secondary-alt-right"]),
+        row(Anywhere, Save, &["secondary-s"]),
+        row(Anywhere, SaveAll, &["secondary-shift-s"]),
+        row(Anywhere, CloseTab, &["secondary-w"]),
+        row(Anywhere, split::CloseOtherTabs, &[]),
+        row(Anywhere, split::CloseAllTabs, &[]),
+        row(Anywhere, split::SplitRight, &[]),
+        row(Anywhere, split::SplitDown, &[]),
+        row(Anywhere, split::SplitAndMoveRight, &[]),
+        row(Anywhere, split::Unsplit, &[]),
+        row(Anywhere, split::NextSplitter, &[]),
+        row(Anywhere, Build, &["secondary-shift-b"]),
+        row(Anywhere, Run, &["secondary-f5"]),
+        row(Anywhere, Debug, &["f5"]),
+        row(Anywhere, Test, &["secondary-shift-t"]),
+        row(Anywhere, Stop, &["shift-f5"]),
+        row(Anywhere, EditConfigurations, &[]),
+        row(Anywhere, AttachToProcess, &["secondary-alt-p"]),
+        row(Anywhere, debug::Pause, &[]),
+        row(Anywhere, ToggleBreakpoint, &["f9"]),
+        row(Anywhere, StepOver, &["f10"]),
+        row(Anywhere, StepInto, &["f11"]),
+        row(Anywhere, StepOut, &["shift-f11"]),
+        row(Anywhere, RunToCursor, &["secondary-f10"]),
+        row(Anywhere, JumpToCursor, &["secondary-shift-f10"]),
+        row(Anywhere, ApplyChanges, &["alt-f10"]),
+        row(Anywhere, ShowCommit, &["secondary-alt-k"]),
+        row(Anywhere, vcs::Push, &["secondary-shift-k"]),
+        row(Anywhere, vcs::UpdateProject, &[]),
+        row(Anywhere, vcs::Fetch, &[]),
+        row(Anywhere, vcs::NewBranch, &[]),
+        row(Anywhere, ShowLog, &["alt-9"]),
+        row(Anywhere, NextChange, &["f7"]),
+        row(Anywhere, PreviousChange, &["shift-f7"]),
+        row(Anywhere, ShowTerminal, &["alt-f12"]),
+        row(Anywhere, ShowPackages, &[]),
+        row(Anywhere, ShowSettings, &["secondary-alt-s"]),
+        row(Anywhere, ParameterInfo, &["secondary-p", "ctrl-shift-space"]),
+        row(Editor, GoToDefinition, &["f12"]),
+        row(Editor, GoToImplementation, &["ctrl-f12"]),
+        row(Editor, FindUsages, &["shift-f12"]),
+        row(Editor, FileMembers, &["alt-\\"]),
+        row(Editor, ToggleCodeActions, &["alt-enter"]),
+        row(Editor, Rename, &["f2", "ctrl-r ctrl-r"]),
+        row(Editor, FormatFile, &["ctrl-k ctrl-d"]),
+        row(Editor, ShowCompletions, &["ctrl-space"]),
+        row(Editor, ShowHover, &["ctrl-k ctrl-i"]),
+        row(Find, ReplaceAll, &["alt-a"]),
+        row(Graph, ZoomIn, &["secondary-="]),
+        row(Graph, ZoomOut, &["secondary--"]),
+        row(Graph, ZoomToFit, &["secondary-0"]),
+        row(Graph, ZoomToActive, &["ctrl-space"]),
+        row(Explorer, OpenFile, &["enter"]),
+        row(Explorer, DeleteFile, &["delete"]),
+        row(Explorer, RenameFile, &["f2"]),
+    ]
+}
+
+/// Keys that move within something open, which are always the same.
+fn fixed() -> [KeyBinding; 11] {
+    let find = Some("Find > Input");
+    let hint = Some("Hint > Input");
+    let template = Some("Template > Input && mode == editor");
+    let filling = Some("Filling > Input && mode == editor");
+    [
+        KeyBinding::new("tab", NextPlace, template),
+        KeyBinding::new("shift-tab", PreviousPlace, filling),
+        KeyBinding::new("enter", AcceptPlace, filling),
+        KeyBinding::new("escape", LeaveTemplate, filling),
+        KeyBinding::new("down", NextSignature, hint),
+        KeyBinding::new("up", PreviousSignature, hint),
+        KeyBinding::new("escape", HideHint, hint),
+        KeyBinding::new("down", NextMatch, find),
+        KeyBinding::new("up", PreviousMatch, find),
+        KeyBinding::new("escape", LeaveFind, find),
+        KeyBinding::new("shift-escape", LeaveFind, find),
+    ]
+}
+
+/// One or two strokes in the way that they are kept, or nothing if they are no keys.
+fn normal(keys: &str, cx: &App) -> Option<String> {
+    let os = cx.platform_info().os;
+    let strokes = keys.split_whitespace().map(|stroke| Some(Keystroke::parse_with_os(stroke, os).ok()?.unparse(os)));
+    strokes.collect::<Option<Vec<_>>>().filter(|strokes| !strokes.is_empty()).map(|strokes| strokes.join(" "))
+}
+
+/// `ctrl-k ctrl-d` as it is written for people.
+fn shown(keys: &str, cx: &App) -> String {
+    let os = cx.platform_info().os;
+    let strokes = keys.split_whitespace().filter_map(|stroke| Keystroke::parse_with_os(stroke, os).ok());
+    strokes.map(|stroke| Kbd::format(&stroke)).collect::<Vec<_>>().join(", ")
+}
+
+/// What was bound besides the commands, and what these have.
+struct Bound {
+    others: Vec<KeyBinding>,
+    shown: HashMap<&'static str, SharedString>,
+}
+
+impl Global for Bound {}
+
+/// Gives every command the keys that the settings have for it.
+pub fn bind(cx: &mut App) {
+    let others = match cx.has_global::<Bound>() {
+        true => cx.remove_global::<Bound>().others,
+        false => cx.key_bindings().borrow().bindings().cloned().collect(),
+    };
+    let own = Settings::of(cx).keys.clone();
+    let (mut bindings, mut first) = (Vec::new(), HashMap::new());
+    for command in commands() {
+        let keys = command.keys(&own, cx);
+        if let Some(keys) = keys.first() {
+            first.insert(command.id(), shown(keys, cx).into());
+        }
+        // Chosen keys also count where a field would use them for itself.
+        let fields = command.place == Place::Anywhere && own.contains_key(command.id());
+        let places = [command.place.context()].into_iter().chain(fields.then_some(Some("Input")));
+        for place in places {
+            let place = place.map(|place| Rc::new(KeyBindingContextPredicate::parse(place).expect("valid context")));
+            bindings.extend(keys.iter().filter_map(|keys| {
+                KeyBinding::load(keys, command.action.boxed_clone(), place.clone(), false, None, cx).ok()
+            }));
+        }
+    }
+    cx.clear_key_bindings();
+    cx.bind_keys(others.iter().cloned());
+    cx.bind_keys(bindings);
+    cx.bind_keys(fixed());
+    cx.set_global(Bound { others, shown: first });
+}
+
+/// The keys of a command, if it has some.
+pub(super) fn keys_of(action: &dyn Action, cx: &App) -> Option<SharedString> {
+    cx.try_global::<Bound>()?.shown.get(id(action)).cloned()
+}
+
+/// A name with the keys that do the same, for a tooltip.
+pub(super) fn tip(name: &str, action: &dyn Action, cx: &App) -> SharedString {
+    match keys_of(action, cx) {
+        Some(keys) => format!("{name} ({keys})").into(),
+        None => name.to_string().into(),
+    }
+}
+
+/// `GoToDefinition` as `Go to definition`.
+fn words(name: &str) -> String {
+    let mut words = String::new();
+    for c in name.chars() {
+        if c.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+            words.extend(c.to_lowercase());
+        } else {
+            words.push(c);
+        }
+    }
+    words
+}
+
+/// Keys that are being pressed for a command.
+struct Recording {
+    command: usize,
+    strokes: Vec<Keystroke>,
+    _keys: Subscription,
+}
+
+/// The page that lists the commands and changes their keys.
+pub(super) struct KeymapEditor {
+    commands: Vec<Command>,
+    own: Own,
+    query: String,
+    recording: Option<Recording>,
+    /// What happened to other commands.
+    note: Option<SharedString>,
+}
+
+impl KeymapEditor {
+    pub fn new(own: &Own) -> Self {
+        Self { commands: commands(), own: own.clone(), query: String::new(), recording: None, note: None }
+    }
+
+    pub fn own(&self) -> Own {
+        self.own.clone()
+    }
+
+    pub fn look_for(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.query = query.to_string();
+        self.leave(cx);
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.note = None;
+        cx.notify();
+    }
+
+    pub fn finds(&self, query: &str, cx: &App) -> bool {
+        self.commands.iter().any(|command| self.matches(command, query, cx))
+    }
+
+    fn matches(&self, command: &Command, query: &str, cx: &App) -> bool {
+        words(command.id()).to_lowercase().contains(query)
+            || command.keys(&self.own, cx).iter().any(|keys| shown(keys, cx).to_lowercase().contains(query))
+    }
+
+    fn put(&mut self, at: usize, keys: Vec<String>, cx: &App) {
+        let command = &self.commands[at];
+        if keys == command.came(cx) {
+            self.own.remove(command.id());
+        } else {
+            self.own.insert(command.id().to_string(), keys);
+        }
+    }
+
+    fn record(&mut self, command: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (this, ours) = (cx.weak_entity(), window.window_handle());
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == ours {
+                let stroke = event.keystroke.clone();
+                this.update(cx, |this, cx| this.press(stroke, cx)).ok();
+                cx.stop_propagation();
+            }
+        });
+        self.note = None;
+        self.recording = Some(Recording { command, strokes: Vec::new(), _keys: keys });
+        cx.notify();
+    }
+
+    fn press(&mut self, mut stroke: Keystroke, cx: &mut Context<Self>) {
+        let Some(recording) = &mut self.recording else { return };
+        stroke.key_char = None;
+        let held = stroke.modifiers.modified();
+        match stroke.key.as_str() {
+            "escape" if !held => return self.leave(cx),
+            "enter" if !held && !recording.strokes.is_empty() => return self.accept(cx),
+            _ => {}
+        }
+        let modifiers = stroke.modifiers;
+        let function = stroke.key.strip_prefix('f').is_some_and(|number| number.parse::<u32>().is_ok());
+        let types = !(modifiers.control || modifiers.alt || modifiers.platform || function);
+        let explorer = self.commands[recording.command].place == Place::Explorer;
+        if types && !(explorer && stroke.key.chars().count() > 1) {
+            self.note = Some("Keys that type need Ctrl or Alt with them.".into());
+        } else {
+            self.note = None;
+            if recording.strokes.len() == 2 {
+                recording.strokes.clear();
+            }
+            recording.strokes.push(stroke);
+        }
+        cx.notify();
+    }
+
+    /// Gives the pressed keys to the command, and takes them from others.
+    fn accept(&mut self, cx: &mut Context<Self>) {
+        let Some(Recording { command: at, strokes, .. }) = self.recording.take() else { return };
+        let os = cx.platform_info().os;
+        let pressed = strokes.iter().map(|stroke| stroke.unparse(os)).collect::<Vec<_>>().join(" ");
+        let mut keys = self.commands[at].keys(&self.own, cx);
+        if !pressed.is_empty() && !keys.contains(&pressed) {
+            keys.push(pressed.clone());
+            self.put(at, keys, cx);
+        }
+        self.note = self.take(at, &pressed, cx);
+        cx.notify();
+    }
+
+    /// Leaves keys to one command, and tells who had them.
+    fn take(&mut self, at: usize, pressed: &String, cx: &App) -> Option<SharedString> {
+        let place = self.commands[at].place;
+        let mut losers = Vec::new();
+        for other in 0..self.commands.len() {
+            let command = &self.commands[other];
+            let mut keys = command.keys(&self.own, cx);
+            if other != at && command.place.meets(place) && keys.contains(pressed) {
+                losers.push(words(command.id()));
+                keys.retain(|keys| keys != pressed);
+                self.put(other, keys, cx);
+            }
+        }
+        let had = losers.join("” and “");
+        (!losers.is_empty()).then(|| format!("{} was taken from “{had}”.", shown(pressed, cx)).into())
+    }
+
+    fn remove(&mut self, at: usize, keys: &str, cx: &mut Context<Self>) {
+        let mut left = self.commands[at].keys(&self.own, cx);
+        left.retain(|other| other != keys);
+        self.put(at, left, cx);
+        self.leave(cx);
+    }
+
+    fn restore(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.own.remove(self.commands[at].id());
+        self.leave(cx);
+        let taken = self.commands[at].came(cx).iter().filter_map(|keys| self.take(at, keys, cx)).last();
+        self.note = taken;
+    }
+
+    #[cfg(test)]
+    pub fn record_for(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.commands.iter().position(|command| command.id() == name).unwrap();
+        self.record(at, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn restore_for(&mut self, name: &str, cx: &mut Context<Self>) {
+        let at = self.commands.iter().position(|command| command.id() == name).unwrap();
+        self.restore(at, cx);
+    }
+
+    #[cfg(test)]
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    fn render_command(&self, at: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let command = &self.commands[at];
+        let quiet = cx.theme().muted_foreground;
+        let line = div().flex().items_center().gap(px(6.)).min_h(px(26.));
+        let name = div().w(px(210.)).flex_none().child(SharedString::from(words(command.id())));
+        let place = div().w(px(100.)).flex_none().text_xs().text_color(quiet).child(command.place.name());
+        let line = line.child(name).child(place);
+        if let Some(recording) = self.recording.as_ref().filter(|recording| recording.command == at) {
+            let pressed = recording.strokes.iter().map(Kbd::format).collect::<Vec<_>>().join(", ");
+            let text = if pressed.is_empty() { "Press the keys…".to_string() } else { pressed };
+            let some = !recording.strokes.is_empty();
+            let field = div()
+                .h(px(22.))
+                .min_w(px(120.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(look::FOCUS.rgb())
+                .when(!some, |field| field.text_color(quiet))
+                .child(SharedString::from(text));
+            let button = |id: &'static str, label: &'static str| Button::new(id).ghost().xsmall().label(label);
+            return line
+                .child(field)
+                .child(button("take-keys", "Accept (Enter)").disabled(!some).on_click(cx.listener(|this, _, _, cx| this.accept(cx))))
+                .child(button("leave-keys", "Cancel (Esc)").on_click(cx.listener(|this, _, _, cx| this.leave(cx))));
+        }
+        let keys = command.keys(&self.own, cx).into_iter().enumerate().map(|(nth, keys)| {
+            let text = SharedString::from(shown(&keys, cx));
+            let remove = frame::tool(("remove-keys", at * 10 + nth), icons::CLOSE, 14., "Remove", true)
+                .on_click(cx.listener(move |this, _, _, cx| this.remove(at, &keys, cx)));
+            div()
+                .h(px(22.))
+                .pl(px(6.))
+                .pr(px(3.))
+                .gap(px(3.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .bg(look::CHIP.rgb())
+                .child(text)
+                .child(remove)
+        });
+        let keys = keys.collect::<Vec<_>>();
+        let add = frame::tool(("add-keys", at), icons::ADD, 22., "Add keys", true)
+            .on_click(cx.listener(move |this, _, window, cx| this.record(at, window, cx)));
+        let restore = self.own.contains_key(command.id()).then(|| {
+            Button::new(("restore-keys", at))
+                .ghost()
+                .xsmall()
+                .label("Restore")
+                .on_click(cx.listener(move |this, _, _, cx| this.restore(at, cx)))
+        });
+        line.children(keys).child(add).children(restore)
+    }
+}
+
+impl Render for KeymapEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let whole = "keymap".contains(&self.query);
+        let found = |at: &usize| whole || self.matches(&self.commands[*at], &self.query, cx);
+        let found: Vec<usize> = (0..self.commands.len()).filter(found).collect();
+        let rows = found.into_iter().map(|at| self.render_command(at, cx)).collect::<Vec<_>>();
+        let note = self.note.clone().unwrap_or_else(|| "One or two strokes for each. Changes count after OK.".into());
+        let note = div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(note);
+        let list = div().id("commands").flex_1().min_h_0().flex().flex_col().children(rows).overflow_y_scrollbar();
+        div().size_full().flex().flex_col().gap(px(8.)).child(list).child(note)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{commands, words};
+
+    #[test]
+    fn names_of_actions_are_words() {
+        assert_eq!(words("GoToDefinition"), "Go to definition");
+    }
+
+    #[test]
+    fn every_command_is_there_once() {
+        let mut names: Vec<_> = commands().iter().map(|command| command.id()).collect();
+        let all = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), all);
+    }
+}
