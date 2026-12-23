@@ -1,0 +1,209 @@
+//! What the user can choose, kept in a file between runs.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use gpui_kit::{App, BorrowAppContext as _, Global};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// What a notification is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Group {
+    Build,
+    Tests,
+    Git,
+    Files,
+    Server,
+}
+
+impl Group {
+    pub const ALL: [Self; 5] = [Self::Build, Self::Tests, Self::Git, Self::Files, Self::Server];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Build => "Build and run",
+            Self::Tests => "Unit tests",
+            Self::Git => "Version control",
+            Self::Files => "Files",
+            Self::Server => "C# support",
+        }
+    }
+}
+
+/// Where a notification appears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appears {
+    /// Over the window for a while, and in the list.
+    #[default]
+    Balloon,
+    List,
+    Nowhere,
+}
+
+/// How commits of others are brought into a branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    #[default]
+    Ask,
+    Merge,
+    Rebase,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The colour behind the title bar.
+    pub tint: bool,
+    /// Where the open file is, in the status bar.
+    pub breadcrumb: bool,
+    /// Opens the last solution at the start.
+    pub reopen: bool,
+    /// Saves files when another program is switched to.
+    pub autosave: bool,
+    pub code_size: f32,
+    /// In sizes of the font.
+    pub line_height: f32,
+    pub ligatures: bool,
+    pub line_numbers: bool,
+    pub soft_wrap: bool,
+    pub guides: bool,
+    pub margin: bool,
+    pub margin_at: u32,
+    /// How often members are used, above them.
+    pub usages: bool,
+    /// Names of parameters and types, between the code.
+    pub hints: bool,
+    /// What changed since the last commit, beside the code.
+    pub changes: bool,
+    pub update: Update,
+    pub side_by_side: bool,
+    /// Lists the commits before they are pushed.
+    pub ask_push: bool,
+    pub show_output: bool,
+    pub show_problems: bool,
+    pub balloons: bool,
+    pub appears: BTreeMap<Group, Appears>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            tint: true,
+            breadcrumb: true,
+            reopen: true,
+            autosave: true,
+            code_size: 13.,
+            line_height: 1.7,
+            ligatures: false,
+            line_numbers: true,
+            soft_wrap: false,
+            guides: true,
+            margin: true,
+            margin_at: 120,
+            usages: true,
+            hints: true,
+            changes: true,
+            update: Update::Ask,
+            side_by_side: true,
+            ask_push: true,
+            show_output: true,
+            show_problems: true,
+            balloons: true,
+            appears: BTreeMap::new(),
+        }
+    }
+}
+
+impl Global for Settings {}
+
+impl Settings {
+    /// Reads the file, if that was not done yet.
+    pub fn start(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            let mut settings: Self = read("settings.json").unwrap_or_default();
+            settings.limit();
+            cx.set_global(settings);
+        }
+    }
+
+    pub fn of(cx: &App) -> &Self {
+        cx.global()
+    }
+
+    pub fn set(mut self, cx: &mut App) {
+        self.limit();
+        write("settings.json", &self);
+        cx.update_global(|settings: &mut Self, _| *settings = self);
+    }
+
+    /// Keeps numbers that someone typed into the file within what can be shown.
+    fn limit(&mut self) {
+        let within = |value: f32, from: f32, to: f32, usual| if value.is_finite() { value.clamp(from, to) } else { usual };
+        self.code_size = within(self.code_size, 6., 40., 13.);
+        self.line_height = within(self.line_height, 1., 3., 1.7);
+        self.margin_at = self.margin_at.clamp(1, 1000);
+    }
+
+    pub fn appears(&self, group: Group) -> Appears {
+        match self.appears.get(&group).copied().unwrap_or_default() {
+            Appears::Balloon if !self.balloons => Appears::List,
+            appears => appears,
+        }
+    }
+}
+
+/// The solution that was open last.
+pub fn last_solution() -> Option<PathBuf> {
+    read::<PathBuf>("last.json").filter(|path| path.is_file())
+}
+
+pub fn opened(solution: &Path) {
+    write("last.json", &solution);
+}
+
+fn file(name: &str) -> Option<PathBuf> {
+    // Tests neither depend on what the user chose nor change it.
+    if cfg!(test) { None } else { Some(dirs::data_local_dir()?.join("RiderCraft").join(name)) }
+}
+
+fn read<T: DeserializeOwned>(name: &str) -> Option<T> {
+    let text = std::fs::read(file(name)?).ok()?;
+    serde_json::from_slice(&text).inspect_err(|error| log::warn!("{name}: {error}")).ok()
+}
+
+fn write<T: Serialize>(name: &str, value: &T) {
+    let Some(path) = file(name) else { return };
+    let text = serde_json::to_vec_pretty(value).expect("plain values");
+    let done = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, text));
+    if let Err(error) = done {
+        log::warn!("{}: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_file_lacks_is_as_usual() {
+        let mut read: Settings = serde_json::from_str(
+            r#"{"code_size": 400, "appears": {"git": "list", "tests": "nowhere"}, "of a later version": 1}"#,
+        )
+        .unwrap();
+        read.limit();
+        assert_eq!(read.code_size, 40.);
+        assert!(read.line_numbers);
+        assert_eq!(read.appears(Group::Git), Appears::List);
+        assert_eq!(read.appears(Group::Build), Appears::Balloon);
+        read.balloons = false;
+        assert_eq!(read.appears(Group::Build), Appears::List);
+        assert_eq!(read.appears(Group::Tests), Appears::Nowhere);
+        let again: Settings = serde_json::from_str(&serde_json::to_string(&read).unwrap()).unwrap();
+        assert_eq!(again, read);
+    }
+}

@@ -44,6 +44,8 @@ pub const ACTIVE_NUMBER: u32 = 0x808080;
 pub const GUIDE: u32 = 0x404040;
 /// Problems next to the scrollbar.
 pub const ERROR: u32 = 0xdb5c5c;
+/// Text that does something when it is clicked.
+pub const LINK: u32 = 0x6b9bfa;
 pub const WARNING: u32 = 0xd9b72b;
 /// On breakpoints that the debugger found code for.
 pub const CHECK: u32 = 0xdfe1e5;

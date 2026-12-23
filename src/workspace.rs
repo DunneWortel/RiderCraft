@@ -35,6 +35,7 @@ use crate::{
     look,
     lsp::{self, Client},
     search::{Chosen, Search},
+    settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
 };
 
@@ -50,6 +51,7 @@ mod hint;
 mod page;
 mod testing;
 mod heap;
+mod notices;
 mod tables;
 mod views;
 #[cfg(test)]
@@ -64,6 +66,7 @@ pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use disk::Disk;
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
+use notices::{Level, Notice, Notices};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use page::Page;
 use testing::{TestRun, Tests};
@@ -272,6 +275,7 @@ pub struct Workspace {
     debugger: Debugger,
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
+    notices: Notices,
     stopped: bool,
     status: SharedString,
     server: Option<Client>,
@@ -285,6 +289,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Settings::start(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let this = cx.entity().downgrade();
@@ -317,6 +322,7 @@ impl Workspace {
             debugger: Debugger::new(window, cx),
             hint: None,
             job: None,
+            notices: Notices::default(),
             stopped: false,
             status: SharedString::default(),
             server: None,
@@ -536,6 +542,8 @@ impl Workspace {
                     lsp::Event::Exited => {
                         this.server = None;
                         this.server_status = "C# support stopped; open the solution again to restart it".into();
+                        let notice = Notice::new(Group::Server, Level::Error, "C# support stopped");
+                        this.notify(notice.text("Open the solution again to restart it."), cx);
                     }
                 }
                 for index in 0..this.documents.len() {
@@ -1110,7 +1118,23 @@ impl Workspace {
                         self.launch(project, window, cx);
                     }
                 }
-                None => self.set_status(status, cx),
+                None => {
+                    if task != Task::Run && code != Some(0) && !self.stopped {
+                        let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                        let notice = Notice::new(Group::Build, Level::Error, status.clone());
+                        let notice = match errors {
+                            0 => notice.action("Show Output", |this, _, cx| this.show_panel(Panel::Output, cx)),
+                            1 => notice.text("1 error").action("Show Problems", |this, _, cx| {
+                                this.show_panel(Panel::Problems, cx);
+                            }),
+                            _ => notice.text(format!("{errors} errors")).action("Show Problems", |this, _, cx| {
+                                this.show_panel(Panel::Problems, cx);
+                            }),
+                        };
+                        self.notify(notice, cx);
+                    }
+                    self.set_status(status, cx);
+                }
             }
         }
         cx.notify();
@@ -1132,6 +1156,11 @@ impl Workspace {
             self.stopped = true;
             job.stop();
         }
+    }
+
+    fn show_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.panel = Some(panel);
+        cx.notify();
     }
 
     fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1527,7 +1556,20 @@ impl Render for Workspace {
                                                             .child(self.render_explorer(cx)),
                                                     ),
                                             )
-                                            .child(resizable_panel().child(self.render_editors(cx))),
+                                            .child(resizable_panel().child(self.render_editors(cx)))
+                                            .child(
+                                                resizable_panel()
+                                                    .visible(self.notices.open)
+                                                    .size(px(323. + frame::GAP))
+                                                    .size_range(px(200.)..px(700.))
+                                                    .fixed()
+                                                    .child(
+                                                        div()
+                                                            .size_full()
+                                                            .pl(px(frame::GAP))
+                                                            .child(self.render_notices(cx)),
+                                                    ),
+                                            ),
                                     ),
                                 ),
                             )
@@ -1543,6 +1585,7 @@ impl Render for Workspace {
                     .child(self.render_right_strip(cx)),
             )
             .child(self.render_status_bar(cx))
+            .child(self.render_balloons(cx))
     }
 }
 

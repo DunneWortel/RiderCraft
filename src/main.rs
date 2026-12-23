@@ -11,6 +11,7 @@ mod look;
 mod lsp;
 mod processes;
 mod search;
+mod settings;
 mod solution;
 mod symbols;
 mod testing;
@@ -34,6 +35,7 @@ fn main() {
 
     gpui_kit::application().with_assets(look::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        settings::Settings::start(cx);
         look::apply(cx);
         workspace::bind_keys(cx);
         let options = WindowOptions {

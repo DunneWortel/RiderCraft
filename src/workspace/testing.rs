@@ -10,7 +10,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Panel, Task, Workspace};
+use super::{Level, Notice, Panel, Task, Workspace};
+use crate::settings::Group;
 use crate::{
     icons,
     look,
@@ -233,6 +234,16 @@ impl Workspace {
                 }
                 // Such as a test host that crashed.
                 let more = failed && counts.failed == 0 || stopped;
+                if !stopped {
+                    let bad = failed || counts.failed > 0;
+                    let (level, title) = match bad {
+                        true => (Level::Error, "Tests failed"),
+                        false => (Level::Success, "Tests passed"),
+                    };
+                    let notice = Notice::new(Group::Tests, level, title).text(counts.text());
+                    let show = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.show_panel(Panel::Tests, cx);
+                    this.notify(notice.action("Show Tests", show), cx);
+                }
                 this.set_status(if more { format!("{status}: {}", counts.text()) } else { counts.text() }, cx);
             })
             .ok();

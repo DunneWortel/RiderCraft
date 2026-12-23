@@ -6096,6 +6096,7 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "gpui_renderer_wgpu",
+ "jiff 1.1.1",
  "log",
  "lsp-types",
  "miniz_oxide 0.9.1",
@@ -6104,8 +6105,10 @@ dependencies = [
  "ridercraft-debugger",
  "ropey",
  "roxmltree",
+ "serde",
  "serde_json",
  "sha2",
+ "similar",
  "url",
 ]
 

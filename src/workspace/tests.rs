@@ -3,6 +3,7 @@
 use crate::workspace::{View, graph::Change, tables::{parents, sorted_modules}};
 use std::{
     path::PathBuf,
+    time::Duration,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -12,7 +13,8 @@ use gpui_kit::{AppContext as _, Entity, SharedString, TestAppContext, VisualTest
 
 use serde_json::{Value, json};
 
-use super::{Panel, Workspace};
+use super::{Level, Notice, Panel, Workspace};
+use crate::settings::Group;
 use crate::{
     debug,
     lsp::{self, Client},
@@ -1271,4 +1273,22 @@ fn running_programs_are_listed_and_narrowed(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), [3]);
     programs.update(cx, |programs, cx| programs.narrow("1", cx));
     assert_eq!(shown(cx), [1]);
+}
+
+#[gpui_kit::test]
+fn notifications_appear_and_are_listed(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let count = |this: &Workspace| (this.notices.list.len(), this.notices.balloons.len(), this.notices.unread);
+    this.update(cx, |this, cx| this.notify(Notice::new(Group::Git, Level::Info, "One").text("a\nb"), cx));
+    cx.run_until_parked();
+    assert_eq!(this.read_with(cx, |this, _| count(this)), (1, 1, true));
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(this.read_with(cx, |this, _| count(this)), (1, 0, true));
+    this.update(cx, |this, cx| this.toggle_notices(cx));
+    this.update(cx, |this, cx| this.notify(Notice::new(Group::Git, Level::Error, "Two"), cx));
+    cx.run_until_parked();
+    assert_eq!(this.read_with(cx, |this, _| count(this)), (2, 0, false));
+    this.read_with(cx, |this, _| assert_eq!(this.notices.list[0].title, "Two"));
 }

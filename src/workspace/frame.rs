@@ -301,9 +301,20 @@ impl Workspace {
     pub(super) fn render_right_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         strip()
             .w(px(40.))
+            .child(self.render_bell(cx))
             .child(div().flex_1())
             .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests", Panel::Tests, cx))
             .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files", Panel::Find, cx))
+    }
+
+    fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shown = self.notices.open;
+        let bell = strip_button("toggle-notices", icons::NOTICES_WINDOW, "Notifications", shown)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_notices(cx)));
+        let dot = self.notices.unread.then(|| {
+            div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(rgb(look::CHOSEN))
+        });
+        div().flex_none().relative().child(bell).children(dot)
     }
 
     fn toggle(
