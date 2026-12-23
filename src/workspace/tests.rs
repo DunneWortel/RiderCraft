@@ -25,6 +25,7 @@ mod files;
 mod git;
 mod packages;
 mod settings;
+mod snippets;
 mod split;
 mod terminal;
 

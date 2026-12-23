@@ -16,6 +16,7 @@ mod processes;
 mod recent;
 mod search;
 mod settings;
+mod snippets;
 mod solution;
 mod symbols;
 mod terminal;

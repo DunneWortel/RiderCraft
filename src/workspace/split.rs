@@ -449,7 +449,7 @@ impl Workspace {
                             }))
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(
-                                div().h_full().ml(px(-page::INSET)).child(
+                                self.with_templates(div(), &document.editor, cx).h_full().ml(px(-page::INSET)).child(
                                     Editor::new(&document.editor)
                                         // The size without space above the code.
                                         .xsmall()

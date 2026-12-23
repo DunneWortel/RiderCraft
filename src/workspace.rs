@@ -43,6 +43,7 @@ use crate::{
     look,
     lsp::{self, Client},
     recent::Recent,
+    snippets::Filling,
     search::{Chosen, Search},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
@@ -65,6 +66,7 @@ mod hint;
 mod packages;
 mod page;
 mod preferences;
+mod snippets;
 mod split;
 mod terminal;
 mod testing;
@@ -97,6 +99,7 @@ use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use packages::{Packages, ShowPackages};
 use page::Page;
 use preferences::ShowSettings;
+use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
 use terminal::{Running, Shells, ShowTerminal};
 use testing::{TestRun, Tests};
@@ -154,6 +157,8 @@ pub fn bind_keys(cx: &mut App) {
     let editor = Some("Input && mode == editor");
     let find = Some("Find > Input");
     let hint = Some("Hint > Input");
+    let template = Some("Template > Input && mode == editor");
+    let filling = Some("Filling > Input && mode == editor");
     let graph = Some("Graph");
     let explorer = Some("Explorer > Tree");
     let [larger, smaller, fit] =
@@ -170,6 +175,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-space", ShowCompletions, editor),
         KeyBinding::new("ctrl-k ctrl-i", ShowHover, editor),
         KeyBinding::new("ctrl-shift-space", ParameterInfo, editor),
+        KeyBinding::new("tab", NextPlace, template),
+        KeyBinding::new("shift-tab", PreviousPlace, filling),
+        KeyBinding::new("enter", AcceptPlace, filling),
+        KeyBinding::new("escape", LeaveTemplate, filling),
         KeyBinding::new("down", NextSignature, hint),
         KeyBinding::new("up", PreviousSignature, hint),
         KeyBinding::new("escape", HideHint, hint),
@@ -336,6 +345,8 @@ pub struct Workspace {
     typing: bool,
     split: Split,
     recent: Recent,
+    /// The places of a live template that are still to be filled in.
+    filling: Option<(Entity<EditorState>, Filling)>,
     /// What the panel lists: `checked`, then `built` for the other files.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
@@ -400,6 +411,7 @@ impl Workspace {
             typing: false,
             split: Split::default(),
             recent: Recent::read(),
+            filling: None,
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
@@ -883,10 +895,11 @@ impl Workspace {
         });
         editor.update(cx, |editor, cx| page::dress(editor, &page, window, cx));
         let followed = page.clone();
-        events.push(cx.subscribe(&editor, move |_, editor, event: &InputEditsEvent, cx| {
+        events.push(cx.subscribe(&editor, move |this, editor, event: &InputEditsEvent, cx| {
             for (edit, text) in event.edits() {
                 followed.follow(edit, text);
             }
+            this.fill(&editor, event, cx);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
         // The compared change comes after the documents.

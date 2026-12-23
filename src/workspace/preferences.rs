@@ -9,7 +9,7 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
 };
 
-use super::*;
+use super::{snippets::TemplateEditor, *};
 use crate::settings::{Appears, Update};
 
 actions!([ShowSettings]);
@@ -65,6 +65,7 @@ struct Section {
 const LOOK: &str = "Appearance & Behavior";
 const EDITOR: &str = "Editor";
 const KEYMAP: usize = 3;
+const TEMPLATES: usize = 7;
 const SECTIONS: &[Section] = &[
     Section {
         under: LOOK,
@@ -128,6 +129,7 @@ const SECTIONS: &[Section] = &[
             row("Names of parameters and types", "", Kind::Flag(|s| &mut s.hints)),
         ],
     },
+    Section { under: EDITOR, name: "Live Templates", rows: &[] },
     Section {
         under: "",
         name: "Version Control",
@@ -154,6 +156,7 @@ pub(super) struct Preferences {
     search: Entity<InputState>,
     numbers: [Entity<InputState>; NUMBERS.len()],
     keys: Vec<(String, String)>,
+    pub(super) templates: Entity<TemplateEditor>,
     workspace: WeakEntity<Workspace>,
     _typing: Vec<Subscription>,
 }
@@ -221,7 +224,8 @@ impl Preferences {
                 }
             }));
         }
-        Self { draft, shown: 0, search, numbers, keys: keys(cx), workspace, _typing: typing }
+        let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
+        Self { draft, shown: 0, search, numbers, keys: keys(cx), templates, workspace, _typing: typing }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -259,7 +263,8 @@ impl Preferences {
     }
 
     fn save(&self, window: &mut Window, cx: &mut App) {
-        let draft = self.draft.clone();
+        let mut draft = self.draft.clone();
+        draft.snippets = self.templates.read(cx).own();
         self.workspace.update(cx, |this, cx| this.apply_settings(draft, window, cx)).ok();
     }
 
@@ -429,7 +434,11 @@ impl Render for Preferences {
                         .flex_col()
                         .gap(px(12.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title)))
-                        .child(page),
+                        .child(if self.shown == TEMPLATES {
+                            div().flex_1().min_h_0().child(self.templates.clone()).into_any_element()
+                        } else {
+                            page.into_any_element()
+                        }),
                 ),
             )
             .child(
@@ -503,7 +512,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not everything: `test` is something else there.
-    use super::{KEYMAP, SECTIONS, words};
+    use super::{KEYMAP, SECTIONS, TEMPLATES, words};
 
     #[test]
     fn names_of_actions_are_words() {
@@ -514,5 +523,6 @@ mod tests {
     #[test]
     fn the_keymap_has_its_place() {
         assert_eq!(SECTIONS[KEYMAP].name, "Keymap");
+        assert_eq!(SECTIONS[TEMPLATES].name, "Live Templates");
     }
 }

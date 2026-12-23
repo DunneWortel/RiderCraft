@@ -8,6 +8,8 @@ use std::{
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::snippets::Snippet;
+
 /// What a notification is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +86,8 @@ pub struct Settings {
     pub ask_push: bool,
     pub show_output: bool,
     pub show_problems: bool,
+    /// Live templates that are not as they came.
+    pub snippets: Vec<Snippet>,
     pub balloons: bool,
     pub appears: BTreeMap<Group, Appears>,
 }
@@ -111,6 +115,7 @@ impl Default for Settings {
             ask_push: true,
             show_output: true,
             show_problems: true,
+            snippets: Vec::new(),
             balloons: true,
             appears: BTreeMap::new(),
         }

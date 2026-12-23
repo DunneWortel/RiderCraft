@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use crate::{
     lsp::{self, Client},
     settings::Settings,
+    snippets,
     workspace::Paused,
 };
 
@@ -488,6 +489,9 @@ impl CompletionProvider for Buffer {
         let answer = self.ask("textDocument/completion", text, params);
         let (client, store, text) = (self.client.clone(), self.completions.clone(), text.clone());
         let asking = self.asking.clone();
+        let file = lsp::path(&self.uri).and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
+        let source: String = text.slice(..start).into();
+        let templates = snippets::offered(&Settings::of(cx).snippets, &source, start, &file.unwrap_or_default());
         cx.spawn(async move |_| {
             let _asking = asking;
             let list = answer.await?;
@@ -520,6 +524,14 @@ impl CompletionProvider for Buffer {
             for item in join_all(edits).await.into_iter().flatten() {
                 found.items.extend(Completion::read_resolved(&item, &text));
             }
+            found.items.extend(templates.into_iter().map(|one| Completion {
+                label: one.name.clone(),
+                name: one.name,
+                text: one.text,
+                start: Some(start),
+                detail: Some(one.about),
+                template: true,
+            }));
             let menu = found.menu(&text, offset);
             store.replace(Some(found));
             Ok(CompletionResponse::Array(menu))
@@ -549,6 +561,8 @@ struct Completion {
     /// Where the edit starts, when that is not at the word.
     start: Option<usize>,
     detail: Option<String>,
+    /// A live template, which is only offered for the start of its name.
+    template: bool,
 }
 
 impl Completions {
@@ -563,8 +577,10 @@ impl Completions {
         let typed = text.slice(self.edit_start.min(offset)..offset).to_string();
         let mut found: Vec<_> =
             self.items.iter().filter_map(|item| Some((matched(&typed, &item.name)?.0, item))).collect();
-        // Stable, so the server's order holds among equals.
-        found.sort_by_key(|(rank, _)| *rank);
+        found.retain(|(rank, item)| !item.template || !typed.is_empty() && *rank <= 2);
+        // Stable, so the server's order holds among equals. A template comes
+        // before the keyword that it is called like.
+        found.sort_by_key(|(rank, item)| (*rank, *rank > 0 || !item.template));
         found.truncate(MAX_COMPLETIONS);
         let end = text.offset_to_position(offset);
         found
@@ -596,6 +612,7 @@ impl Completion {
                 .or_else(|| string(&item["insertText"]))
                 .unwrap_or_else(|| label.clone()),
             start: None,
+            template: false,
             detail: string(&item["labelDetails"]["description"]).or_else(|| string(&item["detail"])),
             label,
         })
