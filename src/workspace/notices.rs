@@ -145,12 +145,7 @@ impl Workspace {
     /// `over` says whether it is over the window, not in the list.
     fn render_notice(&self, notice: &Notice, over: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = notice.id;
-        let close = Button::new(("notice-close", id))
-            .ghost()
-            .size(px(20.))
-            .rounded(px(5.))
-            .tooltip(if over { "Close" } else { "Remove" })
-            .child(icons::CLOSE)
+        let close = frame::tool(("notice-close", id), icons::CLOSE, 20., if over { "Close" } else { "Remove" }, true)
             .on_click(cx.listener(move |this, _, _, cx| match over {
                 true => this.hide_balloon(id, cx),
                 false => this.forget_notice(id, cx),
@@ -239,7 +234,7 @@ impl Workspace {
         card(cx)
             .child(
                 header()
-                    .child(div().flex_1().pl(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Notifications"))
+                    .child(div().flex_1().pl(px(6.)).text_sm().font_weight(FontWeight::SEMIBOLD).child("Notifications"))
                     .when(!empty, |header| {
                         header.child(button("clear-notices", icons::DELETE, "Clear all").on_click(cx.listener(
                             |this, _, _, cx| {

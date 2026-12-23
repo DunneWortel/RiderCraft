@@ -253,8 +253,10 @@ pub fn apply(cx: &mut App) {
         colors.ring = hsla(ACCENT);
         colors.list_hover = hsla(FRAME);
         colors.success = hsla(0x57955c);
-        // The one button that does what its dialog is for.
+        // Ticked boxes, and the one button that does what its dialog is for.
         for (color, to) in [
+            (&mut colors.primary, ACCENT),
+            (&mut colors.primary_foreground, 0xffffff),
             (&mut colors.button_primary, ACCENT),
             (&mut colors.button_primary_hover, 0x476bb3),
             (&mut colors.button_primary_active, 0x3a5995),

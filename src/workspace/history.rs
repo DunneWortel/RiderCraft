@@ -172,7 +172,7 @@ impl Workspace {
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 let row = |i: usize| {
                     let (name, of) = rows[i].clone();
-                    let row = div().id(i).h(px(ROW)).px(px(8.)).mx(px(4.)).flex().items_center().gap(px(6.));
+                    let row = div().id(i).h(px(ROW)).px(px(8.)).flex().items_center().gap(px(6.));
                     let row = row.rounded(px(5.)).whitespace_nowrap();
                     let Some(of) = of else { return row.text_color(quiet).child(name) };
                     let chosen = this.log.of.as_ref().map(Branch::full) == of.as_ref().map(Branch::full);
@@ -194,7 +194,7 @@ impl Workspace {
                         _ => this.show_log_of(of.clone(), window, cx),
                     }))
                 };
-                range.map(row).collect::<Vec<_>>()
+                range.map(|i| div().w_full().px(px(4.)).child(row(i))).collect::<Vec<_>>()
             }),
         );
         div()
@@ -311,6 +311,7 @@ impl Workspace {
         let (this, menu_of, clicked) = (cx.entity(), commit.clone(), commit.clone());
         div()
             .id(("commit", i))
+            .w_full()
             .h(px(ROW))
             .px(px(8.))
             .flex()

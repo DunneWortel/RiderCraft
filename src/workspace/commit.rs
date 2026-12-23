@@ -348,10 +348,11 @@ impl Workspace {
                 range
                     .map(|i| {
                         let (sort, changes, at) = &rows[i];
-                        match at {
+                        let row = match at {
                             None => this.render_sort(*sort, changes, cx).into_any_element(),
                             Some(at) => this.render_changed(i, *sort, &changes[*at], cx).into_any_element(),
-                        }
+                        };
+                        div().w_full().px(px(8.)).child(row)
                     })
                     .collect::<Vec<_>>()
             }),
@@ -379,7 +380,6 @@ impl Workspace {
         div()
             .id(sort.name())
             .h(px(ROW))
-            .mx(px(8.))
             .px(px(4.))
             .flex()
             .items_center()
@@ -425,7 +425,6 @@ impl Workspace {
         div()
             .id(("change", i))
             .h(px(ROW))
-            .mx(px(8.))
             .pl(px(26.))
             .pr(px(4.))
             .flex()
