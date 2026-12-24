@@ -27,6 +27,7 @@ use serde_json::Value;
 use super::{
     Panel, Workspace,
     debug::{JumpToCursor, RunToCursor},
+    testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
 };
 use crate::{
     csharp::{self, Buffer, Change, Edits},
@@ -590,7 +591,7 @@ fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope
 }
 
 /// The right-click menu of a C# file.
-pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: bool, cx: &App) -> NativeMenu {
+pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: bool, tested: bool, cx: &App) -> NativeMenu {
     let can = editor.read(cx).context_menu_capabilities();
     menu.menu_with_disabled("Fix or Refactor…", readonly, Box::new(ToggleCodeActions))
         .menu("Go to Definition", Box::new(GoToDefinition))
@@ -599,6 +600,10 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile))
+        .separator()
+        .menu_with_disabled("Run Tests", !tested, Box::new(RunTestsHere))
+        .menu_with_disabled("Debug Tests", !tested, Box::new(DebugTestsHere))
+        .menu_with_disabled("Cover Tests", !tested, Box::new(CoverTestsHere))
         .separator()
         .menu("Run to Cursor", Box::new(RunToCursor))
         .menu("Jump to Cursor", Box::new(JumpToCursor))

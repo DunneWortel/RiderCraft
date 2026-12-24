@@ -35,12 +35,12 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Build, test | Through `dotnet`, as text output | window |
 | Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; one at a time | window, test |
 | Run configurations | One for each launch profile, and own ones with arguments, folder, environment and framework; for .NET projects only, not for several at once or for steps before the start | window, test |
-| Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
+| Test explorer | Tests of xUnit, NUnit, MSTest and TUnit, found in the code by their attributes; results by class, failures first; run, debug or cover from the list, the marks beside the code or the menu; by class only, no own test sessions, and no results with Microsoft.Testing.Platform | test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
 | Changing code while debugging | Changed and added methods, also in libraries; other changes need a restart | window, test |
 | Attach to process | .NET programs of this user, the solution's own first; stopping lets the program run on | window, test |
-| Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; not from the editor | window |
+| Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; also from the editor | window, test |
 | Dependent breakpoints, remove once hit | Yes; a breakpoint can wait for another once or each time | window, test |
 | Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
 | Console of a debugged program | A terminal too | window, test |

@@ -116,7 +116,7 @@ use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
 use terminal::{How, Running, Shells, ShowTerminal};
-use testing::{TestRun, Tests};
+use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
 use vcs::Vcs;
 use views::View;
 
@@ -146,6 +146,7 @@ struct Document {
     base: Option<Arc<str>>,
     hunks: Rc<Vec<git::Hunk>>,
     _hunks: gpui_kit::Task<()>,
+    _tests: gpui_kit::Task<()>,
     _check: gpui_kit::Task<()>,
     _events: Vec<Subscription>,
 }
@@ -232,7 +233,7 @@ enum Left {
     Commit,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Task {
     Build,
     /// The build that comes before debugging, or running.
@@ -456,6 +457,7 @@ impl Workspace {
             self.show_git(folder, cx);
         }
         self.scan = Some(scan);
+        self.list_tests(cx);
         cx.notify();
     }
 
@@ -488,6 +490,7 @@ impl Workspace {
                         this.reload(index, bytes, window, cx);
                     }
                 }
+                this.list_tests(cx);
                 let (Some(scan), Some(old)) = (scan, &this.scan) else { return };
                 // Another solution may have been opened since.
                 if scan == *old || scan.solution.path != old.solution.path {
@@ -841,6 +844,7 @@ impl Workspace {
                     cx.notify();
                     this.check(index, CHECK_DELAY, cx);
                     this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.find_tests(index, testing::FIND_DELAY, cx);
                     this.peek = None;
                 }
                 _ => {}
@@ -878,6 +882,7 @@ impl Workspace {
             base: None,
             hunks: Rc::default(),
             _hunks: gpui_kit::Task::ready(()),
+            _tests: gpui_kit::Task::ready(()),
             _check: gpui_kit::Task::ready(()),
             _events: events,
         });
@@ -890,6 +895,7 @@ impl Workspace {
         self.connect(index, cx);
         self.show_stops(&self.documents[index], cx);
         self.read_bases(cx);
+        self.find_tests(index, Duration::ZERO, cx);
         Ok(index)
     }
 
@@ -939,6 +945,7 @@ impl Workspace {
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
+        self.find_tests(index, Duration::ZERO, cx);
         self.mark_coverage(index);
         let document = &self.documents[index];
         if let Some(buffer) = &document.buffer {
@@ -1751,6 +1758,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::format_file))
+            .on_action(cx.listener(Self::run_these))
+            .on_action(cx.listener(Self::run_tests_here))
+            .on_action(cx.listener(Self::debug_tests_here))
+            .on_action(cx.listener(Self::cover_tests_here))
             .on_action(cx.listener(Self::comment_lines))
             .on_action(cx.listener(Self::comment_block))
             .on_action(cx.listener(Self::duplicate_lines))

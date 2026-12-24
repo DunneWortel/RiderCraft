@@ -136,8 +136,13 @@ Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks ca
 as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
 Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
 
-Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
+Stopping a program
 that RiderCraft attached to lets it run on.
+
+### Tests
+
+The Tests panel lists the tests in the code before they run. Click the mark beside a test or a class
+to run, debug or cover it, or press Ctrl+U Ctrl+R (run) or Ctrl+U Ctrl+D (debug) inside it.
 
 **Run with Coverage**, and Cover All and Cover Selected in the Tests panel, say how much of the code
 ran: by project, type and method in the Coverage panel, and by colour beside the lines. It is measured

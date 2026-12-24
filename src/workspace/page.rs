@@ -16,8 +16,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{Document, Task, Workspace, breakpoints, code::Place, frame};
-use crate::{coverage::State, csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings};
+use super::{Document, Task, Workspace, breakpoints, code::Place, frame, testing};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -48,6 +48,7 @@ pub(super) struct Page {
     found: RefCell<Found>,
     /// The rows with code that was measured.
     covered: RefCell<Vec<(usize, State)>>,
+    pub tests: RefCell<Vec<Written>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -88,6 +89,13 @@ impl Page {
         found.entry = old.entry.and_then(moved);
         let ends = |rows: Range<usize>| Some(moved(rows.start)?..moved(rows.end - 1)? + 1);
         let members = old.members.into_iter();
+        self.tests.borrow_mut().retain_mut(|test| match (moved(test.row), ends(test.rows.clone())) {
+            (Some(row), Some(rows)) => {
+                (test.row, test.rows) = (row, rows);
+                true
+            }
+            _ => false,
+        });
         found.members = members.filter_map(|(rows, icon, name)| Some((ends(rows)?, icon, name))).collect();
     }
 
@@ -360,6 +368,11 @@ impl Workspace {
                 let entry = document.page.found.borrow().entry == Some(row);
                 if left && entry && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.) {
                     self.start(Task::Run, window, cx);
+                } else if left
+                    && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.)
+                    && self.offer_tests(row, event.position, window, cx)
+                {
+                    // The menu does the rest.
                 } else if !self.click_gutter(row, event.button, window, cx) {
                     return;
                 }
@@ -398,6 +411,7 @@ impl Workspace {
         let (editor, page) = (document.editor.clone(), document.page.clone());
         let inter = font(cx.theme().font_family.clone());
         let covers = !self.coverage.hidden;
+        let outcomes = self.tests.outcomes.clone();
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let app: &App = cx;
             let state = editor.read(app);
@@ -505,6 +519,24 @@ impl Workspace {
                 }
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
+                }
+                let mut marked = None;
+                for test in page.tests.borrow().iter().filter(|test| rows.contains(&test.row)) {
+                    // One mark for a class and its test in one row.
+                    if at == Some(test.row) || marked.replace(test.row) == Some(test.row) {
+                        continue;
+                    }
+                    let Some(y) = middle(test.row) else { continue };
+                    let key = (test.class.clone(), test.method.clone().unwrap_or_default());
+                    let (icon, color) = match outcomes.get(&key) {
+                        None => (icons::RUN, look::RUNS),
+                        Some(outcome) => (testing::icon(*outcome), match outcome {
+                            Outcome::Passed => look::RUNS,
+                            Outcome::Failed => look::WARNING,
+                            Outcome::Skipped => look::ASIDE_ICON,
+                        }),
+                    };
+                    stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };

@@ -132,6 +132,7 @@ glyphs! {
     TEST_PASSED = 16. "expui/run/testPassed",
     TEST_FAILED = 16. "expui/run/testFailed",
     TEST_IGNORED = 16. "expui/run/testIgnored",
+    TEST_NOT_RUN = 16. "own/testNotRun",
     THREADS = 16. "expui/toolwindows/debug",
     CONSOLE = 16. "own/console",
     STACKS = 16. "own/stacks",

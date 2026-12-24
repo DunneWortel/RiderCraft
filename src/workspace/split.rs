@@ -436,10 +436,13 @@ impl Workspace {
                                         .bordered(false)
                                         .readonly(document.generated())
                                         .when(document.buffer.is_some(), |editor| {
-                                            let state = document.editor.clone();
+                                            let (state, page) = (document.editor.clone(), document.page.clone());
                                             let readonly = document.generated();
                                             editor.context_menu(move |menu, _, cx| {
-                                                code::menu(menu, &state, readonly, cx)
+                                                {
+                                                    let tested = !page.tests.borrow().is_empty();
+                                                    code::menu(menu, &state, readonly, tested, cx)
+                                                }
                                             })
                                         }),
                                 ),
