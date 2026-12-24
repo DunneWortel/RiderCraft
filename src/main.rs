@@ -6,6 +6,7 @@ mod csharp;
 mod debug;
 mod document;
 mod dotnet;
+mod editing;
 mod files;
 mod find;
 mod git;

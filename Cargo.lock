@@ -6164,6 +6164,8 @@ dependencies = [
  "sha2",
  "similar",
  "trash",
+ "tree-sitter",
+ "tree-sitter-c-sharp",
  "url",
  "winresource",
 ]

@@ -212,6 +212,11 @@ Rider do not work.
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |
 | Ctrl+K, Ctrl+D | Format the file |
+| Ctrl+/, Ctrl+Shift+/ | Make the lines, or what is selected, a comment or code again |
+| Ctrl+D | Repeat the line or the selection |
+| Alt+Up, Alt+Down | Move the lines |
+| Shift+Alt+., Shift+Alt+; | Also select the next, or every, place with the same text |
+| Shift+Alt+=, Shift+Alt+- | Grow the selection by syntax, and shrink it again |
 | Tab, Shift+Tab | Fill in a live template, and go between its places |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |

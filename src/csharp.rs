@@ -812,7 +812,7 @@ fn style(token: &str) -> &'static str {
     }
 }
 
-fn is_word(c: char) -> bool {
+pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

@@ -26,6 +26,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Find usages | Yes; not grouped by kind of use | window, test, server |
 | Rename | Whole solution; no conflict warning, does not rename the file | window, test, server |
 | Format file | Yes | test, server |
+| Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
 | Find in files | Case, whole words, regular expressions; no file mask | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | window, test, server |

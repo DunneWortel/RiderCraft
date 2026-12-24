@@ -61,6 +61,7 @@ mod configurations;
 mod coverage;
 mod debug;
 mod disk;
+mod editing;
 mod files;
 mod find;
 mod frame;
@@ -97,6 +98,10 @@ use find::{
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use disk::Disk;
+use editing::{
+    CommentBlock, CommentLines, DuplicateLines, ExtendSelection, MoveLinesDown, MoveLinesUp, SelectAllOccurrences,
+    SelectNextOccurrence, ShrinkSelection,
+};
 use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
@@ -268,6 +273,7 @@ pub struct Workspace {
     documents: Vec<Document>,
     /// The tab in front. The one of `compare` comes after the documents.
     active: usize,
+    selecting: editing::Selecting,
     compare: Option<Compare>,
     vcs: Vcs,
     committing: Committing,
@@ -342,6 +348,7 @@ impl Workspace {
             disk: Disk::new(cx),
             documents: Vec::new(),
             active: 0,
+            selecting: Default::default(),
             compare: None,
             vcs: Vcs::new(window, cx),
             committing: Committing::new(window, cx),
@@ -1744,6 +1751,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::format_file))
+            .on_action(cx.listener(Self::comment_lines))
+            .on_action(cx.listener(Self::comment_block))
+            .on_action(cx.listener(Self::duplicate_lines))
+            .on_action(cx.listener(Self::move_lines_up))
+            .on_action(cx.listener(Self::move_lines_down))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_every))
+            .on_action(cx.listener(Self::extend_selection))
+            .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))
