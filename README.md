@@ -219,6 +219,7 @@ Rider do not work.
 | --- | --- |
 | F5 | Debug the chosen configuration, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
+| Ctrl+Alt+Shift+Insert | New scratch file, with the selected text |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
 | Alt+F12 | Show the terminal and type there, or hide it |

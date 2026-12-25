@@ -9,7 +9,10 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::files::{self, Kind, Template, moved};
+use crate::{
+    files::{self, Kind, Template, moved},
+    scratches::LANGUAGES,
+};
 
 actions!([OpenFile, DeleteFile, RenameFile, NewSolution]);
 
@@ -24,6 +27,8 @@ pub(super) enum Row {
     Need { kind: String, project: PathBuf, name: Option<String> },
     Folder(PathBuf),
     File(PathBuf),
+    /// Above the scratch files.
+    Scratches,
 }
 
 /// `dotnet` with one list of arguments.
@@ -38,6 +43,9 @@ impl Workspace {
         let scan = self.scan.as_ref()?;
         if id == "solution" {
             return Some(Row::Solution);
+        }
+        if id == "scratches" {
+            return Some(Row::Scratches);
         }
         if let Some((kind, rest)) = id.split_once(':').filter(|(kind, _)| kind.len() > 1) {
             if kind == "folder" {
@@ -77,7 +85,7 @@ impl Workspace {
             Row::Solution => self.scan.as_ref().map(|scan| scan.solution.dir().to_path_buf()),
             Row::Project(path) | Row::File(path) => path.parent().map(Path::to_path_buf),
             Row::Folder(path) => Some(path.clone()),
-            Row::Group(_) | Row::Need { .. } => None,
+            Row::Group(_) | Row::Need { .. } | Row::Scratches => None,
         };
         let sharp = place.as_ref().and_then(|dir| self.project_of(dir));
         let sharp = sharp.is_some_and(|project| project.path.extension().is_some_and(|kind| kind == "csproj"));
@@ -119,6 +127,11 @@ impl Workspace {
                 })));
             }
         }
+        if row == Row::Scratches {
+            adds.extend(LANGUAGES.iter().map(|(name, extension)| {
+                Some(item(name, Rc::new(|this, window, cx| this.new_scratch(extension, window, cx))))
+            }));
+        }
         if let Some(project) = project.clone() {
             let packages_of = project.clone();
             if !adds.is_empty() {
@@ -158,6 +171,7 @@ impl Workspace {
                 std::iter::once(manage).chain(remove).map(Some).collect()
             }
             Row::Group(_) | Row::Need { .. } => Vec::new(),
+            Row::Scratches => about(self.scratches.root.clone().unwrap_or_default()),
             Row::Project(path) => {
                 let startup = self.configurations.all().iter().position(|one| one.project == path);
                 let starts = self.configurations.chosen().is_some_and(|one| one.project == path);
@@ -179,11 +193,13 @@ impl Workspace {
             }
             Row::Folder(path) | Row::File(path) => {
                 let fixed = self.holds_solution(&path);
-                let mut items = vec![
+                let run = self.is_scratch_to_run(&path).then(|| act("Run", &path, |this, path, w, cx| this.run_scratch_at(&path, w, cx)));
+                let mut items: Vec<_> = run.into_iter().flat_map(|run| [Some(run), None]).collect();
+                items.extend([
                     Some(act("Rename…", &path, Self::ask_rename).disabled(fixed)),
                     Some(act("Delete…", &path, Self::ask_delete).disabled(fixed)),
                     None,
-                ];
+                ]);
                 items.extend(about(path));
                 items
             }

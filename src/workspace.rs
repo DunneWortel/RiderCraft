@@ -93,6 +93,7 @@ mod history;
 mod notices;
 mod tables;
 mod vcs;
+mod scratches;
 mod versions;
 mod views;
 #[cfg(test)]
@@ -102,6 +103,7 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use scratches::{NewScratch, RunScratch, Scratches};
 use versions::{LocalHistory, PutLabel, Versions};
 use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
 use changes::Peek;
@@ -333,6 +335,7 @@ pub struct Workspace {
     hierarchy: Option<hierarchy::Shown>,
     bookmarks: Bookmarks,
     versions: Versions,
+    scratches: Scratches,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -422,6 +425,7 @@ impl Workspace {
             hierarchy: None,
             bookmarks: Bookmarks::default(),
             versions: Versions::default(),
+            scratches: Scratches::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -493,6 +497,7 @@ impl Workspace {
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
+                    this.list_scratches(cx);
                     this.tell_solution(cx);
                     this.set_status("", cx);
                 }
@@ -515,7 +520,8 @@ impl Workspace {
             .children(project_items(projects, "folder:", &needs, &mut notes));
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
-        self.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
+        let roots = std::iter::once(root).chain(self.scratches.item()).collect();
+        self.tree.update(cx, |tree, cx| replace_roots(tree, roots, cx));
         if let Some(folder) = solution.path.parent() {
             self.show_folder(folder, cx);
             self.show_git(folder, cx);
@@ -529,6 +535,7 @@ impl Workspace {
     /// Takes over what other programs did to the files in the meantime.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reread_files(cx);
+        self.list_scratches(cx);
         self.reread_git(cx);
         let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
         let open: Vec<(PathBuf, Stamp)> =
@@ -1719,7 +1726,7 @@ impl Workspace {
                     let kind = item.id.split(':').next().unwrap_or_default();
                     let need = ["framework", "package", "project"].contains(&kind);
                     let icon = match kind {
-                        _ if entry.depth() == 0 && !files => icons::SOLUTION,
+                        "solution" => icons::SOLUTION,
                         "needs" => icons::DEPENDENCIES,
                         "project" if is_file => icons::PROJECT,
                         _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
@@ -1987,6 +1994,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_bookmarks))
             .on_action(cx.listener(Self::local_history))
             .on_action(cx.listener(Self::ask_label))
+            .on_action(cx.listener(Self::ask_scratch))
+            .on_action(cx.listener(Self::run_scratch))
             .map(|root| bookmarks::listen(root, cx))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
@@ -2247,12 +2256,14 @@ fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
 }
 
 /// Shows a new version of a tree, with the same rows open and selected.
-fn replace_root(tree: &mut TreeState, root: TreeItem, cx: &mut Context<TreeState>) {
-    if let Some(old) = tree.entry(0).filter(|old| old.item().id == root.id) {
-        keep_expanded(old.item(), &root);
+fn replace_roots(tree: &mut TreeState, roots: Vec<TreeItem>, cx: &mut Context<TreeState>) {
+    for old in (0..).map_while(|i| tree.entry(i)).filter(|entry| entry.depth() == 0) {
+        if let Some(root) = roots.iter().find(|root| root.id == old.item().id) {
+            keep_expanded(old.item(), root);
+        }
     }
     let selected = tree.selected_item().map(|item| item.id.clone());
-    tree.set_items(vec![root], cx);
+    tree.set_items(roots, cx);
     let selected = selected.and_then(|id| tree.index_of(&id));
     tree.set_selected_index(selected, cx);
 }

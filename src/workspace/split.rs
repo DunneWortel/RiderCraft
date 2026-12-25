@@ -449,9 +449,11 @@ impl Workspace {
                                         .when(document.buffer.is_some(), |editor| {
                                             let (state, page) = (document.editor.clone(), document.page.clone());
                                             let readonly = document.generated();
+                                            let scratch = self.is_scratch_to_run(&document.path);
                                             editor.context_menu(move |menu, _, cx| {
                                                 {
                                                     let tested = !page.tests.borrow().is_empty();
+                                                    let menu = if scratch { menu.menu("Run Scratch File", Box::new(RunScratch)).separator() } else { menu };
                                                     code::menu(menu, &state, readonly, tested, cx)
                                                 }
                                             })

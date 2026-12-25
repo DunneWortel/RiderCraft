@@ -185,6 +185,7 @@ impl Workspace {
                 tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, cx| {
                     let menu = menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
+                        .menu("New scratch file…", Box::new(NewScratch))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
                         .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
                         .menu_with_disabled("Find in files", Box::new(FindInFiles), !loaded)

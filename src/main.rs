@@ -25,6 +25,7 @@ mod plugins;
 mod profiler;
 mod question;
 mod recent;
+mod scratches;
 mod search;
 mod settings;
 mod snippets;

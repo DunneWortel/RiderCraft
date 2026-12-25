@@ -115,6 +115,8 @@ fn commands() -> Vec<Command> {
     }
     let mut commands = vec![
         row(Anywhere, NewSolution, &[]),
+        row(Anywhere, NewScratch, &["secondary-alt-shift-insert"]),
+        row(Anywhere, RunScratch, &[]),
         row(Anywhere, OpenSolution, &["secondary-shift-o"]),
         row(Anywhere, SearchEverywhere, &["secondary-t"]),
         row(Anywhere, RecentFiles, &["secondary-e"]),
