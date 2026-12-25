@@ -73,6 +73,11 @@ pub fn symbol(number: &Value) -> Glyph {
     }
 }
 
+/// Whether `icon`, from `symbol`, is one of a type.
+pub fn is_type(icon: Glyph) -> bool {
+    [icons::TYPE, icons::STRUCT, icons::INTERFACE, icons::ENUM, icons::DELEGATE].contains(&icon)
+}
+
 /// Reads the kind of something that a server offers.
 pub fn read(item: &Value) -> Option<CompletionItemKind> {
     serde_json::from_value(item["kind"].clone()).ok()

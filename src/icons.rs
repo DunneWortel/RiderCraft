@@ -59,6 +59,7 @@ glyphs! {
     GIT_WINDOW = 20. "expui/toolwindows/vcs@20x20",
     NOTICES_WINDOW = 20. "expui/toolwindows/notifications@20x20",
     SETTINGS = 20. "expui/general/settings@20x20",
+    SETTING = 16. "expui/general/settings",
     // Version control.
     OUTGOING = 10. "own/outgoing",
     INCOMING = 10. "own/incoming",

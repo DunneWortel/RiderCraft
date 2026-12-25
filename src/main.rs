@@ -18,6 +18,7 @@ mod kinds;
 mod look;
 mod lsp;
 mod markup;
+mod offers;
 mod packages;
 mod panes;
 mod processes;

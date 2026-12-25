@@ -47,7 +47,7 @@ use crate::{
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
-    search::{Chosen, Search},
+    search::{Chosen, Search, Sort},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
 };
@@ -135,6 +135,7 @@ use vcs::Vcs;
 use views::View;
 
 actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
+actions!([GoToType, GoToFile, GoToSymbol, FindAction]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
@@ -336,6 +337,8 @@ pub struct Workspace {
     notices: Notices,
     /// The settings, while they are open.
     preferences: WeakEntity<preferences::Preferences>,
+    #[cfg(test)]
+    searching: WeakEntity<Search>,
     editing_configurations: WeakEntity<ConfigurationEditor>,
     /// How many questions are open.
     asking: usize,
@@ -420,6 +423,8 @@ impl Workspace {
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
+            #[cfg(test)]
+            searching: WeakEntity::new_invalid(),
             editing_configurations: WeakEntity::new_invalid(),
             asking: 0,
             stopped: false,
@@ -576,12 +581,14 @@ impl Workspace {
         .detach();
     }
 
-    fn search(&mut self, _: &SearchEverywhere, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else {
+    fn search(&mut self, sort: Sort, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_none() && sort != Sort::Actions {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        let mut offers = keymap::offers(window, cx);
+        offers.extend(preferences::offers());
         let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
-        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
+        let search = cx.new(|cx| Search::new(sort, self.scan.as_ref(), offers, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -608,9 +615,20 @@ impl Workspace {
         if let Some(document) = self.documents.get(self.active) {
             document.editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
         }
-        cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
+        #[cfg(test)]
+        {
+            self.searching = search.downgrade();
+        }
+        cx.subscribe_in(&search, window, |this, _, chosen, window, cx| {
+            // This gives the focus back, so a command runs where it was.
             window.close_dialog(cx);
-            this.open_file(&hit.path, hit.at, window, cx);
+            match chosen {
+                Chosen::Place(hit) => {
+                    this.open_file(&hit.path, hit.at, window, cx);
+                }
+                Chosen::Run(action) => window.dispatch_action(action.boxed_clone(), cx),
+                Chosen::Settings(page) => this.show_settings_page(*page, window, cx),
+            }
         })
         .detach();
         let opening = Cell::new(true);
@@ -1930,7 +1948,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_chosen))
             .on_action(cx.listener(Self::delete_chosen))
             .on_action(cx.listener(Self::rename_chosen))
-            .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search(Sort::All, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToType, window, cx| this.search(Sort::Classes, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| this.search(Sort::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| this.search(Sort::Symbols, window, cx)))
+            .on_action(cx.listener(|this, _: &FindAction, window, cx| this.search(Sort::Actions, window, cx)))
             .on_action(cx.listener(Self::show_recent))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))

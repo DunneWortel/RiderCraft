@@ -31,6 +31,7 @@ mod packages;
 mod plugins;
 mod profiler;
 mod refactor;
+mod search;
 mod settings;
 mod snippets;
 mod split;
