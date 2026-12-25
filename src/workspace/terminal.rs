@@ -1,31 +1,22 @@
-//! The panels with terminals: shells, and the program that was run.
+//! The panel with shells.
 
 use std::{
-    ffi::OsString,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use debugger::pty::{Size, Start};
-use gpui_kit::component::{
-    ActiveTheme as _,
-    menu::{DropdownMenu as _, PopupMenuItem},
-};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Panel, Task, View, Workspace, chosen_tab, frame, lit};
+use super::{Panel, View, Workspace, chosen_tab, frame, lit};
 use crate::{
-    configuration::Configuration,
-    debug::{self, Launch},
     icons, look,
     terminal::{Event, Terminal},
 };
 
 actions!([ShowTerminal]);
-
-/// How long a program that was asked to stop may take.
-const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A shell that ends sooner than this failed to start.
 const FAILS_WITHIN: Duration = Duration::from_secs(2);
@@ -56,24 +47,6 @@ pub(super) struct Shell {
 pub(super) struct Shells {
     pub list: Vec<Shell>,
     shown: usize,
-}
-
-/// The program that was run last.
-pub(super) struct Running {
-    name: SharedString,
-    pub view: Entity<Terminal>,
-    pub live: bool,
-    stopping: bool,
-    how: How,
-    _events: Subscription,
-}
-
-/// How a program is run.
-#[derive(Clone)]
-pub(super) struct How {
-    pub task: Task,
-    /// Where it leaves what was measured.
-    pub report: Option<PathBuf>,
 }
 
 /// The shells on this computer, the usual one first.
@@ -287,7 +260,7 @@ impl Workspace {
     /// more, so the one in its place gets them, or the code.
     pub(super) fn keep_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shells.list.get(self.shells.shown).map(|shell| &shell.view);
-        let run = self.running.as_ref().map(|running| &running.view);
+        let run = self.runs.list.get(self.runs.shown).map(|running| &running.view);
         let console = self.debugger.console.as_ref();
         let shown = match self.panel {
             Some(Panel::Terminal) => shell,
@@ -296,7 +269,8 @@ impl Workspace {
             _ => None,
         };
         let typed = |view: &&Entity<Terminal>| view.read(cx).focus.is_focused(window);
-        let hidden = [shell, run, console].into_iter().flatten().any(|view| Some(view) != shown && typed(&view));
+        let runs = self.runs.list.iter().map(|running| &running.view);
+        let hidden = [shell, console].into_iter().flatten().chain(runs).any(|view| Some(view) != shown && typed(&view));
         if !hidden {
             return;
         }
@@ -305,202 +279,6 @@ impl Workspace {
             Some(focus) => focus.focus(window, cx),
             None => this.focus_code(window, cx),
         });
-    }
-
-    // The program that was run
-
-    /// Runs a project that was just built. `change` can start it in another way.
-    pub(super) fn run_program(
-        &mut self,
-        starts: Configuration,
-        how: How,
-        change: impl FnOnce(&mut Launch) + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = starts.name.clone();
-        self.set_status(format!("Starting {name}…"), cx);
-        let find = cx.background_spawn(async move { debug::target(&starts) });
-        self.starting = Some(cx.spawn_in(window, async move |this, cx| {
-            let found = find.await;
-            this.update_in(cx, |this, window, cx| {
-                this.starting = None;
-                let started = found.and_then(|mut launch| {
-                    change(&mut launch);
-                    this.begin(&name, &launch, how, window, cx)
-                });
-                if let Err(error) = started {
-                    this.set_status(format!("{name} did not start: {error:#}"), cx);
-                }
-            })
-            .ok();
-        }));
-    }
-
-    pub(super) fn begin(
-        &mut self,
-        name: &str,
-        launch: &Launch,
-        how: How,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let env: Vec<_> = launch.env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))).collect();
-        let view = Terminal::start(
-            &Start {
-                program: &OsString::from(&launch.program),
-                args: &launch.args,
-                dir: Some(&launch.dir),
-                env: &env,
-                size: Size::default(),
-                held: false,
-            },
-            cx,
-        )?;
-        let measured = view.read(cx).process().filter(|_| how.task == Task::Profile);
-        self.watch_program(name.to_string().into(), view, how, window, cx);
-        self.set_status(format!("Running {name}"), cx);
-        if let Some(process) = measured {
-            self.measure(name.to_string().into(), process, true, cx);
-        }
-        Ok(())
-    }
-
-    fn watch_program(
-        &mut self,
-        name: SharedString,
-        view: Entity<Terminal>,
-        how: How,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let events = cx.subscribe_in(&view, window, |this, view, event, _, cx| {
-            let Some(running) = this.running.as_mut().filter(|running| running.view == *view) else { return };
-            if let Event::Ended(code) = event {
-                running.live = false;
-                let report = running.how.report.take();
-                let status = match running.stopping {
-                    true => format!("{} was stopped", running.name),
-                    false => format!("{} exited with code {code}", running.name),
-                };
-                let note = format!("Process finished with exit code {code}.");
-                view.update(cx, |view, cx| view.finish(&note, cx));
-                this.set_status(status, cx);
-                if let Some(file) = report {
-                    this.read_coverage(file, cx);
-                }
-            }
-        });
-        // Whoever typed into the last one, or the debugged one, goes on here.
-        let old = self.running.as_ref().map(|running| &running.view);
-        if [old, self.debugger.console.as_ref()].into_iter().flatten().any(|old| old.read(cx).focus.is_focused(window)) {
-            view.focus_handle(cx).focus(window, cx);
-        }
-        self.running = Some(Running { name, view, live: true, stopping: false, how, _events: events });
-        self.panel = Some(Panel::Run);
-        cx.notify();
-    }
-
-    pub(super) fn runs(&self) -> bool {
-        self.starting.is_some() || self.running.as_ref().is_some_and(|running| running.live)
-    }
-
-    /// Asks the program to end as Ctrl+C does, and ends it if it does not or
-    /// if it is asked again.
-    pub(super) fn stop_program(&mut self, cx: &mut Context<Self>) {
-        if self.starting.take().is_some() {
-            self.set_status("Run stopped", cx);
-        }
-        let Some(running) = self.running.as_mut().filter(|running| running.live) else { return };
-        let view = running.view.clone();
-        if std::mem::replace(&mut running.stopping, true) {
-            return view.read(cx).end();
-        }
-        let (profiled, covered) = (running.how.task == Task::Profile, running.how.report.is_some());
-        if profiled && self.measures_before_end(cx) {
-            return;
-        }
-        // The tool that measures it would keep Ctrl+C to itself. It needs a
-        // moment to write what it found.
-        let patience = match covered {
-            true => {
-                view.read(cx).end_inner();
-                PATIENCE * 10
-            }
-            false => return self.interrupt_program(cx),
-        };
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(patience).await;
-            view.update(cx, |view, _| view.end());
-        })
-        .detach();
-    }
-
-    /// Ends the program as Ctrl+C does, and if that does nothing, at once.
-    pub(super) fn interrupt_program(&mut self, cx: &mut Context<Self>) {
-        let Some(running) = self.running.as_ref().filter(|running| running.live) else { return };
-        let view = running.view.clone();
-        view.update(cx, |view, _| view.interrupt());
-        let patience = PATIENCE;
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(patience).await;
-            view.update(cx, |view, _| view.end());
-        })
-        .detach();
-    }
-
-    /// Ends the program, then builds and runs it once more.
-    fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.running.as_ref().map_or(Task::Run, |running| running.how.task);
-        self.stop_job(cx);
-        self.start_when_idle(task, window, cx);
-    }
-
-    /// The name of what was run, in the panel's header.
-    pub(super) fn render_run_tab(&self) -> Option<impl IntoElement + use<>> {
-        let running = self.running.as_ref()?;
-        let icon = if running.live { icons::RUN_CONFIG_LIVE } else { icons::RUN_CONFIG };
-        Some(
-            lit(chosen_tab(false), !self.typing)
-                .gap(px(5.))
-                .px(px(8.))
-                .child(icon)
-                .child(div().pt(px(1.)).child(running.name.clone())),
-        )
-    }
-
-    pub(super) fn render_run_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let ready = self.running.is_some() && self.job.is_none();
-        div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .h(px(35.))
-            .gap(px(2.))
-            .pl(px(11.))
-            .pr(px(12.))
-            .border_b_1()
-            .border_color(look::FRAME.rgb())
-            .child(
-                frame::tool("run-again", icons::RERUN, 24., super::keymap::tip("Run again", &super::Run, cx), ready)
-                    .on_click(cx.listener(|this, _, w, cx| this.run_again(w, cx))),
-            )
-            .child(
-                frame::tool("stop-program", icons::STOP, 24., super::keymap::tip("Stop", &super::Stop, cx), self.runs())
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
-            )
-    }
-
-    pub(super) fn render_run(&self, cx: &Context<Self>) -> AnyElement {
-        match &self.running {
-            Some(running) => running.view.clone().into_any_element(),
-            None => div()
-                .p_3()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("What a program writes appears here when it is run")
-                .into_any_element(),
-        }
     }
 }
 

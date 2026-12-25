@@ -72,6 +72,7 @@ mod page;
 mod plugins;
 mod preferences;
 mod profiler;
+mod runs;
 mod snippets;
 mod split;
 mod terminal;
@@ -110,7 +111,8 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
-use terminal::{How, Running, Shells, ShowTerminal};
+use runs::{How, Runs};
+use terminal::{Shells, ShowTerminal};
 use testing::{TestRun, Tests};
 use vcs::Vcs;
 use views::View;
@@ -211,7 +213,7 @@ enum Panel {
     Git,
     /// NuGet.
     Packages,
-    /// The program that was run.
+    /// The programs that were run.
     Run,
     /// Shells.
     Terminal,
@@ -297,9 +299,7 @@ pub struct Workspace {
     plugins: Plugins,
     debugger: Debugger,
     shells: Shells,
-    running: Option<Running>,
-    /// What a program that is about to run waits for.
-    starting: Option<gpui_kit::Task<()>>,
+    runs: Runs,
     hint: Option<Hint>,
     job: Option<(Task, Job)>,
     notices: Notices,
@@ -368,8 +368,7 @@ impl Workspace {
             plugins: Plugins::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
-            running: None,
-            starting: None,
+            runs: Runs::default(),
             hint: None,
             job: None,
             notices: Notices::default(),
@@ -1224,9 +1223,29 @@ impl Workspace {
         if self.busy() {
             return self.set_status("A task is already running", cx);
         }
-        let Some(Scan { solution, .. }) = &self.scan else {
+        if matches!(task, Task::Debug | Task::DebugTests) && self.debugger.session.is_some() {
+            return self.set_status("Something is being debugged already", cx);
+        }
+        if self.scan.is_none() {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        if !task.runs() {
+            return self.start_job(task, filter, window, cx);
+        }
+        match self.configurations.chosen().cloned() {
+            Some(starts) => self.start_configuration(starts, task, window, cx),
+            None => self.set_status("No project here can be run", cx),
+        }
+    }
+
+    /// Builds a configuration's project and starts it.
+    fn build_and_start(&mut self, starts: Configuration, task: Task, window: &mut Window, cx: &mut Context<Self>) {
+        self.debugger.starts = Some(starts);
+        self.start_job(task, None, window, cx);
+    }
+
+    fn start_job(&mut self, task: Task, filter: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Scan { solution, .. }) = &self.scan else { return };
         let (mut run, mut switches) = (None, Vec::new());
         let mut covers = None;
         let (args, target, dir) = match task {
@@ -1252,7 +1271,7 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug | Task::Cover | Task::Profile => match self.configurations.chosen() {
+            Task::Run | Task::Debug | Task::Cover | Task::Profile => match &self.debugger.starts {
                 Some(starts) => {
                     let mut args = vec!["build".to_string()];
                     if let Some(framework) = &starts.framework {
@@ -1260,10 +1279,9 @@ impl Workspace {
                     }
                     let project = starts.project.clone();
                     let dir = project.parent().unwrap_or(&project).to_path_buf();
-                    self.debugger.starts = Some(starts.clone());
                     (args, project, dir)
                 }
-                None => return self.set_status("No project here can be run", cx),
+                None => return,
             },
         };
         if !self.save_dirty(window, cx) {
@@ -1417,22 +1435,16 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether something runs that the solution's files are needed for.
+    /// Whether nothing else can be built or started yet. Programs that run do
+    /// not count.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.debugger.session.is_some() || self.runs()
+        self.job.is_some() || self.runs.starting.is_some()
     }
 
+    /// Stops everything.
     fn stop_job(&mut self, cx: &mut Context<Self>) {
-        // A program that was attached to may be what the job runs.
-        let only_detach = self.debugger.session.as_ref().is_some_and(|session| session.lets_go);
-        self.stop_debugging(cx);
-        self.stop_program(cx);
-        if only_detach {
-            return;
-        }
-        if let Some((_, job)) = &self.job {
-            self.stopped = true;
-            job.stop();
+        for (one, _) in self.stoppable() {
+            self.halt(&one, cx);
         }
     }
 
@@ -1657,7 +1669,7 @@ impl Workspace {
                         )
                     })
                     .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
-                    .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
+                    .when(shown == Panel::Run, |row| row.child(self.render_run_tabs(cx)))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
                     .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
@@ -1767,7 +1779,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StepInto, _, cx| this.go("stepIn", cx)))
             .on_action(cx.listener(|this, _: &StepOut, _, cx| this.go("stepOut", cx)))
             .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_job(cx)))
+            .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(|this, _: &Back, w, cx| this.walk(false, w, cx)))
             .on_action(cx.listener(|this, _: &Forward, w, cx| this.walk(true, w, cx)))
             .size_full()

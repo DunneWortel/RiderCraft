@@ -1001,29 +1001,15 @@ impl Workspace {
 
     /// Ends the program, then builds and debugs it once more.
     pub(super) fn debug_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_job(cx);
-        self.start_when_idle(Task::Debug, window, cx);
+        let name = self.debugged().unwrap_or_default();
+        if let Some(starts) = self.named(&name) {
+            self.restart(starts, Task::Debug, window, cx);
+        }
     }
 
-    /// Starts a task as soon as what is being stopped has ended.
-    pub(super) fn start_when_idle(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            // A program that does not end within this time is left alone.
-            for _ in 0..200 {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
-                let over = this.update_in(cx, |this, window, cx| {
-                    let over = !this.busy();
-                    if over {
-                        this.start(task, window, cx);
-                    }
-                    over
-                });
-                if over.unwrap_or(true) {
-                    return;
-                }
-            }
-        })
-        .detach();
+    /// The name of what is being debugged.
+    pub(super) fn debugged(&self) -> Option<SharedString> {
+        Some(self.debugger.session.as_ref()?.name.clone().into())
     }
 
     pub(super) fn stop_debugging(&mut self, cx: &mut Context<Self>) {
@@ -1453,7 +1439,7 @@ impl Workspace {
                     frame::tool("end-session", icons::CLOSE, 18., super::keymap::tip("Stop", &super::Stop, cx), true)
                         .ml(px(2.))
                         .rounded(px(4.))
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_debugging(cx))),
                 ),
         )
     }

@@ -103,8 +103,8 @@ fn initials(name: &str) -> String {
 impl Workspace {
     pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let running = self.busy();
-        let idle = self.scan.is_some() && !running;
+        let running = !self.stoppable().is_empty();
+        let idle = self.scan.is_some() && !self.busy();
         let startup = self.configurations.chosen().map(|one| one.name.clone());
         let configurations = self.configurations.all().iter().enumerate();
         let configurations: Vec<(String, bool)> =
@@ -112,6 +112,7 @@ impl Workspace {
         let session = self.debugger.session.as_ref();
         let stopped = session.is_some_and(|session| session.stopped);
         let starts = idle && self.configurations.chosen().is_some();
+        let debugs = if session.is_some() { stopped } else { starts };
         let loaded = self.scan.is_some();
 
         let solution = self.scan.as_ref().map(|scan| scan.solution.name.clone());
@@ -192,7 +193,7 @@ impl Workspace {
                         .separator()
                         .menu_with_disabled("Build", Box::new(Build), !idle)
                         .menu_with_disabled("Run", Box::new(Run), !starts)
-                        .menu_with_disabled("Debug", Box::new(Debug), !starts && !stopped)
+                        .menu_with_disabled("Debug", Box::new(Debug), !debugs)
                         .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                         .menu_with_disabled("Edit configurations…", Box::new(EditConfigurations), !loaded)
                         .menu("Attach to process…", Box::new(AttachToProcess))
@@ -233,7 +234,7 @@ impl Workspace {
                 ),
             );
         let startup = startup.map(|name| {
-            let icon = if running { icons::RUN_CONFIG_LIVE } else { icons::RUN_CONFIG };
+            let icon = if self.is_live(&name) { icons::RUN_CONFIG_LIVE } else { icons::RUN_CONFIG };
             Button::new("startup")
                 .ghost()
                 .h(px(28.))
@@ -275,7 +276,7 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.debug_again(w, cx)))
                 .into_any_element()
         } else {
-            tool("debug", icons::DEBUG, 28., keymap::tip("Debug", &Debug, cx), starts)
+            tool("debug", icons::DEBUG, 28., keymap::tip("Debug", &Debug, cx), debugs)
                 .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx)))
                 .into_any_element()
         };
@@ -283,7 +284,7 @@ impl Workspace {
             let detaches = session.is_some_and(|session| session.lets_go);
             let tooltip = if detaches { keymap::tip("Detach", &Stop, cx) } else { keymap::tip("Stop", &Stop, cx) };
             filled("stop", icons::STOP_FILLED, look::HALT, tooltip)
-                .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx)))
+                .on_click(cx.listener(|this, _, w, cx| this.stop(&Stop, w, cx)))
         });
         let right = div()
             .flex()
@@ -293,7 +294,8 @@ impl Workspace {
             .child(
                 div().ml(px(7.)).flex().items_center().gap(px(6.)).child(go).child(debug).children(stop).child(
                     tool("run-more", icons::MORE, 28., "More", loaded).dropdown_menu(move |menu, _, _| {
-                        menu.menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
+                        menu.menu_with_disabled("Run", Box::new(Run), !starts)
+                            .menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
                             .menu_with_disabled("Run all tests with coverage", Box::new(CoverTests), !idle)
                             .menu_with_disabled("Run with profiler", Box::new(RunWithProfiler), !starts)
                             .menu("Profile process…", Box::new(ProfileProcess))
@@ -408,7 +410,7 @@ impl Workspace {
         let shown = self.panel == Some(panel) || (panel == Panel::Find && self.panel == Some(Panel::Usages));
         let live = match panel {
             Panel::Debug => self.debugger.session.is_some(),
-            Panel::Run => self.running.as_ref().is_some_and(|running| running.live),
+            Panel::Run => self.runs.live().next().is_some(),
             _ => false,
         };
         let button = match shown {
