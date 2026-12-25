@@ -4,7 +4,7 @@
 use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context as _, Result};
-use jiff::{Timestamp, ToSpan as _, Zoned};
+use jiff::{Timestamp, ToSpan as _, ZonedDateTime};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ pub type Environments = Vec<(String, Vec<(String, String)>)>;
 pub fn environments(folder: &Path, root: &Path) -> Result<Environments> {
     let mut found = Environments::new();
     for name in FILES {
-        let mut places = folder.ancestors().take_while(|place| place.starts_with(root) || *place == folder);
+        let places = folder.ancestors().take_while(|place| place.starts_with(root) || *place == folder);
         let Some(path) = places.map(|place| place.join(name)).find(|path| path.is_file()) else { continue };
         let read = || -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
         let Value::Object(all) = read().with_context(|| format!("reading {}", path.display()))? else { continue };
@@ -166,7 +166,7 @@ fn made_up(name: &str) -> Option<String> {
         "timestamp" | "datetime" | "localDatetime" if !given.is_empty() => moment(word, &given),
         "timestamp" => Some(Timestamp::now().as_second().to_string()),
         "isoTimestamp" | "datetime" => Some(Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        "localDatetime" => Some(Zoned::now().strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
+        "localDatetime" => Some(ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
         "randomInt" | "random.integer" => whole((0, 1000)).map(|number| number.to_string()),
         "random.float" => {
             let number = |at: usize, usual| given.get(at).map_or(Some(usual), |one: &&str| one.parse::<f64>().ok());
@@ -186,7 +186,7 @@ fn made_up(name: &str) -> Option<String> {
 /// `$datetime iso8601 -1 d` and `$timestamp 2 h`.
 fn moment(word: &str, given: &[&str]) -> Option<String> {
     let (form, shift) = if word == "timestamp" { ("", given) } else { (given[0], &given[1..]) };
-    let now = Zoned::now();
+    let now = ZonedDateTime::now();
     let now = if word == "datetime" { now.with_time_zone(jiff::tz::TimeZone::UTC) } else { now };
     let at = match shift {
         [] => now,

@@ -31,13 +31,14 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 uuid = { version = "1", features = ["v4"] }
 # Databases.
+fallible-iterator = "0.3" # how rusqlite goes through statements
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
 rustls-platform-verifier = "0.7"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
 trash = "5"
@@ -64,6 +65,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
 gpui-kit = { version = "1.1", features = ["test-support"] }
 gpui = { version = "=0.3.0", default-features = false }
 gpui_renderer_wgpu = "=0.3.0"

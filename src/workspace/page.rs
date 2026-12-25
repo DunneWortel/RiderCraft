@@ -89,14 +89,16 @@ impl Page {
         *self.runs.borrow_mut() = rows;
     }
 
+    #[cfg(test)]
     pub fn runs(&self) -> Vec<usize> {
         self.runs.borrow().clone()
     }
 
     /// Colours parts of the text, in place of those that were coloured before.
-    pub fn paint(&self, editor: &mut EditorState, inks: Vec<TextDecoration>, cx: &mut Context<EditorState>) {
+    pub fn paint(&self, editor: &Entity<EditorState>, inks: Vec<TextDecoration>, cx: &mut App) {
         let mut kept = self.inks.borrow_mut();
-        kept.get_or_insert_with(|| editor.create_decorations_collection(Vec::new(), cx)).set(inks, cx);
+        let new = || editor.update(cx, |editor, cx| editor.create_decorations_collection(Vec::new(), cx));
+        kept.get_or_insert_with(new).set(inks, cx);
     }
 
     /// Keeps what is known with its lines.
@@ -563,7 +565,7 @@ impl Workspace {
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
-                for y in page.runs.borrow().iter().filter(|row| rows.contains(row)).filter_map(|row| middle(*row)) {
+                for y in page.runs.borrow().iter().copied().filter(|row| rows.contains(row)).filter_map(middle) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
                 let mut marked = None;

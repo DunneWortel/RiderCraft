@@ -166,10 +166,14 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// What encrypts. The other choice is a second library that takes long to build.
+#[allow(deprecated)]
+pub fn ciphers() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Keeps connections and cookies between requests.
 pub fn agent() -> Agent {
-    // What the drivers for databases use too.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let config = Agent::config_builder()
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
@@ -188,7 +192,7 @@ pub fn send(agent: &Agent, request: &Outgoing) -> Result<Answer> {
             out = out.header(name, value);
         }
     }
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(ciphers());
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(provider)
         // What the computer trusts, such as the certificate for development.

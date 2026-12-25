@@ -181,6 +181,14 @@ for WPF and Avalonia is completed from the assemblies of the project, so build i
 controls listed. Project files know what MSBuild does, and any XML is checked while you type. Visual
 Basic only has colours.
 
+### HTTP requests
+
+Write requests in a `.http` or `.rest` file, with `###` between them, and click the mark beside one or
+press Ctrl+Enter in it to send it. `@name = value` gives a variable for `{{name}}`; others come from
+the environment that is chosen in the HTTP panel, out of `http-client.env.json` and
+`http-client.private.env.json`, or are made up, such as `{{$uuid}}` and `{{$timestamp}}`. The panel keeps
+the last hundred answers. Scripts in `< {% %}` and `> {% %}` are not run, and the panel says so.
+
 ### Files
 
 Files are saved when you switch to another program, unless that program changed them; the settings
@@ -244,6 +252,7 @@ Rider do not work.
 | Shift+Alt+., Shift+Alt+; | Also select the next, or every, place with the same text |
 | Shift+Alt+=, Shift+Alt+- | Grow the selection by syntax, and shrink it again |
 | Tab, Shift+Tab | Fill in a live template, and go between its places |
+| Ctrl+Enter | Send the request at the cursor in a `.http` file |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |
 | Alt+9 | The log of commits |

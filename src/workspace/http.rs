@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 
 use gpui_kit::component::input::EditorState;
-use jiff::Zoned;
+use anyhow::Context as _;
+use jiff::ZonedDateTime;
 
 use super::*;
 use crate::http::{self, Answer, Request, Values};
@@ -19,7 +20,7 @@ pub(super) struct Past {
     title: SharedString,
     method: SharedString,
     url: SharedString,
-    at: Zoned,
+    at: ZonedDateTime,
     /// Or why there is no answer.
     pub answer: Result<Answer, SharedString>,
     /// Where it was sent from.
@@ -157,7 +158,7 @@ impl Workspace {
                 let (sent, answer) = cx
                     .background_spawn(async move {
                         let mut sent = None;
-                        let mut run = || {
+                        let run = || {
                             let environment = match &chosen {
                                 None => Vec::new(),
                                 Some(chosen) => {
@@ -192,7 +193,7 @@ impl Workspace {
                         status.push_str("; its scripts were not run");
                     }
                     this.set_status(status, cx);
-                    let past = Past { title, method, url, at: Zoned::now(), answer, from: (path.clone(), name) };
+                    let past = Past { title, method, url, at: ZonedDateTime::now(), answer, from: (path.clone(), name) };
                     this.http.history.push_front(Rc::new(past));
                     this.http.history.truncate(KEPT);
                     this.show_answer(0, window, cx);
@@ -201,9 +202,9 @@ impl Workspace {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.http.sending = None;
-                this.refresh(cx);
+                this.refresh(window, cx);
                 cx.notify();
             });
         });

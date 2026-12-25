@@ -32,7 +32,7 @@ impl Workspace {
             TextDecoration::new(range, HighlightStyle { color: Some(color(ink)), ..Default::default() })
         });
         let inks = inks.collect();
-        document.editor.update(cx, |editor, cx| document.page.paint(editor, inks, cx));
+        document.page.paint(&document.editor, inks, cx);
         if http::is_file(&document.path) {
             let rows = http::read(&text.to_string()).requests.iter().map(|request| request.row).collect();
             document.page.set_runs(rows);

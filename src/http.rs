@@ -4,7 +4,7 @@ mod send;
 mod show;
 mod values;
 
-pub use send::{Answer, Outgoing, agent, prepare, send};
+pub use send::{Answer, agent, ciphers, prepare, send};
 #[cfg(test)]
 pub use send::serve;
 pub use show::{formatted, language, size};
@@ -314,7 +314,7 @@ pub fn inks(text: &str) -> Inks {
         };
         // What is not covered by a variable has the colour of the line.
         let mut from = base.start;
-        for hole in holes(line).into_iter().filter(|hole| hole.start >= from) {
+        for hole in holes(line).into_iter().filter(|hole| hole.start >= base.start) {
             if !base.is_empty() {
                 add(from..hole.start, Ink::Text);
             }
