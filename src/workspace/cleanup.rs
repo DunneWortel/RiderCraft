@@ -9,7 +9,7 @@ use super::{Workspace, analysis, files::Row, refactor::{Preview, Report}};
 use crate::{
     cleanup::tidy,
     csharp::{self, Buffer, Edits},
-    document, inspections, lsp,
+    document, indent::Rules, inspections, lsp,
     settings::{Cleanup, Settings},
 };
 
@@ -47,7 +47,7 @@ impl Workspace {
     pub(super) fn clean_up_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<_> = paths.into_iter().filter(|path| analysis::is_csharp(path)).collect();
         let settings = Settings::of(cx);
-        let (steps, own) = (settings.cleanup, settings.inspections.clone());
+        let (steps, own, usual) = (settings.cleanup, settings.inspections.clone(), settings.clone());
         if paths.is_empty() {
             return self.set_status("Only C# can be cleaned up", cx);
         }
@@ -73,7 +73,9 @@ impl Workspace {
                     None => {
                         let Ok((text, ..)) = document::load(&path) else { continue };
                         let Ok(uri) = lsp::uri(&path) else { continue };
-                        (Buffer::open(client.clone(), uri, &Rope::from_str(&text)), text)
+                        let buffer = Buffer::open(client.clone(), uri, &Rope::from_str(&text));
+                        buffer.indent.set(Rules::of(&path).indent(&path, &text, &usual));
+                        (buffer, text)
                     }
                 };
                 if !inspections::generated(&old) {

@@ -22,7 +22,7 @@ use gpui_kit::component::{
     h_resizable,
     input::{
         Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, Position, ShowCompletions, ShowHover,
-        RopeExt as _, ToggleCodeActions,
+        RopeExt as _, TabSize, ToggleCodeActions,
     },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -73,6 +73,7 @@ mod graph;
 mod hint;
 mod refactor;
 mod rest;
+mod saving;
 mod keymap;
 mod lists;
 mod packages;
@@ -153,6 +154,8 @@ struct Document {
     buffer: Option<Rc<Buffer>>,
     /// What there is to say about markup without a server.
     markup: Option<Rc<Markup>>,
+    /// The text as saving it changed it, until it is edited.
+    tidied: Option<ropey::Rope>,
     page: Rc<Page>,
     /// Colors the lines of breakpoints, in files that can have them.
     stops: Option<page::Stops>,
@@ -349,6 +352,10 @@ pub struct Workspace {
     _refresh: gpui_kit::Task<()>,
     /// The last question about usages, a rename or formatting.
     _code: gpui_kit::Task<()>,
+    /// Saves once nobody types any more.
+    _saving: gpui_kit::Task<()>,
+    /// Reformats what was saved.
+    _finishing: gpui_kit::Task<()>,
     _activation: Subscription,
     _appearance: Subscription,
 }
@@ -425,12 +432,14 @@ impl Workspace {
             names: HashMap::new(),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
+            _saving: gpui_kit::Task::ready(()),
+            _finishing: gpui_kit::Task::ready(()),
             _appearance: cx.observe_window_appearance(window, |this, window, cx| this.repaint(window, cx)),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh(window, cx);
-                } else {
-                    this.save_by_itself(cx);
+                } else if Settings::of(cx).autosave {
+                    this.save_by_itself(window, cx);
                 }
             }),
         };
@@ -765,6 +774,7 @@ impl Workspace {
             let buffer = shared.unwrap_or_else(|| Buffer::open(client, uri, editor.text()));
             buffer.attach(editor);
             buffer.show_values(self.debugger.paused.clone());
+            buffer.indent.set(document.page.indent.get());
             editor.lsp_mut().code_action_providers = vec![Rc::new(Fixes::new(this.clone()))];
             editor.lsp_mut().show_document = Some(Rc::new(move |target, window, cx| {
                 let Some(path) = lsp::path(target.uri.as_str()) else { return false };
@@ -994,6 +1004,7 @@ impl Workspace {
                     this.read_blame(index, blame::DELAY, cx);
                     this.find_tests(index, testing::FIND_DELAY, cx);
                     this.peek = None;
+                    this.save_later(window, cx);
                 }
                 _ => {}
             }
@@ -1043,6 +1054,7 @@ impl Workspace {
             echo: false,
             buffer: None,
             markup,
+            tidied: None,
             page,
             stops,
             base: None,
@@ -1055,6 +1067,7 @@ impl Workspace {
         });
         self.active += comparing as usize;
         let index = self.documents.len() - 1;
+        self.indent(index, cx);
         match marked {
             Some(rows) => self.documents[index].page.cover(rows),
             None => self.mark_coverage(index),
@@ -1163,7 +1176,7 @@ impl Workspace {
             .iter()
             .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
             || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
-        let saved = document.save(cx)?;
+        let saved = self.write(index, window, cx)?;
         if saved {
             self.saved_at(index, cx);
             self.look_over(cx);
@@ -1177,25 +1190,24 @@ impl Workspace {
     }
 
     /// Saves what can be saved without a question, as the window is left.
-    fn save_by_itself(&mut self, cx: &mut Context<Self>) {
+    fn save_by_itself(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Questions are windows too, and may be about just this.
-        if self.asking > 0 || !Settings::of(cx).autosave {
+        if self.asking > 0 {
             return;
         }
         let mut saved = false;
         for index in 0..self.documents.len() {
-            let document = &mut self.documents[index];
+            let document = &self.documents[index];
             if !document.dirty || document.generated() {
                 continue;
             }
-            let name = document.name();
-            match document.save(cx) {
+            let (name, path) = (document.name(), document.path.clone());
+            match self.write(index, window, cx) {
                 Ok(true) => {
                     self.saved_at(index, cx);
                     saved = true;
                 }
                 Ok(false) => {
-                    let path = document.path.clone();
                     let notice = Notice::new(Group::Files, Level::Warning, format!("{name} was not saved"))
                         .text("Another program changed it.")
                         .action("Choose a version…", move |this, window, cx| {
@@ -1289,7 +1301,10 @@ impl Workspace {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_at(self.active, window, cx);
+        let changed: Vec<_> = self.documents.get(self.active).into_iter().filter(|d| d.dirty).map(|d| d.path.clone()).collect();
+        if self.save_at(self.active, window, cx) {
+            self.finish_saving(changed, window, cx);
+        }
     }
 
     fn save_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1297,7 +1312,10 @@ impl Workspace {
     }
 
     fn save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_dirty(window, cx);
+        let changed = self.documents.iter().filter(|d| d.dirty).map(|d| d.path.clone()).collect();
+        if self.save_dirty(window, cx) {
+            self.finish_saving(changed, window, cx);
+        }
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {

@@ -61,7 +61,8 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
 | NuGet | Search, install, update and remove, for a project or all; vulnerable and deprecated ones are marked; no settings for package sources, no cache view | window, test |
-| Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | window, test |
+| Settings | A dialog with search for appearance, notifications, editor, font, indents, completion, hints, inspections, code cleanup, version control, builds, what happens on save, and the terminal; still fewer than Rider's, and code style has no more than indents and line separators: the rest comes from `.editorconfig` | window, test (the pages for code style, completion, saving and the terminal only test) |
+| Saving | Takes trailing spaces off changed lines, and if wanted ends the file with a line break, reformats it or cleans it up; also by itself after some seconds; `.editorconfig` decides over the settings | test |
 | Questions and unsaved files | Rider's look, inside the window; closing a tab or the window saves without asking, and asks only if a file cannot be saved; no “Don't ask again” | window, test |
 | Themes, key maps | Dark, light or as the system; every command's keys can be changed, but there are no ready-made key maps to choose from | window, test |
 | Code coverage | Of a run or of tests, by project, type and method, with marks beside the code; measured with Microsoft's `dotnet-coverage`, downloaded after asking; no merging of runs, no filters | window, test |

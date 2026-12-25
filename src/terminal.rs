@@ -30,7 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::{debug::Client, look};
+use crate::{debug::Client, look, settings::Settings};
 
 /// Between the panel's edge and the first column.
 const MARGIN: Pixels = px(8.);
@@ -543,7 +543,7 @@ impl Terminal {
 
     fn lay_out(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Picture {
         let theme = cx.theme();
-        let (code_size, selected) = (theme.mono_font_size, theme.selection);
+        let (code_size, selected) = (px(Settings::of(cx).terminal_size), theme.selection);
         let base = Font {
             family: theme.mono_font_family.clone(),
             features: FontFeatures::disable_ligatures(),
