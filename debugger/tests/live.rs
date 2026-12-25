@@ -1037,27 +1037,27 @@ fn what_is_said_about_members_changes() {
                  \x20       await Task.Yield();\n        Heard?.Invoke(text);\n        return $\"{Last} {new Spot { X = 3, Of = Kind.Two }.Of}\";\n    }\n\
                  \x20   internal static string Of<T>(T one) => $\"{typeof(T).Name} {one}\";\n    internal const int Most",
             ),
-            ("$\"{typeof(T).Name}\"", "$\"{typeof(T).Name} {Value} {More(4)}\""),
-            ("    public T? Value;\n", "    public T? Value;\n    static int asked;\n\n    static string More<U>(U with) => $\"{with}{typeof(U).Name}{++asked}\";\n"),
+            ("$\"{typeof(T).Name}\"", "$\"{typeof(T).Name} {Value} {++asked} {more ??= 5}\""),
+            ("    public T? Value;\n", "    public T? Value;\n    static int asked;\n    int? more;\n"),
         ];
         s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
         assert_eq!(s.eval("string.Join(\",\", Told.Count())"), "\"1,10,12\"", "{net:?}");
         assert_eq!(s.eval("new Told().Hear(\"abc\").Result"), "\"abc3 Two\"", "{net:?}");
         assert_eq!(s.eval("Told.Of(5)"), "\"Int32 5\"", "{net:?}");
-        assert_eq!(s.eval("new Box<int>().Tell()"), "\"Int32 0 4Int321\"", "{net:?}");
-        assert_eq!(s.eval("new Box<string>().Tell()"), "\"String  4Int321\"", "{net:?}");
+        assert_eq!(s.eval("new Box<int>().Tell()"), "\"Int32 0 1 5\"", "{net:?}");
+        assert_eq!(s.eval("new Box<string>().Tell()"), "\"String  1 5\"", "{net:?}");
 
         // What needs a restart is named, and what was there still runs.
         let restarts = [
             ("class Told\n", "sealed class Told\n", "changing the modifiers of Told"),
             ("internal static string Say(", "public static string Say(", "changing the modifiers of Told.Say"),
             ("    public int Size = 3;", "    public long Size = 3;", "Holder.Size"),
-            ("    static int Add(int a, int b)", "    static int Add<T>(int a, int b)", "Edited.Add"),
-            ("public class Box<T>", "public class Box<T> where T : notnull", "changing the type parameters of Box"),
+            ("public class Box<T>", "public class Box<T> where T : new()", "changing the type parameters of Box"),
+            ("    public T? Value;\n", "    public T? Value;\n    static int Two() => 2;\n", "adding Box"),
             ("    static int turns;", "    [ThreadStatic] static int turns;", "changing [ThreadStatic] of Edited.turns"),
         ];
         for (before, after, message) in restarts {
-            let error = s.reload(&mut copy, &[(before, after)]).unwrap_err();
+            let error = s.reload(&mut copy, &[(before, after)]).expect_err(message);
             assert!(error.contains(message) && error.contains("restart"), "{net:?}: {error}");
             copy.change(&[(after, before)]);
         }

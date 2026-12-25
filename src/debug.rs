@@ -407,7 +407,7 @@ impl Client {
         Ok(())
     }
 
-    /// Gives the running program new code. Answers with how many methods
+    /// Gives the running program new code. Answers with how many members
     /// changed and how many are new.
     pub async fn hot_reload(&self, assemblies: &[PathBuf]) -> Result<(i64, i64)> {
         let answer = self.request("hotReload", json!({ "assemblies": assemblies })).await?;

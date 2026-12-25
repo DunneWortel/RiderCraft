@@ -1225,9 +1225,9 @@ impl Workspace {
                 let count = |n: i64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
                 let status = match &result {
                     Ok((0, 0)) => "The program has all changes already".to_string(),
-                    Ok((changed, 0)) => format!("Applied: {} changed", count(*changed, "method")),
-                    Ok((0, added)) => format!("Applied: {} added", count(*added, "method")),
-                    Ok((changed, added)) => format!("Applied: {} changed, {added} added", count(*changed, "method")),
+                    Ok((changed, 0)) => format!("Applied: {} changed", count(*changed, "member")),
+                    Ok((0, added)) => format!("Applied: {} added", count(*added, "member")),
+                    Ok((changed, added)) => format!("Applied: {} changed, {added} added", count(*changed, "member")),
                     Err(error) => {
                         let text = format!("{error:#}");
                         let problems: Vec<_> = text.lines().filter_map(dotnet::parse_problem).collect();

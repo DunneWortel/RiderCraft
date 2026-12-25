@@ -550,6 +550,11 @@ impl Edit<'_> {
                     if is_generic(new, method) {
                         self.needs("GenericAddMethodToExistingType", what)?;
                     }
+                    // The runtime says it can, and ends the program when a
+                    // type made of this one after the change calls it.
+                    if is_generic(new, from) {
+                        return restart(what());
+                    }
                 }
                 if !is_new
                     && !self.new.is_made(from)
