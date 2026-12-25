@@ -5,8 +5,7 @@ use std::{rc::Rc, time::Duration};
 use super::*;
 use crate::settings::{Appears, Group, Settings};
 
-/// How long a notification stays over the window.
-const STAYS: Duration = Duration::from_secs(10);
+
 /// How many the list keeps.
 const KEPT: usize = 200;
 
@@ -102,9 +101,10 @@ impl Workspace {
             if notices.balloons.len() > 3 {
                 notices.balloons.remove(0);
             }
+            let stays = Duration::from_secs(Settings::of(cx).stays.into());
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(STAYS).await;
+                    cx.background_executor().timer(stays).await;
                     let held = this.update(cx, |this, cx| {
                         let held = this.notices.held == Some(id);
                         if !held {

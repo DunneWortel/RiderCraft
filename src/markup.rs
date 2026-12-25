@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     csharp,
     lsp::Client,
+    settings::Settings,
     snippets::{self, Expansion},
     solution,
 };
@@ -966,7 +967,10 @@ impl CompletionProvider for Markup {
         Task::ready(Ok(CompletionResponse::Array(self.offer(text, offset))))
     }
 
-    fn is_completion_trigger(&self, _: usize, typed: &str, _: &mut App) -> bool {
+    fn is_completion_trigger(&self, _: usize, typed: &str, cx: &mut App) -> bool {
+        if !Settings::of(cx).complete {
+            return false;
+        }
         let mut typed = typed.chars();
         matches!((typed.next(), typed.next()), (Some(c), None) if csharp::is_word(c) || "<./:-{ ".contains(c))
     }

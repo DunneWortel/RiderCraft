@@ -19,6 +19,7 @@ use crate::{
     configuration::Configuration,
     debug::{self, Launch},
     icons, look,
+    settings::Settings,
     terminal::{Event, Terminal},
 };
 
@@ -32,8 +33,8 @@ const FAILS_WITHIN: Duration = Duration::from_secs(2);
 
 /// A shell that can be opened.
 #[derive(Clone, Debug, PartialEq)]
-struct Kind {
-    name: String,
+pub(super) struct Kind {
+    pub name: String,
     program: PathBuf,
     args: Vec<String>,
 }
@@ -77,7 +78,7 @@ pub(super) struct How {
 }
 
 /// The shells on this computer, the usual one first.
-fn kinds() -> Vec<Kind> {
+pub(super) fn kinds() -> Vec<Kind> {
     #[cfg(windows)]
     {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -152,7 +153,12 @@ impl Workspace {
 
     fn open_shell(&mut self, kind: Option<Kind>, window: &mut Window, cx: &mut Context<Self>) {
         let named = kind.is_some();
-        let Some(kind) = kind.or_else(|| kinds().into_iter().next()) else {
+        let usual = || {
+            let (mut all, wanted) = (kinds(), &Settings::of(cx).shell);
+            let at = all.iter().position(|kind| kind.name == *wanted).unwrap_or(0);
+            (at < all.len()).then(|| all.swap_remove(at))
+        };
+        let Some(kind) = kind.or_else(usual) else {
             return self.set_status("No shell was found", cx);
         };
         let taken: Vec<_> = self.shells.list.iter().map(|shell| shell.name.clone()).collect();

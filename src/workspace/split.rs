@@ -196,9 +196,13 @@ impl Workspace {
     /// Has a file's other tab take over what was typed in this one.
     pub(super) fn spread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.documents[index].editor.read(cx).text().clone();
+        // What saving did to the text is saved. The editor may tell of it more than once.
+        let tidied = &mut self.documents[index].tidied;
+        *tidied = tidied.take().filter(|tidied| *tidied == text);
+        let saved = tidied.is_some();
         for other in self.all_at(&self.documents[index].path.clone()) {
             let document = &mut self.documents[other];
-            document.dirty = true;
+            document.dirty = !saved;
             let editor = document.editor.clone();
             let Some(edit) = difference(editor.read(cx).text(), &text) else { continue };
             document.echo = true;
