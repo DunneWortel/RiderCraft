@@ -966,6 +966,28 @@ fn backspace_keeps_completing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn completion_tells_kinds_apart(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Program.cs", "class A { void M(int count) {  } }\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    this.update_in(cx, |this, window, cx| {
+        this.documents[0].editor.update(cx, |editor, cx| editor.set_cursor_position(lsp_types::Position::new(0, 30), window, cx));
+    });
+    cx.simulate_input("c");
+    let item = |label: &str, kind: u32| json!({ "label": label, "kind": kind });
+    let items = [item("copy", 6), item("count", 6), item("class", 14)];
+    server.answer("textDocument/completion", json!({ "isIncomplete": false, "items": items }), cx);
+    let drawn: Vec<_> = this.read_with(cx, |this, cx| {
+        let menu = this.documents[0].editor.read(cx).completion_menu_state();
+        assert!(menu.open);
+        menu.items.iter().map(|item| crate::kinds::offered(item.kind)).collect()
+    });
+    assert_eq!(drawn, [crate::icons::LOCAL, crate::icons::PARAMETER, crate::icons::KEYWORD, crate::icons::SNIPPET]);
+}
+
+#[gpui_kit::test]
 fn an_override_is_written_out(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);

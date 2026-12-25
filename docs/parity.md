@@ -22,7 +22,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
 | Look | Rider's dark and light colours, its fonts and text sizes; own icons | window |
-| Completion | Yes; no icons for kinds | window, test |
+| Completion | Yes, with icons for kinds, in all languages | window, test, server |
 | Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |
 | Framework code | Decompiled by the language server, read-only | window |

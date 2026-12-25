@@ -277,6 +277,7 @@ pub fn apply(cx: &mut App) {
         log::error!("fonts: {error:#}");
     }
     teach();
+    crate::kinds::start(cx);
     repaint(cx);
 }
 

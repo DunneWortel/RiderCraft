@@ -22,7 +22,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    icons,
+    icons::{self, Glyph},
+    kinds,
     csharp::matched,
     lsp::{self, Client},
     solution::{Node, Scan},
@@ -41,17 +42,15 @@ pub struct Hit {
     pub at: Option<Position>,
     /// Where it is, shown behind the name.
     note: SharedString,
-    kind: Kind,
+    icon: Glyph,
     /// How far it is nested in others of the list.
     depth: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Type,
-    Method,
-    Member,
-    File,
+impl Hit {
+    fn is_file(&self) -> bool {
+        self.at.is_none()
+    }
 }
 
 /// A hit was chosen.
@@ -220,7 +219,7 @@ impl Render for Search {
             });
         }
         let one_file = self.one_file;
-        let recent = self.symbols.first().is_some_and(|hit| hit.kind == Kind::File);
+        let recent = self.symbols.first().is_some_and(Hit::is_file);
         let quiet = cx.theme().muted_foreground;
         let marked = cx.theme().primary;
         let [symbols, files] = &self.listed;
@@ -271,12 +270,7 @@ impl Render for Search {
 
 fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
     let (hit, ranges) = (hit.clone(), ranges.clone());
-    let icon = match hit.kind {
-        Kind::Type => icons::TYPE,
-        Kind::Method => icons::METHOD,
-        Kind::Member => icons::PROPERTY,
-        Kind::File => icons::file(std::path::Path::new(hit.name.as_ref())),
-    };
+
     CommandItem::new().label(hit.name.clone()).child(move |_, _| {
         let style = HighlightStyle {
             color: Some(marked),
@@ -292,7 +286,7 @@ fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
             .gap_2()
             .whitespace_nowrap()
             .pl(rems(hit.depth as f32))
-            .child(icon)
+            .child(hit.icon)
             .child(div().flex_none().child(name))
             .child(div().min_w_0().truncate().text_color(quiet).child(hit.note.clone()))
     })
@@ -329,9 +323,9 @@ fn file(path: PathBuf, base: &Path) -> Hit {
     Hit {
         name: file_name(&path).into(),
         note: folder(&path, base).into(),
+        icon: icons::file(&path),
         path,
         at: None,
-        kind: Kind::File,
         depth: 0,
     }
 }
@@ -361,21 +355,13 @@ pub fn symbols(answer: &Value) -> Vec<Hit> {
                 note: holder.map(|holder| format!("{holder}, {file}")).unwrap_or(file).into(),
                 path,
                 at: Some(at),
-                kind: kind(&symbol["kind"]),
+                icon: kinds::symbol(&symbol["kind"]),
                 depth: 0,
             })
         })
         .collect()
 }
 
-/// From the numbers of LSP's `SymbolKind`.
-fn kind(number: &Value) -> Kind {
-    match number.as_u64() {
-        Some(5 | 10 | 11 | 23) => Kind::Type,
-        Some(6 | 9 | 12 | 25) => Kind::Method,
-        _ => Kind::Member,
-    }
-}
 
 /// Reads the answer to `textDocument/documentSymbol`, without the namespaces,
 /// and finds the innermost member around `cursor`.
@@ -406,7 +392,7 @@ pub fn members(answer: &Value, path: &Path, cursor: Position) -> (Vec<Hit>, Opti
             path: path.to_path_buf(),
             at: Some(at.start),
             note: holder.to_string().into(),
-            kind: kind(&symbol["kind"]),
+            icon: kinds::symbol(&symbol["kind"]),
             depth,
         });
     });
@@ -416,9 +402,9 @@ pub fn members(answer: &Value, path: &Path, cursor: Position) -> (Vec<Hit>, Opti
 /// The whole tree, or the best matches with what they are in.
 fn rank_members(typed: &str, members: &[Hit]) -> Vec<Listed> {
     if typed.is_empty() {
-        let plain = |hit: &Hit| match hit.kind {
-            Kind::File => hit.clone(),
-            _ => Hit { note: SharedString::default(), ..hit.clone() },
+        let plain = |hit: &Hit| match hit.is_file() {
+            true => hit.clone(),
+            false => Hit { note: SharedString::default(), ..hit.clone() },
         };
         return members.iter().map(|hit| (plain(hit), Vec::new())).collect();
     }
@@ -426,9 +412,9 @@ fn rank_members(typed: &str, members: &[Hit]) -> Vec<Listed> {
         .iter()
         .filter_map(|hit| {
             // Not the types behind the name.
-            let name = match hit.kind {
-                Kind::File => &hit.name,
-                _ => hit.name.split(['(', '<', '[']).next()?.split(" : ").next()?,
+            let name = match hit.is_file() {
+                true => &hit.name,
+                false => hit.name.split(['(', '<', '[']).next()?.split(" : ").next()?,
             };
             let (rank, ranges) = matched(typed, name)?;
             Some((rank, (Hit { depth: 0, ..hit.clone() }, ranges)))
@@ -482,7 +468,7 @@ mod tests {
             path: Path::new(folder).join(name),
             at: None,
             note: folder.to_string().into(),
-            kind: Kind::File,
+            icon: crate::icons::CSHARP,
             depth: 0,
         }
     }
@@ -521,7 +507,7 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].note, "in Greeter, Greeter.cs");
         assert_eq!(found[2].note, "Greeter.cs");
-        assert_eq!(found[2].kind, Kind::Type);
+        assert_eq!(found[2].icon, crate::icons::TYPE);
         assert_eq!(names(&rank_symbols("Greeter.gr", &found[..2])), ["Greet"]);
     }
 }

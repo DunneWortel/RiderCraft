@@ -14,6 +14,7 @@ mod git;
 mod icons;
 mod indent;
 mod inspections;
+mod kinds;
 mod look;
 mod lsp;
 mod markup;
