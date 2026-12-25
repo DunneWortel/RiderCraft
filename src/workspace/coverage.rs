@@ -1,25 +1,26 @@
 //! The panel that says how much of the code ran, and the marks beside it.
 
-use std::{collections::HashSet, path::PathBuf, rc::Rc, time::SystemTime};
+use std::{collections::HashSet, path::PathBuf, rc::Rc, sync::Arc, time::SystemTime};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::Position,
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Level, Notice, Panel, Task, Workspace, terminal::How};
+use super::{Level, Notice, Panel, Task, Workspace, preferences, terminal::How};
 use crate::{
     configuration::Configuration,
-    coverage::{self, Kind, Node, Report, SWITCHES},
+    coverage::{self, Filter, Kind, Measured, Node, Report, SWITCHES},
     debug::Launch,
     icons, look,
-    settings::Group,
+    settings::{Group, Settings},
 };
 
-actions!([RunWithCoverage, CoverTests, ToggleCoverageMarks]);
+actions!([RunWithCoverage, CoverTests, ToggleCoverageMarks, OpenCoverage, ExportCobertura, ExportCoveragePage]);
 
 const ASK: &str = "Coverage is measured with Microsoft's dotnet-coverage, which is not installed yet. It comes from \
 nuget.org, takes about 95 MB, and is under Microsoft's licence: https://aka.ms/dotnet-coverage. RiderCraft turns \
@@ -27,6 +28,10 @@ its usage data off.\n\nBy downloading it you accept that licence.";
 
 #[derive(Default)]
 pub(super) struct Coverage {
+    /// All that is known, also what the filter leaves out.
+    measured: Arc<Measured>,
+    filter: Filter,
+    /// What the filter keeps.
     pub report: Report,
     /// When what was measured started. Files changed since have no marks.
     since: Option<SystemTime>,
@@ -42,13 +47,26 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    fn take(&mut self, report: Report) {
+    fn sift(&mut self) {
+        let report = self.measured.sifted(&self.filter).report();
         // What the last report had folded stays so. What is new shows its types.
         let known: HashSet<String> = self.report.nodes.iter().map(|node| node.key.clone()).collect();
         let new = report.nodes.iter().filter(|node| node.kind == Kind::Type && !known.contains(&node.key));
         self.folded.extend(new.map(|node| node.key.clone()));
-        (self.report, self.since) = (report, self.began);
+        self.report = report;
         self.arrange();
+    }
+
+    /// A pattern for the selected row, or for the type of a method.
+    fn pattern(&self) -> Option<String> {
+        let parts: Vec<&str> = self.selected.as_ref()?.splitn(6, '/').skip(2).collect();
+        Some(match parts[..] {
+            [assembly] => format!("assembly:{assembly}"),
+            [_, space] => format!("namespace:{space}"),
+            [_, "", class, ..] => format!("type:{class}"),
+            [_, space, class, ..] => format!("type:{space}.{class}"),
+            _ => return None,
+        })
     }
 
     fn arrange(&mut self) {
@@ -129,24 +147,84 @@ impl Workspace {
 
     /// Reads what a run left, once it is over.
     pub(super) fn read_coverage(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let since = self.coverage.began.unwrap_or_else(SystemTime::now);
+        self.take_coverage(cx, move |roots| (vec![coverage::collect(&file, roots).map(|found| (found, since))], None));
+    }
+
+    /// Asks for files with results, and shows them together.
+    pub(super) fn open_coverage(&mut self, _: &OpenCoverage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_none() {
+            return self.set_status("Open a solution first", cx);
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open coverage results".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            this.update(cx, |this, cx| {
+                this.set_status("Reading coverage results…", cx);
+                this.take_coverage(cx, move |roots| {
+                    let tool = coverage::installed();
+                    let read = |path: &PathBuf| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        coverage::open(path, roots, tool.as_deref()).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
+                    };
+                    let all: Vec<_> = paths.iter().map(read).collect();
+                    let good = all.iter().filter(|result| result.is_ok()).count();
+                    (all, Some(format!("{good} of {} files with coverage opened", paths.len())))
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads results, puts them together, also with those there are if that
+    /// is chosen, and shows them.
+    fn take_coverage(
+        &mut self,
+        cx: &mut Context<Self>,
+        read: impl FnOnce(&[PathBuf]) -> (Vec<anyhow::Result<(Measured, SystemTime)>>, Option<String>) + Send + 'static,
+    ) {
         let Some(scan) = &self.scan else { return };
         let solution = scan.solution.path.clone();
         let projects = scan.solution.projects.iter().map(|project| project.dir().to_path_buf());
         let roots: Vec<_> = projects.chain([scan.solution.dir().to_path_buf()]).collect();
-        let work = cx.background_spawn(async move { coverage::collect(&file, &roots) });
+        let merges = Settings::of(cx).coverage_merge && !self.coverage.measured.is_empty();
+        let old = self.coverage.since.filter(|_| merges).map(|since| (self.coverage.measured.clone(), since));
+        let work = cx.background_spawn(async move {
+            let (all, status) = read(&roots);
+            let (mut parts, mut errors) = (Vec::new(), Vec::new());
+            for result in all {
+                match result {
+                    Ok(part) => parts.push(part),
+                    Err(error) => errors.push(format!("{error:#}")),
+                }
+            }
+            if !parts.is_empty() {
+                parts.extend(old.map(|(old, since)| (Measured::clone(&old), since)));
+            }
+            ((!parts.is_empty()).then(|| coverage::join(parts)), errors, status)
+        });
         cx.spawn(async move |this, cx| {
-            let found = work.await;
+            let (found, errors, status) = work.await;
             this.update(cx, |this, cx| {
                 // Another solution may have been opened since.
                 if this.scan.as_ref().is_none_or(|scan| scan.solution.path != solution) {
                     return;
                 }
-                match found {
-                    Ok(report) => this.show_coverage(report, cx),
-                    Err(error) => {
-                        let notice = Notice::new(Group::Build, Level::Warning, "No coverage");
-                        this.notify(notice.text(format!("{error:#}")), cx);
-                    }
+                if let Some((measured, since)) = found {
+                    this.show_coverage(measured, since, cx);
+                }
+                if let Some(status) = status {
+                    this.set_status(status, cx);
+                }
+                if !errors.is_empty() {
+                    let notice = Notice::new(Group::Build, Level::Warning, "No coverage");
+                    this.notify(notice.text(errors.join("\n")), cx);
                 }
             })
             .ok();
@@ -154,13 +232,79 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn show_coverage(&mut self, report: Report, cx: &mut Context<Self>) {
-        self.coverage.take(report);
+    pub(super) fn show_coverage(&mut self, measured: Measured, since: SystemTime, cx: &mut Context<Self>) {
+        self.coverage.filter = filter(cx);
+        (self.coverage.measured, self.coverage.since) = (Arc::new(measured), Some(since));
+        self.coverage.sift();
         self.coverage.hidden = false;
         for index in 0..self.documents.len() {
             self.mark_coverage(index);
         }
         self.show_panel(Panel::Coverage, cx);
+    }
+
+    /// Lists again what counts, if that changed in the settings.
+    pub(super) fn sift_coverage(&mut self, cx: &mut Context<Self>) {
+        let filter = filter(cx);
+        if self.coverage.filter == filter {
+            return;
+        }
+        self.coverage.filter = filter;
+        self.coverage.sift();
+        for index in 0..self.documents.len() {
+            self.mark_coverage(index);
+        }
+        cx.notify();
+    }
+
+    /// Adds a pattern to the settings, or takes it away if it is there.
+    pub(super) fn filter_coverage(&mut self, only: bool, pattern: &str, cx: &mut Context<Self>) {
+        let mut settings = Settings::of(cx).clone();
+        let text = if only { &mut settings.coverage_only } else { &mut settings.coverage_leave };
+        let mut all: Vec<&str> = coverage::split(text).collect();
+        let before = all.len();
+        all.retain(|other| *other != pattern);
+        if all.len() == before {
+            all.push(pattern);
+        }
+        *text = all.join("; ");
+        settings.set(cx);
+        self.sift_coverage(cx);
+    }
+
+    fn merge_coverage(&mut self, cx: &mut Context<Self>) {
+        let mut settings = Settings::of(cx).clone();
+        settings.coverage_merge = !settings.coverage_merge;
+        settings.set(cx);
+        cx.notify();
+    }
+
+    /// Writes what is listed to a file, as a page or as Cobertura.
+    pub(super) fn export_coverage(&mut self, page: bool, cx: &mut Context<Self>) {
+        let (Some(scan), false) = (&self.scan, self.coverage.rows.is_empty()) else {
+            return self.set_status("There is no coverage to export", cx);
+        };
+        let root = scan.solution.dir().to_path_buf();
+        let title = scan.solution.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let since = self.coverage.since.unwrap_or_else(SystemTime::now);
+        let (measured, filter) = (self.coverage.measured.clone(), self.coverage.filter.clone());
+        let name = if page { "coverage.html" } else { "coverage.cobertura.xml" };
+        let asked = cx.prompt_for_new_path(&root, Some(name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = asked.await else { return };
+            let into = path.clone();
+            let work = cx.background_spawn(async move {
+                let measured = measured.sifted(&filter);
+                std::fs::write(into, if page { measured.page(&title, &root, since) } else { measured.cobertura(&root, since) })
+            });
+            let done = work.await;
+            this.update(cx, |this, cx| match done {
+                Ok(()) => this.set_status(format!("{} was written", path.display()), cx),
+                Err(error) => this.failed("The coverage was not written", &error.into(), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Gives an open file its marks, if it is still what was measured.
@@ -188,6 +332,17 @@ impl Workspace {
     pub(super) fn render_coverage_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let idle = self.scan.is_some() && !self.busy() && self.coverage.getting.is_none();
         let any = !self.coverage.rows.is_empty();
+        let known = !self.coverage.measured.is_empty();
+        let settings = Settings::of(cx);
+        let merges = settings.coverage_merge;
+        let texts = [(true, "Only", &settings.coverage_only), (false, "Without", &settings.coverage_leave)];
+        let patterns: Vec<(bool, String, String)> = texts
+            .into_iter()
+            .flat_map(|(only, word, text)| {
+                coverage::split(text).map(move |pattern| (only, format!("{word} {pattern}"), pattern.to_string()))
+            })
+            .collect();
+        let (chosen, filtered, this) = (self.coverage.pattern(), !patterns.is_empty(), cx.entity());
         let button = |id, label, tooltip, enabled: bool| {
             Button::new(id).ghost().small().label(label).tooltip(tooltip).disabled(!enabled)
         };
@@ -206,13 +361,56 @@ impl Workspace {
                 button("cover-run", "Run with Coverage", "Run the program with coverage", idle)
                     .on_click(cx.listener(|this, _, w, cx| this.cover(Task::Cover, None, w, cx))),
             )
+            .child(
+                button("cover-merge", "Merge Runs", "Add new runs and files to the results, instead of replacing them", true)
+                    .debug_selector(|| "cover-merge".into())
+                    .selected(merges)
+                    .on_click(cx.listener(|this, _, _, cx| this.merge_coverage(cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(look::EDGE.rgb()))
+            .child(
+                button("cover-open", "Open…", "Open files with results: Cobertura, or of dotnet-coverage", self.scan.is_some())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_coverage(&OpenCoverage, w, cx))),
+            )
+            .child(button("cover-export", "Export", "Write what is listed to a file", any).dropdown_caret(true).dropdown_menu(
+                |menu, _, _| {
+                    menu.menu("Cobertura XML…", Box::new(ExportCobertura)).menu("HTML…", Box::new(ExportCoveragePage))
+                },
+            ))
+            .child(
+                button("cover-filter", "Filter", "What counts", true)
+                    .selected(filtered)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let toggle = |label: String, only: bool, pattern: String, on: bool| {
+                            let this = this.clone();
+                            PopupMenuItem::new(label).checked(on).on_click(move |_, _, cx| {
+                                this.update(cx, |this, cx| this.filter_coverage(only, &pattern, cx))
+                            })
+                        };
+                        let mut menu = menu;
+                        if let Some(chosen) = &chosen {
+                            menu = menu
+                                .item(toggle(format!("Leave Out {chosen}"), false, chosen.clone(), false))
+                                .item(toggle(format!("Only Count {chosen}"), true, chosen.clone(), false))
+                                .separator();
+                        }
+                        for (only, label, pattern) in &patterns {
+                            menu = menu.item(toggle(label.clone(), *only, pattern.clone(), true));
+                        }
+                        let this = this.clone();
+                        menu.item(PopupMenuItem::new("Patterns…").on_click(move |_, window, cx| {
+                            this.update(cx, |this, cx| this.show_settings_page(preferences::COVERAGE, window, cx))
+                        }))
+                    }),
+            )
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(look::EDGE.rgb()))
             .child(
                 button("cover-marks", marks, "The marks beside the code", any)
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_coverage(&ToggleCoverageMarks, w, cx))),
             )
             .child(
-                button("cover-clear", "Clear", "Forget what was measured", any)
+                button("cover-clear", "Clear", "Forget what was measured", known)
                     .on_click(cx.listener(|this, _, _, cx| this.clear_coverage(cx))),
             )
     }
@@ -220,7 +418,10 @@ impl Workspace {
     pub(super) fn render_coverage(&self, cx: &Context<Self>) -> AnyElement {
         let quiet = cx.theme().muted_foreground;
         if self.coverage.rows.is_empty() {
-            let text = "How much of the code runs appears here after a run with coverage";
+            let text = match self.coverage.measured.is_empty() {
+                true => "How much of the code runs appears here after a run with coverage",
+                false => "The filter leaves out all that was measured",
+            };
             return div().p_3().text_sm().text_color(quiet).child(text).into_any_element();
         }
         // Wide enough for what stands in them.
@@ -322,4 +523,9 @@ impl Workspace {
             .child(list.flex_1().min_h_0())
             .into_any_element()
     }
+}
+
+fn filter(cx: &App) -> Filter {
+    let settings = Settings::of(cx);
+    Filter::new(&settings.coverage_only, &settings.coverage_leave)
 }

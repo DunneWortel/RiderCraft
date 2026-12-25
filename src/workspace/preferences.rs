@@ -29,6 +29,8 @@ enum Kind {
     Flag(Flag),
     /// One of `NUMBERS`.
     Number(usize),
+    /// One of `TEXTS`.
+    Text(usize),
     Appears(Group),
     Update,
     Theme,
@@ -74,6 +76,9 @@ const NUMBERS: [Number; 7] = [
     Number { get: |settings| settings.terminal_size, put: |settings, to| settings.terminal_size = to },
 ];
 
+/// Settings that are typed.
+const TEXTS: [fn(&mut Settings) -> &mut String; 2] = [|s| &mut s.coverage_only, |s| &mut s.coverage_leave];
+
 struct Section {
     /// What it stands under in the tree.
     under: &'static str,
@@ -88,6 +93,9 @@ const KEYMAP: usize = 3;
 const TEMPLATES: usize = 7;
 const PLUGINS: usize = 12;
 pub(super) const NUGET: usize = SECTIONS.len() - 1;
+pub(super) const COVERAGE: usize = NUGET - 1;
+const COVERED: &str = "Patterns with a ; between them. Shop.* is about an assembly, a namespace or a type; assembly:, \
+namespace: and type: before it say which. file:Migrations/* is about files. * stands for any text, ? for any sign.";
 
 /// The switch for the whole solution, then each inspection.
 const INSPECTIONS: [Row; RULES.len() + 1] = {
@@ -247,6 +255,15 @@ const SECTIONS: &[Section] = &[
         name: "Terminal",
         rows: &[row("Shell:", "", Kind::Shell), row("Font size:", "", Kind::Number(TERMINAL))],
     },
+    Section {
+        under: TOOLS,
+        name: "Code Coverage",
+        rows: &[
+            row("Add new runs to the results there are", "", Kind::Flag(|s| &mut s.coverage_merge)),
+            row("Only count:", "", Kind::Text(0)),
+            row("Leave out:", COVERED, Kind::Text(1)),
+        ],
+    },
     // Last, as `NUGET` says.
     Section { under: TOOLS, name: "NuGet Sources and Caches", rows: &[] },
 ];
@@ -256,6 +273,7 @@ pub(super) struct Preferences {
     shown: usize,
     search: Entity<InputState>,
     numbers: [Entity<InputState>; NUMBERS.len()],
+    texts: [Entity<InputState>; TEXTS.len()],
     pub(super) keys: Entity<KeymapEditor>,
     pub(super) templates: Entity<TemplateEditor>,
     pub(super) plugins: Entity<PluginEditor>,
@@ -292,11 +310,21 @@ impl Preferences {
                 }
             }));
         }
+        let texts = TEXTS.map(|text| {
+            let value = text(&mut draft.clone()).clone();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            typing.push(cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    *text(&mut this.draft) = input.read(cx).value().trim().to_string();
+                }
+            }));
+            input
+        });
         let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
         let keys = cx.new(|cx| KeymapEditor::new(draft.keymap, &draft.keys, cx));
         let plugins = cx.new(|cx| PluginEditor::new(&draft, workspace.clone(), window, cx));
         let sources = cx.new(|cx| SourceEditor::new(workspace.clone(), dir, window, cx));
-        Self { draft, shown: 0, search, numbers, keys, templates, plugins, sources, workspace, _typing: typing }
+        Self { draft, shown: 0, search, numbers, texts, keys, templates, plugins, sources, workspace, _typing: typing }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -324,6 +352,14 @@ impl Preferences {
         self.search.update(cx, |search, cx| {
             search.select_all(window, cx);
             search.replace(query.to_string(), window, cx);
+        });
+    }
+
+    #[cfg(test)]
+    pub fn type_text(&self, at: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.texts[at].update(cx, |input, cx| {
+            input.select_all(window, cx);
+            input.replace(text.to_string(), window, cx);
         });
     }
 
@@ -390,6 +426,9 @@ impl Preferences {
             Kind::Number(number) => {
                 let room = if number == IDLE { 270. } else { 180. };
                 line.child(label(room)).child(div().w(px(80.)).child(Input::new(&self.numbers[number]).small()))
+            }
+            Kind::Text(text) => {
+                line.child(label(90.)).child(div().flex_1().child(Input::new(&self.texts[text]).small()))
             }
             Kind::CodeFont => {
                 let now = Some(self.draft.code_font.clone()).filter(|font| !font.is_empty());
@@ -693,6 +732,7 @@ impl Workspace {
         let now = Settings::of(cx);
         let looks = settings.solution_wide != now.solution_wide || settings.inspections != now.inspections;
         settings.set(cx);
+        self.sift_coverage(cx);
         keymap::bind(cx);
         self.turn_plugins(&before, window, cx);
         look::resize(cx);
@@ -721,7 +761,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not everything: `test` is something else there.
-    use super::{KEYMAP, NUGET, PLUGINS, SECTIONS, TEMPLATES};
+    use super::{COVERAGE, KEYMAP, NUGET, PLUGINS, SECTIONS, TEMPLATES};
 
     #[test]
     fn the_keymap_has_its_place() {
@@ -729,5 +769,6 @@ mod tests {
         assert_eq!(SECTIONS[TEMPLATES].name, "Live Templates");
         assert_eq!(SECTIONS[PLUGINS].name, "Plugins");
         assert_eq!(SECTIONS[NUGET].name, "NuGet Sources and Caches");
+        assert_eq!(SECTIONS[COVERAGE].name, "Code Coverage");
     }
 }

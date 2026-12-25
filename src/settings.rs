@@ -187,6 +187,12 @@ pub struct Settings {
     pub inspections: Strengths,
     /// What a code cleanup does.
     pub cleanup: Cleanup,
+    /// Adds a new run with coverage to the results there are.
+    pub coverage_merge: bool,
+    /// Patterns of the code that counts, all of it if there are none, and
+    /// of what is left out.
+    pub coverage_only: String,
+    pub coverage_leave: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,6 +268,9 @@ impl Default for Settings {
             solution_wide: true,
             inspections: Strengths::new(),
             cleanup: Cleanup::default(),
+            coverage_merge: false,
+            coverage_only: String::new(),
+            coverage_leave: String::new(),
         }
     }
 }

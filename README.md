@@ -164,6 +164,18 @@ to run, debug or cover it, or press Ctrl+U Ctrl+R (run) or Ctrl+U Ctrl+D (debug)
 ran: by project, type and method in the Coverage panel, and by colour beside the lines. It is measured
 with Microsoft's `dotnet-coverage`, which RiderCraft offers to download the first time.
 
+A new run replaces the results, or is added to them with Merge Runs; what an older run said of a file
+that changed since is dropped then. **Open coverage results…** opens one or more files, also of a build
+server: Cobertura XML, and the XML and `.coverage` files of `dotnet-coverage`. Export writes what is
+listed as Cobertura XML, or as an HTML page with the source. Filter leaves out the selected row or
+counts only that; the patterns are in the settings under Tools | Code Coverage:
+
+| Pattern | What it is about |
+|---|---|
+| `Shop.*` | An assembly, a namespace with what is in it, or a type |
+| `assembly:Shop`, `namespace:Shop.Data`, `type:*.Tests` | Only one of those |
+| `file:Migrations/*` | Files, by the end of their path |
+
 **Run with Profiler** says where a program spends its time, and **Profile Process…** does so for one
 that already runs. The Profiler panel shows it as a tree of calls, or as a list with the slowest
 methods first; double-click a method to go to its source. Time in which a thread only waits is left

@@ -307,6 +307,7 @@ impl Workspace {
                         menu.menu_with_disabled("Run", Box::new(Run), !starts)
                             .menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
                             .menu_with_disabled("Run all tests with coverage", Box::new(CoverTests), !idle)
+                            .menu("Open coverage results…", Box::new(OpenCoverage))
                             .menu_with_disabled("Run with profiler", Box::new(RunWithProfiler), !starts)
                             .menu("Profile process…", Box::new(ProfileProcess))
                             .menu("Take memory snapshot…", Box::new(TakeSnapshot))

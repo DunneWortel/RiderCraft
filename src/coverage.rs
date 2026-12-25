@@ -6,9 +6,16 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
+    time::SystemTime,
 };
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
+
+mod files;
+mod filter;
+
+pub use files::open;
+pub use filter::{Filter, split};
 
 use crate::tools::Tool;
 
@@ -93,18 +100,25 @@ pub fn args(tool: &Path, report: &Path) -> Vec<String> {
 }
 
 /// Reads a report and removes it. Only code in one of the `roots` counts.
-pub fn collect(file: &Path, roots: &[PathBuf]) -> Result<Report> {
+pub fn collect(file: &Path, roots: &[PathBuf]) -> Result<Measured> {
     let text = std::fs::read_to_string(file).context("no coverage was recorded")?;
     let _ = std::fs::remove_file(file);
-    let report = parse(&text, roots)?;
-    ensure!(!report.nodes.is_empty(), "none of the solution's code ran");
-    Ok(report)
+    let measured = Measured::read(&text, roots, false)?;
+    ensure!(!measured.is_empty(), "none of the solution's code ran");
+    Ok(measured)
 }
 
-/// A statement: the file, and the lines and columns from its start to its end.
+/// A statement: the file, and the lines and columns from its start to its
+/// end. Columns count from 1; all of a line has 0.
 type Statement = (PathBuf, (usize, usize), (usize, usize));
 
-#[derive(Default)]
+/// What ran of each method, by assembly, namespace, type and name.
+#[derive(Clone, Default)]
+pub struct Measured {
+    found: BTreeMap<[String; 4], Method>,
+}
+
+#[derive(Clone, Default)]
 struct Method {
     statements: BTreeMap<Statement, bool>,
 }
@@ -114,6 +128,159 @@ impl Method {
         let start = self.statements.keys().map(|(_, start, _)| start.0).min()?;
         Some(start..self.statements.keys().map(|(_, _, end)| end.0).max()? + 1)
     }
+
+    /// Whether both stand in the same place.
+    fn meets(&self, other: &Self) -> bool {
+        let file = |method: &Self| method.statements.keys().next().map(|(path, ..)| key(path));
+        let rows = self.rows().zip(other.rows());
+        file(self) == file(other) && rows.is_some_and(|(a, b)| a.start < b.end && b.start < a.end)
+    }
+
+    /// Some files only know lines. Where the statements of a line are known
+    /// too, these count, and ran if the line did.
+    fn settle(&mut self) {
+        let whole = |at: &Statement| at.1.1 == 0;
+        if !self.statements.keys().any(whole) || self.statements.keys().all(whole) {
+            return;
+        }
+        let lines: Vec<(Statement, bool)> =
+            self.statements.iter().filter(|(at, _)| whole(at)).map(|(at, ran)| (at.clone(), *ran)).collect();
+        for (line, ran) in lines {
+            let inside = |at: &Statement| !whole(at) && at.0 == line.0 && (at.1.0..=at.2.0).contains(&line.1.0);
+            let mut known = self.statements.iter_mut().filter(|(at, _)| inside(at)).peekable();
+            if known.peek().is_some() {
+                known.for_each(|(_, state)| *state |= ran);
+                self.statements.remove(&line);
+            }
+        }
+    }
+}
+
+/// Puts results together, each with the time it is of. What an older one
+/// says of files that changed since then does not count any more.
+pub fn join(mut parts: Vec<(Measured, SystemTime)>) -> (Measured, SystemTime) {
+    parts.sort_by_key(|(_, since)| *since);
+    let Some((last, since)) = parts.pop() else { return (Measured::default(), SystemTime::now()) };
+    let mut all = Measured::default();
+    for (mut part, since) in parts {
+        part.forget(since);
+        all.add(part);
+    }
+    all.add(last);
+    (all, since)
+}
+
+/// The name of a method without its parameters.
+fn head(name: &str) -> &str {
+    name.split(['(', '<']).next().unwrap_or(name)
+}
+
+impl Measured {
+    /// Reads XML of `dotnet-coverage`, or Cobertura. Only code in one of
+    /// the `roots` counts; that of another machine is looked for there.
+    fn read(text: &str, roots: &[PathBuf], elsewhere: bool) -> Result<Self> {
+        let document = files::parsed(text)?;
+        let keys: Vec<_> = roots.iter().map(|root| key(root)).collect();
+        let source = |path: &Path| {
+            let inside = |path: &Path| {
+                let path = key(path);
+                keys.iter().any(|root| path.starts_with(root))
+            };
+            let path = match inside(path) {
+                true => path.to_path_buf(),
+                false if elsewhere => files::found(path, roots)?,
+                false => return None,
+            };
+            // What the build writes itself is nobody's code.
+            let made = |root: &PathBuf| key(&path).strip_prefix(root).is_ok_and(|path| path.components().any(|part| part.as_os_str() == "obj"));
+            (!keys.iter().any(made)).then_some(path)
+        };
+        let mut functions: Vec<([String; 4], Method)> = Vec::new();
+        let mut add = |key: [&str; 4], method| functions.push((key.map(String::from), method));
+        match document.root_element().tag_name().name() {
+            "results" => statements(document.root_element(), source, &mut add),
+            "coverage" => files::cobertura(document.root_element(), source, &mut add),
+            other => bail!("`{other}` is not coverage that can be read; Cobertura and dotnet-coverage can"),
+        }
+        Ok(Self { found: owned(functions) })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+
+    /// Leaves out what a filter does not keep.
+    pub fn sifted(&self, filter: &Filter) -> Self {
+        let mut found = BTreeMap::new();
+        for (parts, method) in &self.found {
+            // Nearly always one file.
+            let mut last: Option<(&Path, bool)> = None;
+            let mut kept = Method::default();
+            for (at, ran) in &method.statements {
+                let keep = match last {
+                    Some((known, keep)) if known == at.0 => keep,
+                    _ => filter.keeps([&parts[0], &parts[1], &parts[2]], &at.0),
+                };
+                last = Some((&at.0, keep));
+                if keep {
+                    kept.statements.insert(at.clone(), *ran);
+                }
+            }
+            if !kept.statements.is_empty() {
+                found.insert(parts.clone(), kept);
+            }
+        }
+        Self { found }
+    }
+
+    pub fn report(&self) -> Report {
+        arrange(&self.found)
+    }
+
+    /// Forgets the files that changed after a time, or are gone.
+    fn forget(&mut self, since: SystemTime) {
+        let mut known: HashMap<PathBuf, bool> = HashMap::new();
+        for method in self.found.values_mut() {
+            method.statements.retain(|(path, ..), _| {
+                *known.entry(path.clone()).or_insert_with(|| {
+                    std::fs::metadata(path).and_then(|data| data.modified()).is_ok_and(|changed| changed <= since)
+                })
+            });
+        }
+        self.found.retain(|_, method| !method.statements.is_empty());
+    }
+
+    /// Adds another result. Tools write the names of types and parameters
+    /// in different ways, so a method is also known by its place.
+    fn add(&mut self, other: Self) {
+        let about = |[assembly, space, class, name]: &[String; 4]| {
+            (assembly.clone(), format!("{space}.{class}"), head(name).to_string())
+        };
+        let mut known: HashMap<_, Vec<[String; 4]>> = HashMap::new();
+        for parts in self.found.keys() {
+            known.entry(about(parts)).or_default().push(parts.clone());
+        }
+        for (parts, method) in other.found {
+            let same = match self.found.contains_key(&parts) {
+                true => None,
+                false => known.get(&about(&parts)).into_iter().flatten().find(|parts| self.found[*parts].meets(&method)),
+            };
+            merge(&mut self.found, same.cloned().unwrap_or(parts), method);
+        }
+        self.found.values_mut().for_each(Method::settle);
+    }
+
+    /// Of statements: the file, the method with everything around it, the
+    /// row, and whether it ran.
+    #[cfg(test)]
+    pub fn of(statements: &[(&Path, [&str; 4], usize, bool)]) -> Self {
+        let mut found = BTreeMap::new();
+        for (path, parts, row, ran) in statements {
+            let at = (path.to_path_buf(), (*row, 1), (*row, 2));
+            merge(&mut found, parts.map(String::from), Method { statements: [(at, *ran)].into() });
+        }
+        Self { found }
+    }
 }
 
 /// The method that the compiler made one for, as in `<Total>b__0`.
@@ -121,23 +288,12 @@ fn origin(name: &str) -> Option<&str> {
     name.strip_prefix('<')?.split_once('>').map(|(name, _)| name).filter(|name| !name.is_empty())
 }
 
-fn parse(text: &str, roots: &[PathBuf]) -> Result<Report> {
-    // Module, namespace, type and method.
-    let mut found: BTreeMap<[String; 4], Method> = BTreeMap::new();
-    let mut made: Vec<([String; 4], Method)> = Vec::new();
-    let document = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))?;
-    let roots: Vec<_> = roots.iter().map(|root| key(root)).collect();
-    for module in document.descendants().filter(|node| node.has_tag_name("module")) {
+/// Reads the XML of `dotnet-coverage`.
+fn statements(root: roxmltree::Node, own: impl Fn(&Path) -> Option<PathBuf>, add: &mut dyn FnMut([&str; 4], Method)) {
+    for module in root.descendants().filter(|node| node.has_tag_name("module")) {
         let named = |name: &'static str| module.descendants().filter(move |node| node.has_tag_name(name));
         let sources: HashMap<&str, PathBuf> = named("source_file")
-            .filter_map(|file| Some((file.attribute("id")?, PathBuf::from(file.attribute("path")?))))
-            .filter(|(_, path)| {
-                // What the build writes itself is nobody's code.
-                let path = key(path);
-                roots.iter().any(|root| {
-                    path.strip_prefix(root).is_ok_and(|path| path.components().all(|part| part.as_os_str() != "obj"))
-                })
-            })
+            .filter_map(|file| Some((file.attribute("id")?, own(Path::new(file.attribute("path")?))?)))
             .collect();
         let file = module.attribute("name").unwrap_or_default();
         let assembly = file.strip_suffix(".dll").or(file.strip_suffix(".exe")).unwrap_or(file);
@@ -145,26 +301,33 @@ fn parse(text: &str, roots: &[PathBuf]) -> Result<Report> {
             let mut method = Method::default();
             for range in function.descendants().filter(|node| node.has_tag_name("range")) {
                 let number = |name| range.attribute(name).and_then(|text| text.parse::<usize>().ok());
-                let at = |line, column| Some((number(line)?.checked_sub(1)?, number(column)?));
+                let at = |line, column| Some((number(line)?.checked_sub(1)?, number(column)?.max(1)));
                 let place = at("start_line", "start_column").zip(at("end_line", "end_column"));
                 let source = range.attribute("source_id").and_then(|id| sources.get(id));
                 let (Some(source), Some((start, end))) = (source, place) else { continue };
                 let ran = range.attribute("covered") != Some("no");
                 *method.statements.entry((source.clone(), start, end)).or_default() |= ran;
             }
-            if method.statements.is_empty() {
-                continue;
-            }
             let get = |name| function.attribute(name).unwrap_or_default();
-            let (space, class, name) = (get("namespace"), get("type_name"), get("name"));
-            // Lambdas and what awaits have types of their own in the one they stand in.
-            let (outer, inner) = class.split_once(".<").map_or((class, ""), |(outer, _)| (outer, &class[outer.len() + 1..]));
-            let of = origin(name).or(origin(inner));
-            let key = |name: &str| [assembly, space, outer, name].map(String::from);
-            match of {
-                Some(of) => made.push((key(of), method)),
-                None => merge(&mut found, key(name), method),
-            }
+            add([assembly, get("namespace"), get("type_name"), get("name")], method);
+        }
+    }
+}
+
+/// Gives what the compiler made to the methods it was made for.
+fn owned(functions: Vec<([String; 4], Method)>) -> BTreeMap<[String; 4], Method> {
+    let mut found: BTreeMap<[String; 4], Method> = BTreeMap::new();
+    let mut made: Vec<([String; 4], Method)> = Vec::new();
+    for ([assembly, space, class, name], method) in functions {
+        if method.statements.is_empty() {
+            continue;
+        }
+        // Lambdas and what awaits have types of their own in the one they stand in.
+        let (outer, inner) = class.split_once(".<").map_or((&*class, ""), |(outer, _)| (outer, &class[outer.len() + 1..]));
+        let key = |name: &str| [&assembly, &space, outer, name].map(String::from);
+        match origin(&name).or(origin(inner)) {
+            Some(of) => made.push((key(of), method)),
+            None => merge(&mut found, key(&name), method),
         }
     }
     for (key, method) in made {
@@ -172,14 +335,14 @@ fn parse(text: &str, roots: &[PathBuf]) -> Result<Report> {
         let owner = found.range([key[0].clone(), key[1].clone(), key[2].clone(), String::new()]..);
         let owner = owner
             .take_while(|(other, _)| other[..3] == key[..3])
-            .filter(|(other, _)| other[3].split(['(', '<']).next() == Some(&key[3]))
+            .filter(|(other, _)| head(&other[3]) == key[3])
             .filter_map(|(other, body)| Some((body.rows()?.start, other)))
             .filter(|(start, _)| method.rows().is_some_and(|rows| *start <= rows.start))
             .max()
             .map(|(_, owner)| owner.clone());
         merge(&mut found, owner.unwrap_or(key), method);
     }
-    Ok(arrange(found))
+    found
 }
 
 fn merge(found: &mut BTreeMap<[String; 4], Method>, key: [String; 4], method: Method) {
@@ -199,7 +362,7 @@ fn shown(name: &str) -> String {
     name.to_string()
 }
 
-fn arrange(found: BTreeMap<[String; 4], Method>) -> Report {
+fn arrange(found: &BTreeMap<[String; 4], Method>) -> Report {
     let mut statements: BTreeMap<&Statement, bool> = BTreeMap::new();
     for (at, ran) in found.values().flat_map(|method| &method.statements) {
         *statements.entry(at).or_default() |= ran;
@@ -294,7 +457,7 @@ mod tests {
         // Another process ran the same code.
         let again = function("Add(int)", "Cart", &[(0, 3, 9, "no"), (0, 3, 20, "no"), (0, 4, 9, "yes")]);
         let text = format!("\u{feff}<results><modules>{}{}</modules></results>", module(&functions), module(&again));
-        let report = parse(&text, &[root.clone()]).unwrap();
+        let report = Measured::read(&text, &[root.clone()], false).unwrap().report();
         let rows: Vec<_> =
             report.nodes.iter().map(|node| (&*node.name, node.count.covered, node.count.total)).collect();
         assert_eq!(
@@ -315,6 +478,45 @@ mod tests {
         use State::*;
         let lines = [(2, Partly), (3, Covered), (7, Covered), (8, Uncovered), (11, Covered), (19, Covered)];
         assert_eq!(report.files, HashMap::from([(key(&root.join("Cart.cs")), lines.to_vec())]));
+    }
+
+    #[test]
+    fn results_are_put_together_and_filtered() {
+        let dir = std::env::temp_dir().join(format!("ridercraft-join-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cart, later) = (dir.join("Cart.cs"), dir.join("Later.cs"));
+        std::fs::write(&cart, "").unwrap();
+        std::fs::write(&later, "").unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let now = SystemTime::now() + hour;
+        let add = ["Shop", "Shop", "Cart", "Add(int)"];
+        let old = Measured::of(&[
+            (&cart, add, 1, true),
+            (&cart, add, 2, false),
+            (&later, ["Shop", "Shop", "Later", "Go()"], 1, true),
+        ]);
+        let new = Measured::of(&[(&cart, add, 1, false), (&cart, add, 2, true), (&cart, add, 3, false)]);
+        let total = |measured: &Measured| measured.report().nodes.first().map(|node| (node.count.covered, node.count.total));
+        // The order they come in does not matter.
+        let (both, since) = join(vec![(new.clone(), now + hour), (old.clone(), now)]);
+        assert_eq!((total(&both), since), (Some((3, 4)), now + hour));
+        // The files are newer than the old one.
+        let (both, _) = join(vec![(old, now - hour * 3), (new.clone(), now)]);
+        assert_eq!(total(&both), Some((1, 3)));
+
+        // Another tool only knows the lines, and writes the name its own way.
+        let line = |row: usize, ran| ((cart.clone(), (row, 0), (row, 0)), ran);
+        let lines = Method { statements: [line(1, true), line(2, true), line(9, false)].into() };
+        let parts = ["Shop", "Shop", "Cart", "Add(System.Int32)"].map(String::from);
+        let lines = Measured { found: [(parts, lines)].into() };
+        let (both, _) = join(vec![(new, now), (lines, now + hour)]);
+        assert_eq!(total(&both), Some((2, 4)));
+        assert_eq!(both.report().nodes.last().unwrap().name, "Add(int)");
+
+        assert_eq!(total(&both.sifted(&Filter::new("Other", ""))), None);
+        assert_eq!(total(&both.sifted(&Filter::new("Shop", "file:Later.cs"))), Some((2, 4)));
+        assert_eq!(total(&both.sifted(&Filter::new("", "type:Shop.Cart"))), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Runs a program that asks for a name and a key, and types that.
@@ -367,7 +569,7 @@ mod tests {
             }
             let code = waiting.join().unwrap();
             println!("{code} {}", String::from_utf8_lossy(&all));
-            let report = collect(&file, &[dir.clone()]).unwrap();
+            let report = collect(&file, &[dir.clone()]).unwrap().report();
             let count = report.nodes[0].count;
             println!("{count:?}");
             assert_eq!(count.covered == count.total, !stops);

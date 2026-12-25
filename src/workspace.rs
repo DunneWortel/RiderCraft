@@ -147,7 +147,9 @@ use database::{Databases, NewConsole, ShowDatabase};
 use docker::{Docker, ShowDocker};
 use publish::PublishProject;
 use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
-use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
+use coverage::{
+    CoverTests, Coverage, ExportCobertura, ExportCoveragePage, OpenCoverage, RunWithCoverage, ToggleCoverageMarks,
+};
 use packages::{Packages, ShowPackages};
 use page::Page;
 use plugins::Plugins;
@@ -2183,6 +2185,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))
+            .on_action(cx.listener(Self::open_coverage))
+            .on_action(cx.listener(|this, _: &ExportCobertura, _, cx| this.export_coverage(false, cx)))
+            .on_action(cx.listener(|this, _: &ExportCoveragePage, _, cx| this.export_coverage(true, cx)))
             .on_action(cx.listener(Self::profile))
             .on_action(cx.listener(Self::profile_process))
             .on_action(cx.listener(Self::take_snapshot))
