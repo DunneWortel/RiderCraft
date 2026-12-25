@@ -26,6 +26,11 @@ pub fn keep(id: &str, password: &str, for_good: bool) -> anyhow::Result<()> {
     }
 }
 
+/// Forgets a password that was only typed; what the system keeps stays there.
+pub fn forget_typed(id: &str) {
+    KNOWN.lock().unwrap().get_or_insert_default().remove(id);
+}
+
 pub fn forget(id: &str) {
     KNOWN.lock().unwrap().get_or_insert_default().remove(id);
     if !cfg!(test) {

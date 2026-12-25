@@ -187,7 +187,19 @@ Write requests in a `.http` or `.rest` file, with `###` between them, and click 
 press Ctrl+Enter in it to send it. `@name = value` gives a variable for `{{name}}`; others come from
 the environment that is chosen in the HTTP panel, out of `http-client.env.json` and
 `http-client.private.env.json`, or are made up, such as `{{$uuid}}` and `{{$timestamp}}`. The panel keeps
-the last hundred answers. Scripts in `< {% %}` and `> {% %}` are not run, and the panel says so.
+the last hundred answers. Scripts in `< {% %}` and `> {% %}` are not run, and the status bar says so.
+
+### Databases
+
+The Database panel shows what is in SQLite, PostgreSQL, SQL Server and MySQL databases; **+** adds one.
+Double-click a table for its rows. Double-click a cell or press Enter to change it; new, changed and
+deleted rows only reach the database when you submit them, all or none. A console is an `.sql` file that
+completes the names in the database: Ctrl+Enter runs the statement at the cursor, or what is selected.
+Any other `.sql` file does the same once a data source is chosen for it. Rows can be exported as CSV or
+JSON.
+
+Passwords are kept in Windows Credential Manager, or only until RiderCraft closes, and never written to
+a file.
 
 ### Files
 
@@ -256,7 +268,7 @@ Rider do not work.
 | Shift+Alt+., Shift+Alt+; | Also select the next, or every, place with the same text |
 | Shift+Alt+=, Shift+Alt+- | Grow the selection by syntax, and shrink it again |
 | Tab, Shift+Tab | Fill in a live template, and go between its places |
-| Ctrl+Enter | Send the request at the cursor in a `.http` file |
+| Ctrl+Enter | Send the request at the cursor in a `.http` file, or run the statement in an `.sql` file |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |
 | Alt+9 | The log of commits |

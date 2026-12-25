@@ -23,6 +23,7 @@ use crate::{
 mod analysis;
 mod configurations;
 mod coverage;
+mod database;
 mod editing;
 mod files;
 mod git;

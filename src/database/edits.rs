@@ -128,7 +128,7 @@ fn is_number(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Change, page, statements, whole};
-    use crate::database::{Cell, Entry, Key, Kind, catalog::Column};
+    use crate::database::{Cell, Entry, Kind, catalog::{Column, Key}};
 
     fn entry() -> Entry {
         let column = |name: &str, sort: &str| Column { name: name.into(), sort: sort.into(), ..Default::default() };

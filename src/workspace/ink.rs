@@ -3,12 +3,7 @@
 use gpui_kit::component::input::TextDecoration;
 
 use super::*;
-use crate::{http, paint::{Ink, Inks}};
-
-/// What a file is coloured as, by its name.
-fn inks(path: &Path, text: &str) -> Option<Inks> {
-    http::is_file(path).then(|| http::inks(text))
-}
+use crate::{database, http, paint::{Ink, Inks}};
 
 fn color(ink: Ink) -> Hsla {
     let shade = match ink {
@@ -22,17 +17,28 @@ fn color(ink: Ink) -> Hsla {
     shade.rgb().into()
 }
 
+pub(super) fn colors(inks: Inks) -> Vec<TextDecoration> {
+    let one = |(range, ink)| {
+        TextDecoration::new(range, HighlightStyle { color: Some(color(ink)), ..Default::default() })
+    };
+    inks.into_iter().map(one).collect()
+}
+
 impl Workspace {
+    /// What a file is coloured as, by its name.
+    fn inks(&self, path: &Path, text: &str) -> Option<Inks> {
+        if database::is_file(path) {
+            return Some(database::inks(text, self.databases.used(path).map(|source| source.kind)));
+        }
+        http::is_file(path).then(|| http::inks(text))
+    }
+
     /// Colours a file anew, after a change to it.
     pub(super) fn paint(&self, document: &Document, cx: &mut App) {
         let text = document.editor.read(cx).text().clone();
         let plain = document::language(&document.path) == "text";
-        let Some(inks) = plain.then(|| inks(&document.path, &text.to_string())).flatten() else { return };
-        let inks = inks.into_iter().map(|(range, ink)| {
-            TextDecoration::new(range, HighlightStyle { color: Some(color(ink)), ..Default::default() })
-        });
-        let inks = inks.collect();
-        document.page.paint(&document.editor, inks, cx);
+        let Some(inks) = plain.then(|| self.inks(&document.path, &text.to_string())).flatten() else { return };
+        document.page.paint(&document.editor, colors(inks), cx);
         if http::is_file(&document.path) {
             let rows = http::read(&text.to_string()).requests.iter().map(|request| request.row).collect();
             document.page.set_runs(rows);

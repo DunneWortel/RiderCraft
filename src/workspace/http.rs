@@ -7,7 +7,10 @@ use anyhow::Context as _;
 use jiff::ZonedDateTime;
 
 use super::*;
-use crate::http::{self, Answer, Request, Values};
+use crate::{
+    database,
+    http::{self, Answer, Request, Values},
+};
 
 actions!([ExecuteHere, RunAllRequests, ShowHttp]);
 
@@ -99,6 +102,9 @@ impl Workspace {
 
     /// Runs the request that the cursor is in.
     pub(super) fn execute_here(&mut self, _: &ExecuteHere, window: &mut Window, cx: &mut Context<Self>) {
+        if self.documents.get(self.active).is_some_and(|document| database::is_file(&document.path)) {
+            return self.execute_sql(window, cx);
+        }
         let Some(document) = self.documents.get(self.active).filter(|document| http::is_file(&document.path)) else {
             // The keys may mean something else there.
             return cx.propagate();

@@ -198,6 +198,7 @@ impl Workspace {
                         .menu("Attach to process…", Box::new(AttachToProcess))
                         .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
                         .menu("HTTP client", Box::new(ShowHttp))
+                        .menu("Database", Box::new(ShowDatabase))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings));
@@ -370,6 +371,7 @@ impl Workspace {
             .child(div().flex_1())
             .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests".into(), Panel::Tests, cx))
             .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files".into(), Panel::Find, cx))
+            .child(self.toggle("toggle-database", icons::DATABASE_WINDOW, "Database".into(), Panel::Database, cx))
     }
 
     fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

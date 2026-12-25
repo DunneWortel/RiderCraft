@@ -172,6 +172,8 @@ fn commands() -> Vec<Command> {
         row(Anywhere, ShowTerminal, &["alt-f12"]),
         row(Anywhere, ShowPackages, &[]),
         row(Anywhere, ShowHttp, &[]),
+        row(Anywhere, ShowDatabase, &[]),
+        row(Anywhere, NewConsole, &[]),
         row(Anywhere, RunAllRequests, &[]),
         row(Editor, ExecuteHere, &["ctrl-enter"]),
         row(Anywhere, ShowSettings, &["secondary-alt-s"]),

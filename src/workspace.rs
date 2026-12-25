@@ -63,6 +63,7 @@ mod commit;
 mod compare;
 mod configurations;
 mod coverage;
+mod database;
 mod debug;
 mod disk;
 mod editing;
@@ -121,6 +122,7 @@ use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use database::{Databases, NewConsole, ShowDatabase};
 use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
@@ -247,6 +249,8 @@ enum Panel {
     Plugins,
     /// Answers to the requests of `.http` files.
     Http,
+    /// Data sources and SQL.
+    Database,
 }
 
 /// What stands left of the code.
@@ -307,6 +311,7 @@ pub struct Workspace {
     log: Log,
     packages: Packages,
     http: Http,
+    databases: Databases,
     peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
@@ -397,6 +402,7 @@ impl Workspace {
             log: Log::new(window, cx),
             packages: Packages::new(window, cx),
             http: Http::new(window, cx),
+            databases: Databases::new(),
             peek: None,
             trail: Trail::default(),
             panel: None,
@@ -1082,6 +1088,7 @@ impl Workspace {
             None => self.mark_coverage(index),
         }
         self.connect(index, cx);
+        self.complete_sql(&self.documents[index], cx);
         if self.documents[index].buffer.is_none() {
             self.check(index, Duration::ZERO, cx);
         }
@@ -1794,12 +1801,13 @@ impl Workspace {
             Panel::Profiler => "Profiler",
             Panel::Plugins => "Plugins",
             Panel::Http => "HTTP Client",
+            Panel::Database => "Database",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins | Panel::Http => self.render_output(),
+            | Panel::Profiler | Panel::Plugins | Panel::Http | Panel::Database => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1902,6 +1910,7 @@ impl Workspace {
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
                         _ if shown == Panel::Http => row.child(self.render_http(cx)),
+                        _ if shown == Panel::Database => row.child(self.render_database(cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -2015,6 +2024,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_http))
             .on_action(cx.listener(Self::execute_here))
             .on_action(cx.listener(Self::run_all_requests))
+            .on_action(cx.listener(Self::show_database))
+            .on_action(cx.listener(Self::new_console))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))
