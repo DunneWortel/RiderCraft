@@ -352,6 +352,9 @@ impl Workspace {
             .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
                 self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
             }))
+            .children((self.panel == Some(Panel::Hierarchy) || self.hierarchy.is_some()).then(|| {
+                self.toggle("toggle-hierarchy", icons::STRUCTURE, "Hierarchy".into(), Panel::Hierarchy, cx)
+            }))
             .children((!self.plugins.pages.is_empty()).then(|| {
                 self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)
             }))

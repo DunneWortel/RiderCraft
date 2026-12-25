@@ -11,6 +11,7 @@ mod editing;
 mod files;
 mod find;
 mod git;
+mod hierarchy;
 mod icons;
 mod inspections;
 mod look;

@@ -86,6 +86,7 @@ mod stash;
 mod terminal;
 mod testing;
 mod heap;
+mod hierarchy;
 mod history;
 mod notices;
 mod tables;
@@ -117,6 +118,7 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
+use hierarchy::CallHierarchy;
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
@@ -238,6 +240,8 @@ enum Panel {
     Terminal,
     Coverage,
     Profiler,
+    /// Who calls what.
+    Hierarchy,
     Plugins,
 }
 
@@ -316,6 +320,7 @@ pub struct Workspace {
     analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
+    hierarchy: Option<hierarchy::Shown>,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -398,6 +403,7 @@ impl Workspace {
             analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
+            hierarchy: None,
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -452,6 +458,7 @@ impl Workspace {
                 Ok(scan) => {
                     this.configurations = Configurations::load(&scan);
                     this.usages = None;
+                    this.hierarchy = None;
                     this.find.clear();
                     this.packages.clear();
                     this.tests = Tests::default();
@@ -1763,13 +1770,14 @@ impl Workspace {
             Panel::Terminal => "Terminal",
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
+            Panel::Hierarchy => "Hierarchy",
             Panel::Plugins => "Plugins",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins => self.render_output(),
+            | Panel::Profiler | Panel::Hierarchy | Panel::Plugins => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1856,6 +1864,7 @@ impl Workspace {
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))
+            .when(shown == Panel::Hierarchy, |card| card.child(self.render_hierarchy_bar(cx)))
             .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
@@ -1868,6 +1877,7 @@ impl Workspace {
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
+                        _ if shown == Panel::Hierarchy => row.child(self.render_hierarchy(cx)),
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
@@ -1920,6 +1930,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_match))
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::call_hierarchy))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))

@@ -364,6 +364,16 @@ impl Buffer {
         self.sent.replace(text.clone());
     }
 
+    /// What stands at a place in a hierarchy, by the method that starts one.
+    pub fn hierarchy(
+        &self,
+        method: &str,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        self.ask_at(method, text, offset)
+    }
+
     fn ask(
         &self,
         method: &str,

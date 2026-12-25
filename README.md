@@ -232,6 +232,7 @@ Rider do not work.
 | F12 | Go to definition |
 | Ctrl+F12 | Go to implementation |
 | Shift+F12 | Find usages |
+| Ctrl+K, Ctrl+T | Call hierarchy: who calls the member at the cursor, and what it calls |
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |

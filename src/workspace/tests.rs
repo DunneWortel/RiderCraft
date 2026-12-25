@@ -26,6 +26,7 @@ mod coverage;
 mod editing;
 mod files;
 mod git;
+mod hierarchy;
 mod languages;
 mod packages;
 mod plugins;

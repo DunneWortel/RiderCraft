@@ -28,6 +28,7 @@ use super::{
     Annotate, Panel, Workspace, analysis,
     cleanup::CleanUp,
     debug::{JumpToCursor, RunToCursor},
+    hierarchy::CallHierarchy,
     refactor::{Preview, Report},
     testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
 };
@@ -59,14 +60,19 @@ pub(super) struct Place {
 }
 
 impl Workspace {
-    /// The cursor's place in the open C# file, with the server up to date
-    /// about every open file.
-    fn place(&mut self, cx: &mut Context<Self>) -> Option<Place> {
+    /// Tells the server what the open files say now.
+    pub(super) fn sync_files(&self, cx: &App) {
         for document in &self.documents {
             if let Some(buffer) = &document.buffer {
                 buffer.sync(document.editor.read(cx).text());
             }
         }
+    }
+
+    /// The cursor's place in the open C# file, with the server up to date
+    /// about every open file.
+    pub(super) fn place(&mut self, cx: &mut Context<Self>) -> Option<Place> {
+        self.sync_files(cx);
         let place = self.documents.get(self.active).and_then(|document| {
             let editor = document.editor.read(cx);
             Some(Place {
@@ -436,6 +442,7 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .menu("Go to Definition", Box::new(GoToDefinition))
         .menu("Go to Implementation", Box::new(GoToImplementation))
         .menu("Find Usages", Box::new(FindUsages))
+        .menu("Call Hierarchy", Box::new(CallHierarchy))
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile))
