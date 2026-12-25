@@ -16,7 +16,30 @@ use crate::{
 
 const STORE: &str = "run.json";
 
+/// Something that is done before a configuration starts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Before {
+    /// Builds the configuration's project.
+    Project,
+    /// Builds the solution.
+    Solution,
+    /// Runs another one, by its name, until it ends.
+    Configuration(String),
+    Tool(Tool),
+}
+
+/// Any program, to run until it ends.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tool {
+    pub program: String,
+    pub args: String,
+    /// Relative to the solution's folder, which it is if empty.
+    pub dir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Configuration {
     pub name: String,
@@ -32,6 +55,27 @@ pub struct Configuration {
     pub dir: String,
     /// On top of those of the profile.
     pub env: Vec<(String, String)>,
+    /// In this order. If one fails, nothing starts.
+    pub before: Vec<Before>,
+    /// The names of those that start together, if this is a compound. It has
+    /// no project then.
+    pub parts: Option<Vec<String>>,
+}
+
+impl Default for Configuration {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            project: PathBuf::new(),
+            profile: None,
+            framework: None,
+            args: String::new(),
+            dir: String::new(),
+            env: Vec::new(),
+            before: vec![Before::Project],
+            parts: None,
+        }
+    }
 }
 
 /// A way to start a project, of its `launchSettings.json`.
@@ -96,6 +140,25 @@ impl Configuration {
         found.map(Some).with_context(|| format!("launchSettings.json has no profile \"{name}\""))
     }
 
+    /// Has what names another one follow it to a new name.
+    pub fn renamed(&mut self, old: &str, new: &str) {
+        let before = self.before.iter_mut().filter_map(|before| match before {
+            Before::Configuration(name) => Some(name),
+            _ => None,
+        });
+        for name in before.chain(self.parts.iter_mut().flatten()).filter(|name| *name == old) {
+            *name = new.to_string();
+        }
+    }
+
+    /// Drops what names one that is gone.
+    pub fn forget(&mut self, gone: &str) {
+        self.before.retain(|before| !matches!(before, Before::Configuration(name) if name == gone));
+        if let Some(parts) = &mut self.parts {
+            parts.retain(|name| name != gone);
+        }
+    }
+
     /// Its variables as they are typed: one on each line.
     pub fn env_text(&self) -> String {
         self.env.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("\n")
@@ -143,7 +206,7 @@ impl Configurations {
         let solution = scan.solution.path.clone();
         let mut own = stored.configurations;
         for one in &mut own {
-            if one.project.is_relative() {
+            if one.parts.is_none() && one.project.is_relative() {
                 one.project = crate::solution::resolve(scan.solution.dir(), &one.project.to_string_lossy());
             }
         }
@@ -170,7 +233,8 @@ impl Configurations {
             old.as_ref().and_then(|old| self.all.iter().position(|one| same(one, old)))
         };
         let found = find(&|one, old| one.name == old.name && one.project == old.project);
-        self.chosen = found.or_else(|| find(&|one, old| one.project == old.project)).unwrap_or(0);
+        let same = |one: &Configuration, old: &Configuration| old.parts.is_none() && one.project == old.project;
+        self.chosen = found.or_else(|| find(&same)).unwrap_or(0);
     }
 
     pub fn all(&self) -> &[Configuration] {
@@ -323,6 +387,35 @@ mod tests {
         all.choose(0);
         all.follow(&scan(&["https"]));
         assert_eq!(all.chosen().unwrap().name, "Web: https");
+    }
+
+    #[test]
+    fn compounds_and_steps_are_kept() {
+        let mut all = Configurations::with(&scan(&[]), Stored::default());
+        let mut edited = all.all().to_vec();
+        let tool = Tool { program: "npm".into(), args: "run build".into(), dir: String::new() };
+        edited[0].before = vec![Before::Tool(tool), Before::Solution, Before::Configuration("Tool".into())];
+        let parts = Some(vec!["Web".to_string(), "Tool".to_string()]);
+        edited.push(Configuration { name: "Both".into(), parts, ..Configuration::default() });
+        all.set(edited.clone(), 2);
+        let text = serde_json::to_string(&all.stored()).unwrap();
+        let mut read = Configurations::with(&scan(&[]), serde_json::from_str(&text).unwrap());
+        assert_eq!(read.all(), edited);
+        assert_eq!(read.chosen().unwrap().name, "Both");
+        read.follow(&scan(&[]));
+        assert_eq!(read.chosen().unwrap().name, "Both");
+        // What was kept before there were steps builds its project.
+        let old: Configuration = serde_json::from_str(r#"{ "name": "Old" }"#).unwrap();
+        assert_eq!(old.before, [Before::Project]);
+
+        for one in &mut edited {
+            one.renamed("Tool", "Seed");
+        }
+        assert_eq!(edited[0].before[2], Before::Configuration("Seed".into()));
+        assert_eq!(edited[2].parts.as_ref().unwrap(), &["Web", "Seed"]);
+        edited[0].forget("Seed");
+        edited[2].forget("Seed");
+        assert_eq!((edited[0].before.len(), edited[2].parts.as_ref().unwrap().len()), (2, 1));
     }
 
     #[test]

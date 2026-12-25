@@ -234,7 +234,7 @@ impl Workspace {
                 ),
             );
         let startup = startup.map(|name| {
-            let icon = if self.is_live(&name) { icons::RUN_CONFIG_LIVE } else { icons::RUN_CONFIG };
+            let icon = self.icon_of(&name);
             Button::new("startup")
                 .ghost()
                 .h(px(28.))

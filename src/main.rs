@@ -26,6 +26,7 @@ mod search;
 mod settings;
 mod snippets;
 mod solution;
+mod steps;
 mod symbols;
 mod terminal;
 mod testing;

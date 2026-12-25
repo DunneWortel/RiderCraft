@@ -3,12 +3,12 @@
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 
 use super::*;
-use crate::configuration::Profile;
+use crate::configuration::{Before, Profile};
 
 actions!([EditConfigurations]);
 
 const WIDTH: f32 = 860.;
-const HEIGHT: f32 = 520.;
+const HEIGHT: f32 = 640.;
 const SIDE: f32 = 230.;
 const LABEL: f32 = 150.;
 
@@ -19,8 +19,19 @@ struct Choice {
     frameworks: Vec<String>,
 }
 
+/// The fields of the program that is run before the start.
+type ToolField = fn(&mut Tool) -> &mut String;
+
 pub struct ConfigurationEditor {
-    drafts: Vec<Configuration>,
+    pub drafts: Vec<Configuration>,
+    /// The names that others know the drafts by. While one is typed, its draft
+    /// may have a name that cannot be used.
+    known: Vec<String>,
+    /// Which of the steps before the start is a program that is edited.
+    tool: Option<usize>,
+    pub program: Entity<InputState>,
+    pub tool_args: Entity<InputState>,
+    pub tool_dir: Entity<InputState>,
     shown: usize,
     choices: Vec<Choice>,
     /// The automatic ones, which the first drafts stand for.
@@ -55,10 +66,30 @@ impl ConfigurationEditor {
         let choices = choices.collect();
         let mut line = || cx.new(|cx| InputState::new(window, cx));
         let (name, args, dir) = (line(), line(), line());
+        let (program, tool_args, tool_dir) = (line(), line(), line());
+        program.update(cx, |input, cx| input.set_placeholder("A program, such as npm", window, cx));
+        tool_dir.update(cx, |input, cx| input.set_placeholder("The solution's folder", window, cx));
+        let typed_tool = |input: &Entity<InputState>, field: ToolField, cx: &mut Context<Self>| {
+            cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
+                let text = input.read(cx).value().trim().to_string();
+                if matches!(event, InputEvent::Change)
+                    && let Some(tool) = this.edited_tool()
+                {
+                    *field(tool) = text;
+                    cx.notify();
+                }
+            })
+        };
+        let tools = [
+            typed_tool(&program, |tool| &mut tool.program, cx),
+            typed_tool(&tool_args, |tool| &mut tool.args, cx),
+            typed_tool(&tool_dir, |tool| &mut tool.dir, cx),
+        ];
         let env = cx.new(|cx| TextareaState::new(window, cx));
-        let typing = vec![
+        let mut typing = vec![
             cx.subscribe(&name, |this, input, event: &InputEvent, cx| {
-                this.typed(event, input.read(cx).value().trim().to_string(), |draft| &mut draft.name, cx)
+                this.typed(event, input.read(cx).value().trim().to_string(), |draft| &mut draft.name, cx);
+                this.follow_names();
             }),
             cx.subscribe(&args, |this, input, event: &InputEvent, cx| {
                 this.typed(event, input.read(cx).value().trim().to_string(), |draft| &mut draft.args, cx)
@@ -78,8 +109,14 @@ impl ConfigurationEditor {
                 cx.notify();
             }),
         ];
+        typing.extend(tools);
         let mut this = Self {
+            known: drafts.iter().map(|draft| draft.name.clone()).collect(),
             drafts,
+            tool: None,
+            program,
+            tool_args,
+            tool_dir,
             shown,
             choices,
             fixed,
@@ -110,6 +147,54 @@ impl ConfigurationEditor {
         }
     }
 
+    /// Has what names a draft follow it to its new name, once that is one.
+    fn follow_names(&mut self) {
+        for at in 0..self.drafts.len() {
+            let (old, new) = (self.known[at].clone(), self.drafts[at].name.clone());
+            let taken = |name: &String| *name == new;
+            let others = self.drafts.iter().enumerate().any(|(other, draft)| other != at && taken(&draft.name));
+            if old == new || new.is_empty() || others || self.known.iter().any(taken) {
+                continue;
+            }
+            for draft in &mut self.drafts {
+                draft.renamed(&old, &new);
+            }
+            self.known[at] = new;
+        }
+    }
+
+    fn edited_tool(&mut self) -> Option<&mut Tool> {
+        match self.drafts.get_mut(self.shown)?.before.get_mut(self.tool?)? {
+            Before::Tool(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
+    /// Opens the fields of a step that is a program.
+    pub fn edit_tool(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.tool = at;
+        let tool = self.edited_tool().cloned();
+        if tool.is_none() {
+            self.tool = None;
+        }
+        let tool = tool.unwrap_or_default();
+        self.program.update(cx, |input, cx| input.set_value(tool.program, window, cx));
+        self.tool_args.update(cx, |input, cx| input.set_value(tool.args, window, cx));
+        self.tool_dir.update(cx, |input, cx| input.set_value(tool.dir, window, cx));
+        cx.notify();
+    }
+
+    pub fn add_step(&mut self, step: Before, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get_mut(self.shown) else { return };
+        let program = matches!(step, Before::Tool(_));
+        draft.before.push(step);
+        let last = draft.before.len() - 1;
+        self.edit_tool(program.then_some(last), window, cx);
+        if program {
+            self.program.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     fn choice(&self, project: &Path) -> Option<&Choice> {
         self.choices.iter().find(|choice| choice.project.path == project)
     }
@@ -130,6 +215,7 @@ impl ConfigurationEditor {
         self.args.update(cx, |input, cx| input.set_value(draft.args.clone(), window, cx));
         self.dir.update(cx, |input, cx| input.set_value(draft.dir.clone(), window, cx));
         self.env.update(cx, |input, cx| input.set_value(draft.env_text(), window, cx));
+        self.edit_tool(None, window, cx);
         self.hint(window, cx);
         cx.notify();
     }
@@ -169,10 +255,23 @@ impl ConfigurationEditor {
     }
 
     pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.drafts.get(self.shown).map(|draft| draft.project.clone());
+        let shown = self.drafts.get(self.shown).filter(|draft| draft.parts.is_none());
+        let project = shown.map(|draft| draft.project.clone());
         let project = project.or_else(|| self.choices.first().map(|choice| choice.project.path.clone()));
         let project = project.unwrap_or_default();
-        self.drafts.push(Configuration { name: self.free("Unnamed"), project, ..Configuration::default() });
+        self.append(Configuration { name: self.free("Unnamed"), project, ..Configuration::default() }, window, cx);
+    }
+
+    /// Adds one that starts others together.
+    pub fn add_compound(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.free("Unnamed compound");
+        let one = Configuration { name, before: Vec::new(), parts: Some(Vec::new()), ..Configuration::default() };
+        self.append(one, window, cx);
+    }
+
+    fn append(&mut self, new: Configuration, window: &mut Window, cx: &mut Context<Self>) {
+        self.known.push(new.name.clone());
+        self.drafts.push(new);
         self.show(self.drafts.len() - 1, window, cx);
         self.name.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -183,8 +282,7 @@ impl ConfigurationEditor {
     pub fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.drafts.get(self.shown).cloned() else { return };
         let name = self.free(&draft.name);
-        self.drafts.push(Configuration { name, ..draft });
-        self.show(self.drafts.len() - 1, window, cx);
+        self.append(Configuration { name, ..draft }, window, cx);
     }
 
     /// Removes one that was made, or the changes to an automatic one.
@@ -193,6 +291,8 @@ impl ConfigurationEditor {
             Some(original) => self.drafts[self.shown] = original.clone(),
             None if self.shown < self.drafts.len() => {
                 self.drafts.remove(self.shown);
+                let gone = self.known.remove(self.shown);
+                self.drafts.iter_mut().for_each(|draft| draft.forget(&gone));
             }
             None => return,
         }
@@ -205,11 +305,16 @@ impl ConfigurationEditor {
             return Some(format!("\"{line}\" is not NAME=value"));
         }
         let mut names = HashSet::new();
-        self.drafts.iter().find_map(|draft| match draft.name.as_str() {
+        let name = self.drafts.iter().find_map(|draft| match draft.name.as_str() {
             "" => Some("A configuration has no name".to_string()),
             name if !names.insert(name) => Some(format!("Two configurations are named {name}")),
             _ => None,
-        })
+        });
+        let plan = |draft| {
+            let parts = steps::parts(draft, &self.drafts)?;
+            steps::plan(&parts, &self.drafts, Path::new(""))
+        };
+        name.or_else(|| self.drafts.iter().find_map(|draft| plan(draft).err()).map(|error| error.to_string()))
     }
 
     pub fn save(&self, cx: &mut App) -> bool {
@@ -254,8 +359,18 @@ impl ConfigurationEditor {
             .flex()
             .gap(px(2.))
             .child(
-                frame::tool("add", icons::ADD, 26., "Add", !self.choices.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                frame::tool("add", icons::ADD, 26., "Add", !self.choices.is_empty()).dropdown_menu({
+                    let this = cx.entity();
+                    move |menu, _, _| {
+                        let (one, compound) = (this.clone(), this.clone());
+                        menu.item(PopupMenuItem::new("Configuration").on_click(move |_, window, cx| {
+                            one.update(cx, |this, cx| this.add(window, cx));
+                        }))
+                        .item(PopupMenuItem::new("Compound").on_click(move |_, window, cx| {
+                            compound.update(cx, |this, cx| this.add_compound(window, cx));
+                        }))
+                    }
+                }),
             )
             .child(
                 frame::tool("remove", if fixed { icons::REVERT } else { icons::DELETE }, 26., hint, changed)
@@ -277,7 +392,7 @@ impl ConfigurationEditor {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .when(at == self.shown, |line| line.bg(look::SELECTED.rgb()))
-                .child(icons::RUN_CONFIG)
+                .child(if draft.parts.is_some() { icons::COMPOUND } else { icons::RUN_CONFIG })
                 .child(div().min_w_0().truncate().when(own, |name| name.font_weight(FontWeight::SEMIBOLD)).child(draft.name.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| this.show(at, window, cx)))
         });
@@ -318,11 +433,155 @@ impl ConfigurationEditor {
         })
     }
 
-    fn render_form(&self, draft: &Configuration, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let quiet = cx.theme().muted_foreground;
-        let labeled = |label: &'static str| {
-            div().flex().items_center().gap_2().child(div().w(px(LABEL)).flex_none().child(label))
+    /// A list whose rows can be moved and taken out, with a menu to add some.
+    /// `list` says which one it is.
+    fn render_ordered<T: Clone + 'static>(
+        &self,
+        id: &'static str,
+        rows: Vec<AnyElement>,
+        more: Vec<(String, T)>,
+        list: fn(&mut Configuration) -> Option<&mut Vec<T>>,
+        add: fn(&mut Self, T, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = rows.len();
+        let rows = rows.into_iter().enumerate().map(|(at, row)| {
+            let act = |name: &'static str, icon, tip: &'static str, ready, change: fn(&mut Vec<T>, usize)| {
+                frame::tool((name, at), icon, 20., tip, ready).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(list) = this.drafts.get_mut(this.shown).and_then(list) {
+                        change(list, at);
+                    }
+                    this.edit_tool(None, window, cx);
+                }))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .h(px(26.))
+                .px(px(6.))
+                .child(div().flex_1().min_w_0().child(row))
+                .child(act("up", icons::UP, "Move up", at > 0, |list, at| list.swap(at - 1, at)))
+                .child(act("down", icons::DOWN, "Move down", at + 1 < count, |list, at| list.swap(at, at + 1)))
+                .child(act("take", icons::CLOSE, "Remove", true, |list, at| drop(list.remove(at))))
+        });
+        let this = cx.entity();
+        let menu = Button::new(id).ghost().small().label("Add").dropdown_caret(true).disabled(more.is_empty());
+        let menu = menu.dropdown_menu(move |menu, _, _| {
+            more.iter().fold(menu, |menu, (label, value)| {
+                let (this, value) = (this.clone(), value.clone());
+                menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| add(this, value.clone(), window, cx));
+                }))
+            })
+        });
+        div()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .p(px(3.))
+            .children(rows.collect::<Vec<_>>())
+            .child(menu)
+            .into_any_element()
+    }
+
+    /// The names of the others that are no compounds.
+    fn others(&self) -> impl Iterator<Item = &String> {
+        let others = self.drafts.iter().enumerate().filter(|(at, draft)| *at != self.shown && draft.parts.is_none());
+        others.map(|(_, draft)| &draft.name).filter(|name| !name.is_empty())
+    }
+
+    /// What is done before the start, and the fields of a program among it.
+    fn render_before(&self, draft: &Configuration, cx: &mut Context<Self>) -> AnyElement {
+        let rows = draft.before.iter().enumerate().map(|(at, before)| {
+            let (icon, text) = match before {
+                Before::Project => (icons::BUILD_STEP, "Build the project".to_string()),
+                Before::Solution => (icons::BUILD_STEP, "Build the solution".to_string()),
+                Before::Configuration(name) => (icons::RUN_CONFIG, format!("Run {name} and wait for it")),
+                Before::Tool(tool) => (icons::CONSOLE, match tool.program.as_str() {
+                    "" => "Run a program".to_string(),
+                    program => format!("{program} {}", tool.args),
+                }),
+            };
+            let row = div().id(("step", at)).flex().items_center().gap(px(6.)).child(icon);
+            let row = row.child(div().min_w_0().truncate().child(text));
+            match before {
+                Before::Tool(_) => {
+                    let edit = move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                        let shown = this.tool == Some(at);
+                        this.edit_tool((!shown).then_some(at), window, cx);
+                    };
+                    row.cursor_pointer().on_click(cx.listener(edit)).into_any_element()
+                }
+                _ => row.into_any_element(),
+            }
+        });
+        let rows = rows.collect();
+        let mut more = vec![
+            ("Build the project".to_string(), Before::Project),
+            ("Build the solution".to_string(), Before::Solution),
+            ("Run a program…".to_string(), Before::Tool(Tool::default())),
+        ];
+        more.extend(self.others().map(|name| (format!("Run {name}"), Before::Configuration(name.clone()))));
+        fn steps(draft: &mut Configuration) -> Option<&mut Vec<Before>> {
+            Some(&mut draft.before)
+        }
+        let list = self.render_ordered("add-step", rows, more, steps, Self::add_step, cx);
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(80.)).flex_none().text_xs().child(label))
+                .child(div().flex_1().min_w_0().child(Input::new(input).small()))
         };
+        let fields = self.tool.map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(field("Program", &self.program))
+                .child(field("Arguments", &self.tool_args))
+                .child(field("Folder", &self.tool_dir))
+        });
+        div().flex().flex_col().gap_2().child(list).children(fields).into_any_element()
+    }
+
+    pub fn add_part(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.change(window, cx, |draft| draft.parts.get_or_insert_default().push(name));
+    }
+
+    fn render_compound(&self, parts: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let rows = parts.iter().map(|name| {
+            let row = div().flex().items_center().gap(px(6.)).child(icons::RUN_CONFIG);
+            row.child(div().min_w_0().truncate().child(name.clone())).into_any_element()
+        });
+        let rows = rows.collect();
+        let more = self.others().filter(|name| !parts.contains(name)).map(|name| (name.clone(), name.clone())).collect();
+        fn parts_of(draft: &mut Configuration) -> Option<&mut Vec<String>> {
+            draft.parts.as_mut()
+        }
+        let list = self.render_ordered("add-part", rows, more, parts_of, Self::add_part, cx);
+        let note = "All of these start together. What is to be done before any of them is done first. With Debug, the \
+            first one is debugged and the others run.";
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(labeled("Name").child(div().flex_1().min_w_0().child(Input::new(&self.name).small())))
+            .child(labeled("Starts together").items_start().child(div().flex_1().min_w_0().child(list)))
+            .child(div().pl(px(LABEL + 8.)).text_xs().text_color(cx.theme().muted_foreground).child(note))
+            .into_any_element()
+    }
+
+    fn render_form(&self, draft: &Configuration, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(parts) = &draft.parts {
+            return self.render_compound(parts, cx);
+        }
+        let quiet = cx.theme().muted_foreground;
         let wide = |child: AnyElement| div().flex_1().min_w_0().child(child);
         let projects = self.choices.iter().map(|choice| (choice.project.name.clone(), choice.project.path.clone()));
         let project = self.pick("project", &draft.project, projects.collect(), cx, |draft, project| {
@@ -354,9 +613,13 @@ impl ConfigurationEditor {
                 frame::tool("browse", icons::FOLDER, 26., "Choose a folder", true)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_dir(window, cx))),
             );
+        let before = self.render_before(draft, cx);
         div()
+            .id("form")
             .flex_1()
             .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -374,14 +637,20 @@ impl ConfigurationEditor {
                     .child(wide(div().h(px(120.)).child(Textarea::new(&self.env).h_full()).into_any_element())),
             )
             .children(given)
+            .child(labeled("Before launch").items_start().child(wide(before)))
+            .into_any_element()
     }
+}
+
+fn labeled(label: &'static str) -> Div {
+    div().flex().items_center().gap_2().child(div().w(px(LABEL)).flex_none().child(label))
 }
 
 impl Render for ConfigurationEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quiet = cx.theme().muted_foreground;
         let form = match self.drafts.get(self.shown).cloned() {
-            Some(draft) => self.render_form(&draft, cx).into_any_element(),
+            Some(draft) => self.render_form(&draft, cx),
             None => div().flex_1().text_color(quiet).child("No project here can be run").into_any_element(),
         };
         let problem = self.problem();

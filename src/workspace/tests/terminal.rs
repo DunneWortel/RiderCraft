@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{ClipboardItem, Focusable as _, Modifiers, MouseButton, point, px};
 
 use super::*;
-use crate::{debug::Event, terminal::Terminal, workspace::{How, Task}};
+use crate::{debug::Event, terminal::Terminal, workspace::{Task, runs::How}};
 
 /// What was typed for the program since the last time.
 fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
@@ -93,7 +93,7 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
 
 /// Waits for programs outside of the test.
 #[track_caller]
-fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+pub(super) fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     let start = Instant::now();
     loop {
         cx.run_until_parked();

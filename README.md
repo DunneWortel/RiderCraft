@@ -118,6 +118,10 @@ environment and framework, or makes your own. The program runs in a terminal, wh
 input. Several can run beside each other: each has a tab in the Run panel, and Stop asks which one to
 end. Only one is debugged at a time.
 
+**Before launch** in the same dialog lists what is done first, in order: build the project or the whole
+solution, run another configuration and wait for it, or run any program. If one fails, nothing starts.
+A **compound** (in the menu of the + button) starts several configurations together.
+
 ### Packages
 
 The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with

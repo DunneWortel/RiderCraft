@@ -58,16 +58,19 @@ impl Job {
             .current_dir(dir)
             .env("DOTNET_CLI_UI_LANGUAGE", "en")
             .env("DOTNET_NOLOGO", "1")
-            .envs(switches.iter().map(|name| (name, "1")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .envs(switches.iter().map(|name| (name, "1")));
+        Self::run(command).context("starting dotnet; is the .NET SDK installed?")
+    }
+
+    /// Runs any command that asks for nothing.
+    pub fn run(mut command: Command) -> Result<(Self, UnboundedReceiver<Event>)> {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
         }
-        let mut child = hidden(&mut command).spawn().context("starting dotnet; is the .NET SDK installed?")?;
+        let mut child = hidden(&mut command).spawn()?;
         let (tx, rx) = unbounded();
         let out = pump(child.stdout.take().context("no stdout")?, tx.clone());
         let err = pump(child.stderr.take().context("no stderr")?, tx.clone());

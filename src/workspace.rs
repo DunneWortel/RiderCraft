@@ -35,7 +35,7 @@ use gpui_kit::*;
 use serde_json::json;
 
 use crate::{
-    configuration::{Configuration, Configurations},
+    configuration::{Configuration, Configurations, Tool},
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
@@ -50,6 +50,7 @@ use crate::{
     search::{Chosen, Search},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
+    steps,
 };
 
 mod analysis;
@@ -127,7 +128,7 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
-use runs::{How, Runs};
+use runs::Runs;
 use stash::{StashChanges, Stashes, Unstash};
 use terminal::{Shells, ShowTerminal};
 use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
@@ -277,6 +278,24 @@ impl Task {
             Task::Test | Task::DebugTests | Task::CoverTests => "Test",
         }
     }
+}
+
+/// What a job does.
+enum Work {
+    /// Those tests that the filter lets through.
+    Tests(Option<String>),
+    Build(steps::Build),
+    Tool(Tool),
+}
+
+/// What is known of the job that runs, for when it has ended.
+struct Doing {
+    task: Task,
+    label: SharedString,
+    /// Whether it is a build, and no tests or other program.
+    builds: bool,
+    run: Option<TestRun>,
+    covers: Option<PathBuf>,
 }
 
 pub struct Workspace {
@@ -1417,7 +1436,13 @@ impl Workspace {
             return self.set_status("Open a solution first", cx);
         }
         if !task.runs() {
-            return self.start_job(task, filter, window, cx);
+            let solution = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
+            let work = match task {
+                Task::Build => Work::Build(steps::Build { target: solution, framework: None }),
+                _ => Work::Tests(filter),
+            };
+            self.start_job(task, work, window, cx);
+            return;
         }
         match self.configurations.chosen().cloned() {
             Some(starts) => self.start_configuration(starts, task, window, cx),
@@ -1425,28 +1450,35 @@ impl Workspace {
         }
     }
 
-    /// Builds a configuration's project and starts it.
-    fn build_and_start(&mut self, starts: Configuration, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        self.debugger.starts = Some(starts);
-        self.start_job(task, None, window, cx);
-    }
-
-    fn start_job(&mut self, task: Task, filter: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Scan { solution, .. }) = &self.scan else { return };
+    /// Whether it did.
+    fn start_job(&mut self, task: Task, work: Work, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(Scan { solution, .. }) = &self.scan else { return false };
         let (mut run, mut switches) = (None, Vec::new());
-        let mut covers = None;
-        let (args, target, dir) = match task {
-            Task::Build => {
-                (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
+        let (mut covers, mut other) = (None, None);
+        let mut label: SharedString = task.label().into();
+        let builds = matches!(work, Work::Build(_));
+        let (args, target, dir) = match work {
+            Work::Build(build) => {
+                let mut args = vec!["build".to_string()];
+                if let Some(framework) = build.framework {
+                    args.extend(["--framework".to_string(), framework]);
+                }
+                let dir = build.target.parent().unwrap_or(&build.target).to_path_buf();
+                (args, build.target, dir)
             }
-            Task::Test | Task::DebugTests | Task::CoverTests => {
+            Work::Tool(tool) => {
+                other = Some(steps::command(&tool, &solution.path));
+                label = tool.program.clone().into();
+                (vec![tool.program, tool.args], PathBuf::new(), PathBuf::new())
+            }
+            Work::Tests(filter) => {
                 let some = filter.is_some();
                 let command = crate::testing::command(&solution.path, filter);
                 let mut args = command.args;
                 match task {
                     Task::DebugTests => switches.push(command.wait),
                     Task::CoverTests => {
-                        let Some(tool) = crate::coverage::installed() else { return };
+                        let Some(tool) = crate::coverage::installed() else { return false };
                         let report = crate::coverage::place();
                         args = [crate::coverage::args(&tool, &report), vec!["dotnet".to_string()], args].concat();
                         switches.extend(crate::coverage::SWITCHES);
@@ -1458,37 +1490,40 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug | Task::Cover | Task::Profile => match &self.debugger.starts {
-                Some(starts) => {
-                    let mut args = vec!["build".to_string()];
-                    if let Some(framework) = &starts.framework {
-                        args.extend(["--framework".to_string(), framework.clone()]);
-                    }
-                    let project = starts.project.clone();
-                    let dir = project.parent().unwrap_or(&project).to_path_buf();
-                    (args, project, dir)
-                }
-                None => return,
-            },
         };
         if !self.save_dirty(window, cx) {
-            return;
+            return false;
         }
-        if matches!(task, Task::Cover | Task::CoverTests) {
+        if task == Task::CoverTests {
             self.coverage.began = Some(SystemTime::now());
         }
-        if task == Task::Debug {
-            self.debugger.since = Some(std::time::SystemTime::now());
-        }
-        let (job, mut events) = match Job::start(&args, &target, &dir, &switches) {
-            Ok(started) => started,
-            Err(error) => return self.set_status(format!("{error:#}"), cx),
+        let (said, started) = match other {
+            Some(command) => {
+                let started = Job::run(command).map_err(|error| error.context(format!("{label} did not start")));
+                (format!("> {}", args.join(" ")), started)
+            }
+            None => {
+                let said = format!("> dotnet {} {}", args.join(" "), target.display());
+                (said, Job::start(&args, &target, &dir, &switches))
+            }
         };
-        self.output = Rc::new(vec![format!("> dotnet {} {}", args.join(" "), target.display()).into()]);
-        self.built.clear();
-        self.seen.clear();
-        let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
-        self.checked.retain(|path, _| open.contains(path));
+        let (job, mut events) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+                return false;
+            }
+        };
+        if self.runs.goes_on() {
+            // It adds to what the steps before it said.
+            Rc::make_mut(&mut self.output).extend([SharedString::default(), said.into()]);
+        } else {
+            self.output = Rc::new(vec![said.into()]);
+            self.built.clear();
+            self.seen.clear();
+            let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
+            self.checked.retain(|path, _| open.contains(path));
+        }
         self.list_problems();
         if !(matches!(task, Task::Test | Task::CoverTests) && self.panel == Some(Panel::Tests)) {
             if Settings::of(cx).show_output {
@@ -1501,7 +1536,8 @@ impl Workspace {
             self.look_for_hosts(window, cx);
         }
         self.stopped = false;
-        self.set_status(format!("{}…", task.label()), cx);
+        self.set_status(format!("{label}…"), cx);
+        let mut doing = Doing { task, label, builds, run, covers };
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Take what else has arrived, so a flood costs one repaint.
@@ -1512,7 +1548,7 @@ impl Workspace {
                     batch.push(event);
                 }
                 let received = this.update_in(cx, |this, window, cx| {
-                    this.receive(task, &mut run, &mut covers, batch, window, cx)
+                    this.receive(&mut doing, batch, window, cx)
                 });
                 if received.is_err() {
                     break;
@@ -1520,17 +1556,12 @@ impl Workspace {
             }
         })
         .detach();
+        true
     }
 
-    fn receive(
-        &mut self,
-        task: Task,
-        run: &mut Option<TestRun>,
-        covers: &mut Option<PathBuf>,
-        batch: Vec<Event>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn receive(&mut self, doing: &mut Doing, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        let Doing { task, label, builds, run, covers } = doing;
+        let (task, builds) = (*task, *builds);
         let output = Rc::make_mut(&mut self.output);
         let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
@@ -1568,12 +1599,12 @@ impl Workspace {
         if let Some(code) = exited {
             self.job = None;
             let status = match code {
-                _ if self.stopped => format!("{} stopped", task.label()),
-                Some(0) => format!("{} succeeded", task.label()),
-                Some(code) => format!("{} failed (exit code {code})", task.label()),
-                None => format!("{} was ended by a signal", task.label()),
+                _ if self.stopped => format!("{label} stopped"),
+                Some(0) => format!("{label} succeeded"),
+                Some(code) => format!("{label} failed (exit code {code})"),
+                None => format!("{label} was ended by a signal"),
             };
-            if task.label() == Task::Build.label() {
+            if builds {
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
@@ -1591,16 +1622,9 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if task.runs() && code == Some(0) && !self.stopped => {
-                    match self.debugger.starts.take() {
-                        Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
-                        Some(starts) if task == Task::Cover => self.run_covered(starts, window, cx),
-                        Some(starts) if task == Task::Profile => self.run_profiled(starts, window, cx),
-                        Some(starts) => self.run_program(starts, How { task, report: None }, |_| {}, window, cx),
-                        None => {}
-                    }
-                }
+                None if task.runs() && code == Some(0) && !self.stopped => self.go_on(window, cx),
                 None => {
+                    self.runs.give_up();
                     if code != Some(0) && !self.stopped {
                         let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
@@ -1625,7 +1649,7 @@ impl Workspace {
     /// Whether nothing else can be built or started yet. Programs that run do
     /// not count.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.runs.starting.is_some()
+        self.job.is_some() || self.runs.is_starting()
     }
 
     /// Stops everything.

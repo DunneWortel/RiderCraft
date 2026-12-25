@@ -37,6 +37,9 @@ mod split;
 mod terminal;
 mod testing;
 
+/// What a project targets that is built with the SDK that is there.
+const TARGET: &str = "<TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>";
+
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
 

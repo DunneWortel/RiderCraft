@@ -1,6 +1,6 @@
 //! The programs that were run, each in a tab of its own, and what Stop stops.
 
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, ffi::OsString, path::PathBuf, time::{Duration, SystemTime}};
 
 use debugger::pty::{Size, Start};
 use gpui_kit::base::actions::Cancel;
@@ -11,12 +11,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Panel, Task, Workspace, chosen_tab, frame, keymap, lit};
+use super::{Level, Notice, Panel, Task, Work, Workspace, chosen_tab, frame, keymap, lit};
 use crate::{
     configuration::Configuration,
     debug::{self, Launch},
     icons::{self, Glyph},
     look,
+    settings::Group,
+    steps::{self, Step},
     terminal::{Event, Terminal},
 };
 
@@ -30,6 +32,29 @@ pub(super) struct Runs {
     pub shown: usize,
     /// One that is about to run, and what it waits for.
     pub starting: Option<(SharedString, gpui_kit::Task<()>)>,
+    plan: Option<Plan>,
+}
+
+/// What is still to be done to start what was asked for.
+struct Plan {
+    name: String,
+    steps: VecDeque<Step>,
+    /// How the first one starts. The others just run.
+    task: Task,
+    /// Whether something of it was done.
+    begun: bool,
+    waits: Waits,
+}
+
+/// What a plan needs before it goes on.
+#[derive(PartialEq)]
+enum Waits {
+    /// The program that starts now has to have started.
+    Start,
+    /// It has to have ended too.
+    End,
+    /// This one has to end.
+    Program(Entity<Terminal>),
 }
 
 pub(super) struct Running {
@@ -54,6 +79,21 @@ pub(super) struct How {
 impl Runs {
     pub fn live(&self) -> impl Iterator<Item = &Running> {
         self.list.iter().filter(|one| one.live)
+    }
+
+    /// Whether something was asked for that has not all started yet.
+    pub fn is_starting(&self) -> bool {
+        self.starting.is_some() || self.plan.is_some()
+    }
+
+    /// Whether what is done now belongs to what was done just before.
+    pub fn goes_on(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| plan.begun)
+    }
+
+    /// Does nothing more of what was planned.
+    pub fn give_up(&mut self) {
+        self.plan = None;
     }
 
     pub fn is_live(&self, name: &str) -> bool {
@@ -191,8 +231,12 @@ impl Workspace {
                         change(&mut launch);
                         this.begin(&name, &launch, how, window, cx)
                     });
-                    if let Err(error) = started {
-                        this.set_status(format!("{name} did not start: {error:#}"), cx);
+                    match started {
+                        Ok(()) => this.started(window, cx),
+                        Err(error) => {
+                            this.runs.give_up();
+                            this.set_status(format!("{name} did not start: {error:#}"), cx);
+                        }
                     }
                     // This is that task, which ends here anyway.
                     task.into_iter().for_each(|(_, task)| task.detach());
@@ -201,6 +245,52 @@ impl Workspace {
             }
         });
         self.runs.starting = Some((name.into(), starting));
+    }
+
+    /// Goes on with the plan once a program of it has started.
+    fn started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.runs.list.get(self.runs.shown).map(|running| running.view.clone());
+        match (&mut self.runs.plan, view) {
+            (Some(plan), Some(view)) if plan.waits == Waits::End => plan.waits = Waits::Program(view),
+            _ => self.go_on(window, cx),
+        }
+    }
+
+    /// Does the next step of the plan.
+    pub(super) fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = &mut self.runs.plan else { return };
+        let Some(step) = plan.steps.pop_front() else { return self.runs.give_up() };
+        plan.waits = Waits::Start;
+        let work = match step {
+            Step::Build(build) => Work::Build(build),
+            Step::Tool(tool) => Work::Tool(tool),
+            Step::Finish(one) => {
+                plan.waits = Waits::End;
+                plan.begun = true;
+                return self.run_program(one, How { task: Task::Run, report: None }, |_| {}, window, cx);
+            }
+            Step::Start(one) => {
+                let task = std::mem::replace(&mut plan.task, Task::Run);
+                plan.begun = true;
+                if plan.steps.is_empty() {
+                    self.runs.give_up();
+                }
+                return match task {
+                    Task::Debug => {
+                        self.launch(one, window, cx);
+                        self.go_on(window, cx);
+                    }
+                    Task::Cover => self.run_covered(one, window, cx),
+                    Task::Profile => self.run_profiled(one, window, cx),
+                    _ => self.run_program(one, How { task, report: None }, |_| {}, window, cx),
+                };
+            }
+        };
+        let task = plan.task;
+        match self.start_job(task, work, window, cx) {
+            true => self.runs.plan.iter_mut().for_each(|plan| plan.begun = true),
+            false => self.runs.give_up(),
+        }
     }
 
     pub(super) fn begin(
@@ -275,6 +365,8 @@ impl Workspace {
             true => format!("{} was stopped", running.name),
             false => format!("{} exited with code {code}", running.name),
         };
+        let failed = running.stopping || code != 0;
+        let name = running.name.clone();
         let note = format!("Process finished with exit code {code}.");
         view.update(cx, |view, cx| view.finish(&note, cx));
         self.set_status(status, cx);
@@ -284,9 +376,41 @@ impl Workspace {
         if closing {
             self.drop_run(view, window, cx);
         }
+        // Something may wait for its end.
+        match self.runs.plan.as_ref().filter(|plan| plan.waits == Waits::Program(view.clone())) {
+            Some(plan) if failed => {
+                let text = format!("{name} runs before it, and ended with code {code}.");
+                let notice = Notice::new(Group::Build, Level::Error, format!("{} did not start", plan.name));
+                self.runs.give_up();
+                self.notify(notice.text(text), cx);
+            }
+            Some(_) => self.go_on(window, cx),
+            None => {}
+        }
     }
 
-    /// Starts a configuration. One that runs already has to end first.
+    /// All that starting this one takes. Says so if it cannot be.
+    fn plan(&mut self, starts: &Configuration, cx: &mut Context<Self>) -> Option<Vec<Step>> {
+        let solution = &self.scan.as_ref()?.solution.path;
+        let all = self.configurations.all();
+        let steps = steps::parts(starts, all).and_then(|parts| steps::plan(&parts, all, solution));
+        steps.map_err(|error| self.set_status(error.to_string(), cx)).ok()
+    }
+
+    /// The names of the configurations that run on the way.
+    fn runs_with(&mut self, starts: &Configuration, cx: &mut Context<Self>) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        for step in self.plan(starts, cx)? {
+            if let Step::Start(one) | Step::Finish(one) = step
+                && !names.contains(&one.name)
+            {
+                names.push(one.name);
+            }
+        }
+        Some(names)
+    }
+
+    /// Starts a configuration. What of it runs already has to end first.
     pub(super) fn start_configuration(
         &mut self,
         starts: Configuration,
@@ -294,13 +418,45 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_live(&starts.name) {
-            return self.build_and_start(starts, task, window, cx);
+        let Some(names) = self.runs_with(&starts, cx) else { return };
+        if starts.parts.is_some() && matches!(task, Task::Cover | Task::Profile) {
+            return self.set_status("Only one program is measured at a time: choose one of the compound", cx);
         }
-        let question = format!("{} is running already. Stop it and start it again?", starts.name);
+        let live: Vec<_> = names.iter().map(|name| name.as_str()).filter(|name| self.is_live(name)).collect();
+        let question = match live[..] {
+            [] => return self.prepare(starts, task, window, cx),
+            [name] => format!("{name} is running already. Stop it and start it again?"),
+            _ => format!("{} are running already. Stop them and start them again?", live.join(", ")),
+        };
         self.confirm(PromptLevel::Info, "Already Running", &question, "Stop and Rerun", window, cx, move |this, w, cx| {
             this.restart(starts, task, w, cx);
         });
+    }
+
+    /// Does what a configuration needs before it starts, and starts it.
+    fn prepare(&mut self, starts: Configuration, task: Task, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(steps) = self.plan(&starts, cx).map(VecDeque::from) else { return };
+        if !self.save_dirty(window, cx) {
+            return;
+        }
+        match task {
+            Task::Cover => self.coverage.began = Some(SystemTime::now()),
+            Task::Debug => self.debugger.since = Some(SystemTime::now()),
+            _ => {}
+        }
+        self.runs.plan = Some(Plan { name: starts.name, steps, task, begun: false, waits: Waits::Start });
+        self.go_on(window, cx);
+    }
+
+    /// What stands before a configuration in the toolbar.
+    pub(super) fn icon_of(&self, name: &str) -> icons::Glyph {
+        let parts = self.configurations.all().iter().find(|one| one.name == name).and_then(|one| one.parts.as_ref());
+        match parts {
+            _ if self.is_live(name) => icons::RUN_CONFIG_LIVE,
+            Some(parts) if parts.iter().any(|part| self.is_live(part)) => icons::RUN_CONFIG_LIVE,
+            Some(_) => icons::COMPOUND,
+            None => icons::RUN_CONFIG,
+        }
     }
 
     /// Whether a program of that name runs or is debugged.
@@ -310,11 +466,12 @@ impl Workspace {
 
     /// Ends the programs of a configuration, then builds and starts it once more.
     pub(super) fn restart(&mut self, starts: Configuration, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        let live: Vec<_> = self.runs.live().filter(|one| one.name == starts.name).map(|one| one.view.clone()).collect();
-        for view in live {
+        let Some(names) = self.runs_with(&starts, cx) else { return };
+        let live = self.runs.live().filter(|one| names.iter().any(|name| one.name == *name));
+        for view in live.map(|one| one.view.clone()).collect::<Vec<_>>() {
             self.halt(&Halt::Program(view), cx);
         }
-        if task == Task::Debug || self.debugged().is_some_and(|debugged| debugged == starts.name) {
+        if task == Task::Debug || self.debugged().is_some_and(|debugged| names.iter().any(|name| debugged == *name)) {
             self.halt(&Halt::Debugged, cx);
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -323,9 +480,9 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let over = this.update_in(cx, |this, window, cx| {
                     let in_use = task == Task::Debug && this.debugged().is_some();
-                    let over = !this.busy() && !in_use && !this.is_live(&starts.name);
+                    let over = !this.busy() && !in_use && !names.iter().any(|name| this.is_live(name));
                     if over {
-                        this.build_and_start(starts.clone(), task, window, cx);
+                        this.prepare(starts.clone(), task, window, cx);
                     }
                     over
                 });
@@ -394,6 +551,7 @@ impl Workspace {
                 }
             }
             Halt::Starting => {
+                self.runs.give_up();
                 if self.runs.starting.take().is_some() {
                     self.set_status("Run stopped", cx);
                 }

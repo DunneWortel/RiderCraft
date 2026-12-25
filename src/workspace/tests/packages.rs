@@ -46,7 +46,6 @@ fn packages_are_listed_and_selected(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 #[ignore = "needs the .NET SDK"]
 fn packages_are_installed_updated_and_removed(cx: &mut TestAppContext) {
-    const TARGET: &str = "<TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>";
     let sample = Sample::new();
     let project = format!(r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>{TARGET}</PropertyGroup></Project>"#);
     sample.write("App/App.csproj", &project);

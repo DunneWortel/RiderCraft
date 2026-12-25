@@ -1,10 +1,16 @@
 //! What is done to start configurations: what goes before them, in order.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::configuration::{Before, Configuration, Tool};
+use crate::{
+    configuration::{Before, Configuration, Tool},
+    debug,
+};
 
 /// What `dotnet build` builds.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,11 +31,46 @@ pub enum Step {
     Start(Configuration),
 }
 
+/// What runs a tool of this solution.
+pub fn command(tool: &Tool, solution: &Path) -> Command {
+    let dir = solution.parent().unwrap_or(Path::new(".")).join(tool.dir.trim());
+    let mut command = Command::new(find(tool.program.trim(), &dir, &places()));
+    command.args(debug::split(&tool.args)).current_dir(dir);
+    command
+}
+
+/// The folders that programs are looked for in.
+fn places() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
+}
+
+/// Finds scripts as `npm.cmd` by their short names, as a shell does. Only
+/// Windows needs that.
+fn find(program: &str, dir: &Path, places: &[PathBuf]) -> PathBuf {
+    let path = Path::new(program);
+    let here = path.components().count() > 1;
+    let near = if here { dir.join(path) } else { path.to_path_buf() };
+    if cfg!(not(windows)) {
+        return near;
+    }
+    let folders = if here { vec![dir.to_path_buf()] } else { places.to_vec() };
+    let ends = std::env::var("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD".into());
+    let named = |folder: &PathBuf| {
+        let whole = path.extension().map(|_| folder.join(path));
+        let ended = ends.split(';').map(|end| folder.join(format!("{program}{}", end.to_lowercase())));
+        whole.into_iter().chain(ended).find(|path| path.is_file())
+    };
+    folders.iter().find_map(named).unwrap_or(near)
+}
+
 /// The configurations that start with this one: itself, or the parts of a
 /// compound.
 pub fn parts(chosen: &Configuration, all: &[Configuration]) -> Result<Vec<Configuration>> {
     let Some(names) = &chosen.parts else { return Ok(vec![chosen.clone()]) };
     ensure!(!names.is_empty(), "{} has no configurations in it", chosen.name);
+    // One that is there twice would run beside itself.
+    let twice = names.iter().enumerate().find(|(at, name)| names[..*at].contains(name));
+    ensure!(twice.is_none(), "{} has a configuration in it twice", chosen.name);
     names.iter().map(|name| single(name, all).cloned()).collect()
 }
 
@@ -98,7 +139,7 @@ fn build(build: Build, steps: &mut Vec<Step>) {
 mod tests {
     use std::path::Path;
 
-    use super::{Build, Step, parts, plan};
+    use super::{Build, Step, find, parts, plan};
     use crate::configuration::{Before, Configuration, Tool};
 
     fn one(name: &str, before: &[Before]) -> Configuration {
@@ -153,6 +194,25 @@ mod tests {
         assert_eq!(told("Nested", &all), "Both is a compound");
         assert_eq!(told("None", &all), "None has no configurations in it");
         assert_eq!(told("Gone", &[compound("Gone", &["Old"])]), "There is no configuration named Old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scripts_are_found_by_their_short_names() {
+        let dir = std::env::temp_dir().join(format!("ridercraft-steps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        for name in ["tools/npm", "tools/npm.cmd", "tools/v1.2.exe"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let tools = dir.join("tools");
+        let found = |program: &str| find(program, &dir, std::slice::from_ref(&tools));
+        // What has no ending there is for other systems.
+        assert_eq!(found("npm"), tools.join("npm.cmd"));
+        assert_eq!(found("npm.cmd"), tools.join("npm.cmd"));
+        assert_eq!(found("v1.2"), tools.join("v1.2.exe"));
+        assert_eq!(found("tools/npm").canonicalize().unwrap(), tools.join("npm.cmd").canonicalize().unwrap());
+        assert_eq!(found("gone"), Path::new("gone"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

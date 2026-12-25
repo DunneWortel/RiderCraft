@@ -59,9 +59,7 @@ pub(super) struct Debugger {
     pub marks: SharedMarks,
     pub paused: Paused,
     pub session: Option<Session>,
-    /// What is being built to be debugged.
-    pub starts: Option<Configuration>,
-    /// When that started: what was saved since is not in the program.
+    /// When its build started: what was saved since is not in the program.
     pub since: Option<SystemTime>,
     /// Test hosts that wait for the debugger while it is at another.
     pub hosts: VecDeque<(u32, String)>,
@@ -208,7 +206,6 @@ impl Debugger {
             marks: SharedMarks::default(),
             paused: Paused::default(),
             session: None,
-            starts: None,
             since: None,
             hosts: VecDeque::new(),
             all_exceptions: false,
