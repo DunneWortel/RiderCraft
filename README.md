@@ -93,11 +93,12 @@ cargo build --release --workspace              # the IDE and its debugger
 cargo run --release -- path/to/App.sln         # open a solution
 ```
 
-There are no ready-made downloads yet. Two parts from Microsoft are fetched when they are first needed:
+There are no ready-made downloads yet. Some parts are fetched when they are first needed:
 
 | Part | When | Use your own copy |
 | --- | --- | --- |
 | [Roslyn language server](https://www.nuget.org/packages/roslyn-language-server), through `dotnet tool install` | A solution opens | `RIDERCRAFT_CSHARP_SERVER` |
+| [FsAutoComplete](https://www.nuget.org/packages/fsautocomplete) and [Fantomas](https://www.nuget.org/packages/fantomas), likewise | The solution has F# | `RIDERCRAFT_FSHARP_SERVER` |
 | [dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim), checked against a known hash | You debug | `RIDERCRAFT_DBGSHIM` |
 
 ## Using it
@@ -172,6 +173,13 @@ fill it in; Tab goes on to its next place. The settings have the list of templat
 change them and add your own.
 
 The settings also have a light theme, and the Keymap page, where every command can get other keys.
+
+### Languages
+
+C# and Razor get their completion, errors and refactorings from Roslyn, F# from FsAutoComplete. XAML
+for WPF and Avalonia is completed from the assemblies of the project, so build it once to have your own
+controls listed. Project files know what MSBuild does, and any XML is checked while you type. Visual
+Basic only has colours.
 
 ### Files
 

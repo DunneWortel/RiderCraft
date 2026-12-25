@@ -4,7 +4,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 
 - **window**: used in a real window
 - **test**: automated tests without a window; how it looks is not checked
-- **server**: automated test against the real C# language server
+- **server**: automated test against the real language servers
 - **no**: written, but not checked yet
 
 | Job | RiderCraft | Checked |
@@ -13,6 +13,11 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Solution explorer | Yes; follows the disk | window, test |
 | Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file offers to rename its type. Files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |
+| Razor | Completion of components, HTML and C#, errors, colours, usages, rename and formatting through Roslyn; tags are ended while typing | test, server |
+| F# | Completion, errors, fixes, usages, rename and formatting through FsAutoComplete and Fantomas, downloaded when a solution has F#; far fewer refactorings than Rider's | test, server |
+| XAML | For WPF and for Avalonia: completion of elements, properties, events, enum values and names from the project's assemblies, errors in the XML, go to the class; no check of names and bindings, no designer, not for WinUI; read from the real assemblies of WPF only, not yet from those of Avalonia | test |
+| XML and project files | Colours, errors in the XML, completion of tags in use and of what MSBuild knows | test |
+| Visual Basic | Colours only; its projects load, build and run; breakpoints can be set, but were not tried in a running program | test |
 | Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
@@ -63,5 +68,5 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Platform | State |
 | --- | --- |
 | Windows | Main development platform |
-| Linux | Window and solution loading checked on Arch; the language server is not |
+| Linux | Window and solution loading checked on Arch; the language servers are not |
 | macOS | Not started |

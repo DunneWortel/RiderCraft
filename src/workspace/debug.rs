@@ -365,14 +365,15 @@ fn without_namespace(value: &str) -> &str {
 impl Workspace {
     // Breakpoints
 
-    /// Keeps a C# file's breakpoints with their lines.
+    /// Keeps the breakpoints in a file of code with their lines.
     pub(super) fn show_breakpoints(
         &self,
         path: &Path,
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) -> Option<Subscription> {
-        if document::language(path) != "csharp" || super::generated(path) {
+        let code = crate::lsp::Language::of(path).is_some() || document::language(path) == "vb";
+        if !code || super::generated(path) {
             return None;
         }
         let path = path.to_path_buf();

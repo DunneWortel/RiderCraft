@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use gpui_kit::base::{ScrollbarStyles, ScrollbarThumbStyle};
+use gpui_kit::component::highlighter::{LanguageConfig, LanguageRegistry};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, scroll::ScrollbarMode};
 use gpui_kit::*;
 
@@ -201,7 +202,7 @@ pub const ANSI: [Shade; 16] = [
 ];
 
 /// Colors of code, by the highlighter's names.
-const CODE: [(&str, Shade); 24] = [
+const CODE: [(&str, Shade); 27] = [
     ("attribute", Shade(0xc191ff, 0x6b2fba)),
     ("boolean", Shade(0x6c95eb, 0x0f54d6)),
     ("comment", Shade(0x85c46c, 0x248700)),
@@ -223,6 +224,9 @@ const CODE: [(&str, Shade); 24] = [
     ("string", Shade(0xc9a26d, 0x8c6c41)),
     ("string.escape", Shade(0xd688d4, 0x8f3b8c)),
     ("string.special", Shade(0xc9a26d, 0x8c6c41)),
+    ("tag", Shade(0x6c95eb, 0x0f54d6)),
+    ("title", Shade(0xc191ff, 0x6b2fba)),
+    ("label", Shade(0xbdbdbd, 0x383838)),
     ("type", Shade(0xc191ff, 0x6b2fba)),
     ("variable", Shade(0xbdbdbd, 0x383838)),
     ("variable.special", Shade(0x6c95eb, 0x0f54d6)),
@@ -258,7 +262,57 @@ pub fn apply(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(FONTS.map(std::borrow::Cow::Borrowed).into()) {
         log::error!("fonts: {error:#}");
     }
+    teach();
     repaint(cx);
+}
+
+/// The colors of F# signature files, whose grammar is a smaller one.
+const SIGNATURES: &str = r#"
+[(line_comment) (block_comment) (xml_doc)] @comment
+[(string) (triple_quoted_string) (verbatim_string) (char)] @string
+[(xint) (int) (int16) (uint16) (int32) (uint32) (int64) (uint64) (ieee32) (ieee64) (float) (decimal)] @number
+(bool) @boolean
+(type_name type_name: (_) @type)
+(exception_definition exception_name: (_) @type)
+(simple_type) @type
+(member_signature . (identifier) @function)
+(value_declaration_left . (_) @variable)
+(union_type_case (identifier) @constant)
+(record_field . (identifier) @property)
+(compiler_directive_decl) @preproc
+["|" "=" "->" "*"] @operator
+["open" "abstract" "delegate" "static" "inline" "mutable" "override" "rec" (access_modifier) "member" "enum" "type"
+ "exception" "inherit" "interface" "and" "class" "struct" "as" "begin" "end" "default" "get" "set" "new" "of" "val"
+ "module" "namespace" "with" "when" "null"] @keyword
+"#;
+
+/// Has the editor color the languages that it doesn't know by itself.
+fn teach() {
+    let languages = LanguageRegistry::singleton();
+    // Its names for what has a color, in place of those that other editors use.
+    let named = |query: &str| {
+        let names = [
+            ("@module", "@type"),
+            ("@function.call", "@function"),
+            ("@function.member", "@function"),
+            ("@variable.member", "@property"),
+            ("@variable.parameter", "@variable"),
+            ("@keyword.directive", "@preproc"),
+            ("@namespace", "@variable"),
+            ("@markup.raw", "@string"),
+            ("@markup", "@embedded"),
+            ("@character", "@string"),
+            ("@spell", ""),
+        ];
+        names.iter().fold(query.to_string(), |query, (from, to)| query.replace(from, to))
+    };
+    let add = |name: &str, language: tree_sitter::Language, colors: &str| {
+        languages.register(name, &LanguageConfig::new(name.to_string(), language, Vec::new(), &named(colors), "", ""));
+    };
+    add("xml", tree_sitter_xml::LANGUAGE_XML.into(), tree_sitter_xml::XML_HIGHLIGHT_QUERY);
+    add("fsharp", tree_sitter_fsharp::LANGUAGE_FSHARP.into(), tree_sitter_fsharp::HIGHLIGHTS_QUERY);
+    add("fsharp-signature", tree_sitter_fsharp::LANGUAGE_SIGNATURE.into(), SIGNATURES);
+    add("vb", tree_sitter_vbnet::LANGUAGE.into(), tree_sitter_vbnet::HIGHLIGHTS_QUERY);
 }
 
 /// Takes over the theme that the user chose, or that the system has.
@@ -369,4 +423,35 @@ pub fn repaint(cx: &mut App) {
         .thumb_active(thumb(THUMB_HELD));
     let theme = cx.global_mut::<gpui_kit::base::Theme>();
     theme.scrollbar = theme.scrollbar.clone().with_styles(styles);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+
+    /// The pieces of `code` with a color.
+    fn colored<'a>(language: &str, code: &'a str) -> Vec<&'a str> {
+        super::teach();
+        let mut highlighter = SyntaxHighlighter::new(language);
+        highlighter.update(None, &ropey::Rope::from_str(code), None);
+        let theme = HighlightTheme::default_dark();
+        let styles = highlighter.styles(&(0..code.len()), &*theme);
+        styles.into_iter().filter(|(_, style)| style.color.is_some()).map(|(range, _)| &code[range]).collect()
+    }
+
+    #[test]
+    fn colors_other_languages() {
+        let all = [
+            ("xml", "<!-- c --><Grid Width=\"3\"/>", ["Grid", "Width", "3"]),
+            ("fsharp", "// c\nlet add a = \"x\"\n", ["// c", "let", "\"x\""]),
+            ("fsharp-signature", "module A\n\nval add: int -> int\n", ["module", "val", "int"]),
+            ("vb", "' c\nPublic Class A\n    Dim x As String = \"x\"\nEnd Class\n", ["Public", "Class", "\"x\""]),
+        ];
+        for (language, code, wanted) in all {
+            let found = colored(language, code);
+            for piece in wanted {
+                assert!(found.iter().any(|one| one.contains(piece)), "{language}: {piece} in {found:?}");
+            }
+        }
+    }
 }

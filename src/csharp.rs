@@ -1,5 +1,5 @@
-//! C# in the editor: completion, hover, definitions, colors and diagnostics,
-//! answered by the language server.
+//! C#, Razor and F# in the editor: completion, hover, definitions, colors and
+//! diagnostics, answered by the languages' servers.
 //!
 //! The server counts columns in UTF-16 units and the editor in characters, so
 //! every position is converted on its way in and out.
@@ -30,9 +30,9 @@ use ropey::Rope;
 use serde_json::{Value, json};
 
 use crate::{
-    lsp::{self, Client},
+    lsp::{self, Client, Language, RAZOR},
     settings::Settings,
-    snippets,
+    snippets::{self, Expansion},
     workspace::Paused,
 };
 
@@ -42,6 +42,9 @@ const MAX_COMPLETIONS: usize = 100;
 pub struct Buffer {
     client: Client,
     uri: String,
+    path: PathBuf,
+    /// What servers call its language.
+    kind: &'static str,
     open: Cell<bool>,
     version: Cell<i32>,
     sent: RefCell<Rope>,
@@ -52,24 +55,39 @@ pub struct Buffer {
     completing: RefCell<Option<(Rope, usize)>>,
     /// Set while a debugged program stands still.
     paused: RefCell<Paused>,
+    /// What was offered with places to fill in.
+    offered: Rc<RefCell<Vec<Expansion>>>,
 }
 
 impl Buffer {
+    /// One that was offered and is now in the text.
+    pub fn expansion(&self, written: &str) -> Option<Expansion> {
+        self.offered.borrow().iter().find(|one| one.text == written).cloned()
+    }
+
+    fn is_fsharp(&self) -> bool {
+        self.client.language() == Language::FSharp
+    }
+
     /// Has hovering show values too.
     pub fn show_values(&self, paused: Paused) {
         *self.paused.borrow_mut() = paused;
     }
 
     pub fn open(client: Client, uri: String, text: &Rope) -> Rc<Self> {
+        let path = lsp::path(&uri).unwrap_or_default();
+        let kind = Language::of(&path).map_or("csharp", |(_, kind)| kind);
         client.notify(
             "textDocument/didOpen",
             json!({ "textDocument": {
-                "uri": uri, "languageId": "csharp", "version": 1, "text": text.to_string(),
+                "uri": uri, "languageId": kind, "version": 1, "text": text.to_string(),
             }}),
         );
         Rc::new(Self {
             client,
             uri,
+            path,
+            kind,
             open: Cell::new(true),
             version: Cell::new(1),
             sent: RefCell::new(text.clone()),
@@ -77,6 +95,7 @@ impl Buffer {
             asking: Rc::default(),
             completing: RefCell::default(),
             paused: RefCell::default(),
+            offered: Rc::default(),
         })
     }
 
@@ -125,11 +144,19 @@ impl Buffer {
     }
 
     pub fn diagnostics(&self, text: &Rope) -> impl Future<Output = Result<Vec<Diagnostic>>> + use<> {
-        let answer = self.ask("textDocument/diagnostic", text, json!({}));
+        self.sync(text);
+        // Some servers tell without being asked.
+        let told = self.is_fsharp().then(|| self.client.found(&self.path));
+        let answer = told.is_none().then(|| self.ask("textDocument/diagnostic", text, json!({})));
         let text = text.clone();
         async move {
-            let answer = answer.await?;
-            let mut found: Vec<Diagnostic> = serde_json::from_value(answer["items"].clone())?;
+            let found = match answer {
+                Some(answer) => answer.await?["items"].clone(),
+                None => told.unwrap_or_default(),
+            };
+            let mut found: Vec<Diagnostic> = serde_json::from_value(found)?;
+            // They may be about the text before the last change.
+            found.retain(|diagnostic| (diagnostic.range.end.line as usize) < text.lines_len());
             for diagnostic in &mut found {
                 diagnostic.range = range_from_utf16(&text, diagnostic.range);
             }
@@ -144,7 +171,16 @@ impl Buffer {
             "context": { "includeDeclaration": false },
         });
         let answer = self.ask("textDocument/references", text, params);
-        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+        // Not every server leaves it out.
+        let declared = (self.kind != "csharp").then(|| self.ask_at("textDocument/definition", text, offset));
+        async move {
+            let mut found = serde_json::from_value::<Option<Vec<Location>>>(answer.await?)?.unwrap_or_default();
+            if let Some(declared) = declared {
+                let declared = locations(declared.await.unwrap_or_default())?;
+                found.retain(|one| !declared.iter().any(|at| at.uri == one.uri && at.range.start == one.range.start));
+            }
+            Ok(found)
+        }
     }
 
     /// The bytes of the name at `offset`, if it can be renamed.
@@ -178,11 +214,16 @@ impl Buffer {
     /// The fixes and refactorings for a place or a selection, each as the
     /// server wrote it.
     pub fn fixes(&self, text: &Rope, range: Range<usize>) -> impl Future<Output = Result<Vec<Value>>> + use<> {
-        let params = json!({
-            "range": { "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) },
-            // The server finds the diagnostics itself.
-            "context": { "diagnostics": [], "triggerKind": 1 },
-        });
+        let range = lsp_types::Range::new(to_utf16(text, range.start), to_utf16(text, range.end));
+        // The server for C# finds the diagnostics itself.
+        let mut known = if self.is_fsharp() { self.client.found(&self.path) } else { json!([]) };
+        if let Some(known) = known.as_array_mut() {
+            known.retain(|one| {
+                let at = serde_json::from_value::<lsp_types::Range>(one["range"].clone());
+                at.is_ok_and(|at| at.start <= range.end && range.start <= at.end)
+            });
+        }
+        let params = json!({ "range": range, "context": { "diagnostics": known, "triggerKind": 1 } });
         let answer = self.ask("textDocument/codeAction", text, params);
         async move {
             let mut found = serde_json::from_value::<Option<Vec<Value>>>(answer.await?)?.unwrap_or_default();
@@ -197,8 +238,14 @@ impl Buffer {
         self.sync(text);
         // Not part of LSP: Roslyn's own way to fix in more places at once.
         let method = if fix["scope"].is_null() { "codeAction/resolve" } else { "codeAction/resolveFixAll" };
-        let answer = self.client.request(method, fix);
-        async move { Edits::read(&answer.await?["edit"]) }
+        let edit = Some(fix["edit"].clone()).filter(|edit| !edit.is_null());
+        let answer = edit.is_none().then(|| self.client.request(method, fix));
+        async move {
+            match answer {
+                Some(answer) => Edits::read(&answer.await?["edit"]),
+                None => Edits::read(&edit.unwrap_or_default()),
+            }
+        }
     }
 
     /// What implements, overrides or derives from the symbol.
@@ -215,9 +262,12 @@ impl Buffer {
     pub fn locals(&self, text: &Rope) -> impl Future<Output = Result<Vec<Range<usize>>>> + use<> {
         let names = self.client.token_types();
         let range = json!({ "start": to_utf16(text, 0), "end": to_utf16(text, text.len()) });
-        let answer = self.ask("textDocument/semanticTokens/range", text, json!({ "range": range }));
+        // F# says itself what can change.
+        let answer = (!self.is_fsharp())
+            .then(|| self.ask("textDocument/semanticTokens/range", text, json!({ "range": range })));
         let text = text.clone();
         async move {
+            let Some(answer) = answer else { return Ok(Vec::new()) };
             let tokens: Option<SemanticTokens> = serde_json::from_value(answer.await?)?;
             let mut at = Position::default();
             let mut found = Vec::new();
@@ -258,7 +308,18 @@ impl Buffer {
 
     /// Everything declared in the file, as nested `DocumentSymbol`s.
     pub fn members(&self, text: &Rope) -> impl Future<Output = Result<Value>> + use<> {
-        self.ask("textDocument/documentSymbol", text, json!({}))
+        let answer = self.ask("textDocument/documentSymbol", text, json!({}));
+        let text = text.clone();
+        let fsharp = self.is_fsharp();
+        async move {
+            let mut found = answer.await?;
+            if let Some(all) = found.as_array_mut() {
+                // Razor has one for the code it generates.
+                all.retain(|one| fsharp || one["location"].is_null());
+                all.iter_mut().filter(|one| !one["location"].is_null()).for_each(|one| nest(one, &text));
+            }
+            Ok(found)
+        }
     }
 
     /// The signatures of the call around `offset`.
@@ -275,7 +336,15 @@ impl Buffer {
         // An .editorconfig wins over these.
         let options = json!({ "options": { "tabSize": 4, "insertSpaces": true } });
         let answer = self.ask("textDocument/formatting", text, options);
-        async move { Ok(serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default()) }
+        let old = self.is_fsharp().then(|| text.to_string());
+        async move {
+            let found: Vec<TextEdit> = serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default();
+            Ok(match (old, found.as_slice()) {
+                // The whole file as one edit would lose the cursor's place.
+                (Some(old), [all]) => line_edits(&old, &all.new_text.replace('\r', "")),
+                _ => found,
+            })
+        }
     }
 
     /// Every request sends the text it is about first: the editor asks before
@@ -318,6 +387,57 @@ impl Buffer {
     ) -> impl Future<Output = Result<Value>> + use<> {
         self.ask(method, text, json!({ "position": to_utf16(text, offset) }))
     }
+}
+
+/// Reads one place or a list of them.
+fn locations(answer: Value) -> Result<Vec<Location>> {
+    Ok(match answer {
+        Value::Null => Vec::new(),
+        Value::Array(_) => serde_json::from_value(answer)?,
+        one => vec![serde_json::from_value(one)?],
+    })
+}
+
+/// Turns LSP's `SymbolInformation` into its `DocumentSymbol`, with the name
+/// looked up in the text.
+fn nest(symbol: &mut Value, text: &Rope) {
+    let range = symbol["location"]["range"].clone();
+    symbol["range"] = range.clone();
+    symbol["selectionRange"] = range.clone();
+    let Ok(range) = serde_json::from_value::<lsp_types::Range>(range) else { return };
+    let Ok(bytes) = to_bytes(text, range) else { return };
+    let name = symbol["name"].as_str().unwrap_or_default();
+    let code = text.slice(bytes.clone()).to_string();
+    let found = code.match_indices(name).map(|(at, _)| at).find(|at| {
+        let after = code[at + name.len()..].chars().next();
+        !code[..*at].ends_with(is_word) && !after.is_some_and(is_word)
+    });
+    if let Some(at) = found.filter(|_| !name.is_empty()) {
+        let (start, end) = (bytes.start + at, bytes.start + at + name.len());
+        symbol["selectionRange"] = json!({ "start": to_utf16(text, start), "end": to_utf16(text, end) });
+    }
+}
+
+/// The lines that differ between two texts, as edits to the old one.
+fn line_edits(old: &str, new: &str) -> Vec<TextEdit> {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let text = Rope::from_str(old);
+    let (before, after) = (diff.old_slices(), diff.new_slices());
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(before.iter().scan(0, |at, line| {
+            *at += line.len();
+            Some(*at)
+        }))
+        .collect();
+    diff.ops()
+        .iter()
+        .filter(|op| op.tag() != similar::DiffTag::Equal)
+        .map(|op| {
+            let range = op.old_range();
+            let range = lsp_types::Range::new(to_utf16(&text, starts[range.start]), to_utf16(&text, starts[range.end]));
+            TextEdit::new(range, after[op.new_range()].concat())
+        })
+        .collect()
 }
 
 /// What can be called at a place.
@@ -532,15 +652,22 @@ impl CompletionProvider for Buffer {
         }
         let context = match text.slice(..start).chars_at(start).reversed().next() {
             Some('.') if typed.is_empty() && !asked => json!({ "triggerKind": 2, "triggerCharacter": "." }),
+            Some(c) if typed.is_empty() && !asked && self.kind == RAZOR => {
+                json!({ "triggerKind": 2, "triggerCharacter": c.to_string() })
+            }
             _ => json!({ "triggerKind": 1 }),
         };
         let params = json!({ "position": to_utf16(text, offset), "context": context });
         let answer = self.ask("textDocument/completion", text, params);
         let (client, store, text) = (self.client.clone(), self.completions.clone(), text.clone());
         let asking = self.asking.clone();
-        let file = lsp::path(&self.uri).and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
-        let source: String = text.slice(..start).into();
-        let templates = snippets::offered(&Settings::of(cx).snippets, &source, start, &file.unwrap_or_default());
+        let offered = self.offered.clone();
+        let mut templates = Vec::new();
+        if self.kind == "csharp" {
+            let file = self.path.file_stem().unwrap_or_default().to_string_lossy();
+            let source: String = text.slice(..start).into();
+            templates = snippets::offered(&Settings::of(cx).snippets, &source, start, &file);
+        }
         cx.spawn(async move |_| {
             let _asking = asking;
             let list = answer.await?;
@@ -563,7 +690,23 @@ impl CompletionProvider for Buffer {
                 let text = &item["textEditText"];
                 *text == "" || *text == *now && item["label"] != *now
             });
-            found.items.extend(ready.iter().filter_map(Completion::read));
+            let mut expansions = Vec::new();
+            found.items.extend(ready.iter().filter_map(|item| {
+                let mut one = Completion::read(item)?;
+                if let Ok(at) = serde_json::from_value::<Position>(item["textEdit"]["range"]["start"].clone())
+                    && (at.line as usize) < text.lines_len()
+                {
+                    one.start = Some(text.position_to_offset(&from_utf16(&text, at)));
+                    one.from = one.start;
+                }
+                if item["insertTextFormat"] == 2 {
+                    let written = snippets::fill_in(&one.name, &one.text);
+                    one.text.clone_from(&written.text);
+                    expansions.push(written);
+                }
+                Some(one)
+            }));
+            offered.replace(expansions);
             let edits = unfinished.into_iter().take(MAX_COMPLETIONS).map(|mut item| {
                 if item["data"].is_null() {
                     item["data"] = data.clone();
@@ -578,6 +721,7 @@ impl CompletionProvider for Buffer {
                 name: one.name,
                 text: one.text,
                 start: Some(start),
+                from: None,
                 detail: Some(one.about),
                 template: true,
             }));
@@ -589,7 +733,8 @@ impl CompletionProvider for Buffer {
 
     fn is_completion_trigger(&self, _: usize, typed: &str, _: &mut App) -> bool {
         let mut typed = typed.chars();
-        matches!((typed.next(), typed.next()), (Some(c), None) if c == '.' || is_word(c))
+        let more = if self.kind == RAZOR { "<@:/ \"" } else { "" };
+        matches!((typed.next(), typed.next()), (Some(c), None) if c == '.' || is_word(c) || more.contains(c))
     }
 }
 
@@ -609,6 +754,8 @@ struct Completion {
     text: String,
     /// Where the edit starts, when that is not at the word.
     start: Option<usize>,
+    /// Where the typed part starts that it is matched against, likewise.
+    from: Option<usize>,
     detail: Option<String>,
     /// A live template, which is only offered for the start of its name.
     template: bool,
@@ -624,8 +771,11 @@ impl Completions {
 
     fn menu(&self, text: &Rope, offset: usize) -> Vec<CompletionItem> {
         let typed = text.slice(self.edit_start.min(offset)..offset).to_string();
-        let mut found: Vec<_> =
-            self.items.iter().filter_map(|item| Some((matched(&typed, &item.name)?.0, item))).collect();
+        let fits = |item: &Completion| match item.from {
+            Some(from) => matched(&text.slice(from.min(offset)..offset).to_string(), &item.name),
+            None => matched(&typed, &item.name),
+        };
+        let mut found: Vec<_> = self.items.iter().filter_map(|item| Some((fits(item)?.0, item))).collect();
         found.retain(|(rank, item)| !item.template || !typed.is_empty() && *rank <= 2);
         // Stable, so the server's order holds among equals. A template comes
         // before the keyword that it is called like.
@@ -661,6 +811,7 @@ impl Completion {
                 .or_else(|| string(&item["insertText"]))
                 .unwrap_or_else(|| label.clone()),
             start: None,
+            from: None,
             template: false,
             detail: string(&item["labelDetails"]["description"]).or_else(|| string(&item["detail"])),
             label,
@@ -699,6 +850,20 @@ fn says_nothing(text: &str) -> bool {
     !text.lines().any(|line| !line.starts_with("```") && line.contains(char::is_alphanumeric))
 }
 
+/// The parts of an answer to hovering in the older form as one text.
+fn joined(parts: &[Value]) -> String {
+    let parts = parts.iter().map(|part| match (part["language"].as_str(), part["value"].as_str()) {
+        (Some(language), Some(code)) => format!("```{language}\n{}\n```", code.trim()),
+        _ => {
+            let text = part.as_str().or(part["value"].as_str()).unwrap_or_default().replace('\r', "");
+            // Links that only another editor can follow.
+            let lines = text.lines().filter(|line| !line.contains("href='command:") && line.trim() != "**Description**");
+            lines.collect::<Vec<_>>().join("\n").trim().to_string()
+        }
+    });
+    parts.filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
 impl HoverProvider for Buffer {
     fn hover(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
         let answer = self.ask_at("textDocument/hover", text, offset);
@@ -715,6 +880,9 @@ impl HoverProvider for Buffer {
             // The popup would be drawn over a dialog opened since.
             if cx.update(|window, cx| window.has_active_dialog(cx))? {
                 return Ok(None);
+            }
+            if let Some(parts) = answer["contents"].as_array() {
+                answer["contents"] = json!({ "kind": "markdown", "value": joined(parts) });
             }
             if let Some(value) = answer["contents"]["value"].as_str() {
                 answer["contents"]["value"] = value.replace("\r\n", "\n").trim().into();
@@ -747,14 +915,14 @@ impl DefinitionProvider for Buffer {
     ) -> Task<Result<Vec<LocationLink>>> {
         let answer = self.ask_at("textDocument/definition", text, offset);
         cx.spawn(async move |_| {
-            let found: Option<Vec<Location>> = serde_json::from_value(answer.await?)?;
+            let found = locations(answer.await?)?;
             let link = |to: Location| LocationLink {
                 origin_selection_range: None,
                 target_uri: to.uri,
                 target_range: to.range,
                 target_selection_range: to.range,
             };
-            Ok(found.into_iter().flatten().map(link).collect())
+            Ok(found.into_iter().map(link).collect())
         })
     }
 }
@@ -823,6 +991,12 @@ fn tells(text: &Rope, hint: &mut InlayHint) -> bool {
         InlayHintLabel::String(label) => label.clone(),
         InlayHintLabel::LabelParts(parts) => parts.iter().map(|part| part.value.as_str()).collect(),
     };
+    // F# puts them after the name itself.
+    if hint.kind == Some(InlayHintKind::TYPE) && label.trim_start().starts_with(':') {
+        let value = rest.trim_start().trim_start_matches('=').trim_start();
+        hint.label = InlayHintLabel::String(label.trim().replacen(": ", ":", 1));
+        return !value.starts_with(|c: char| c.is_ascii_digit() || "\"'$@".contains(c));
+    }
     if hint.kind == Some(InlayHintKind::TYPE) {
         // The value may show its type.
         let value = rest[word..].trim_start().trim_start_matches('=').trim_start();
@@ -836,7 +1010,7 @@ fn tells(text: &Rope, hint: &mut InlayHint) -> bool {
     let named = word == rest.trim_end().len() || rest[word..].starts_with([',', ')']);
     let plain = rest.starts_with(|c: char| c.is_ascii_digit());
     let known = ["true", "false", "null"].contains(&&rest[..word]);
-    let dull = ["value", "action", "func", "function", "selector", "predicate", "format", "count"];
+    let dull = ["value", "action", "func", "function", "selector", "predicate", "format", "count", "template"];
     let line = text.slice_line(hint.position.line as usize).to_string();
     let before = line.chars().take(hint.position.character as usize).collect::<String>();
     let range = ["Range(", "Repeat("].iter().any(|call| before.ends_with(call));
@@ -852,7 +1026,8 @@ fn style(token: &str) -> &'static str {
         | "typeParameter" | "type" => "type",
         "method" | "function" | "extensionMethod" => "function",
         "field" | "property" | "event" => "property",
-        "keyword" | "controlKeyword" => "keyword",
+        "keyword" | "controlKeyword" | "cexpr" => "keyword",
+        "member" => "function",
         "constant" => "constant",
         // A name that the theme has for bold ones.
         "enumMember" => "primary",

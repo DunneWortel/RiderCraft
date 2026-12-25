@@ -1,5 +1,6 @@
-//! Talks to Microsoft's C# language server: finds or installs it, starts it,
-//! and carries JSON-RPC over its pipes.
+//! Talks to language servers, Microsoft's for C# and Razor and
+//! FsAutoComplete for F#: finds or installs them, starts them, and carries
+//! JSON-RPC over their pipes.
 
 use std::{
     collections::HashMap,
@@ -22,7 +23,7 @@ use futures::channel::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{dotnet, tools::Tool};
+use crate::{dotnet, markup, tools::Tool};
 
 const SERVER: Tool = Tool {
     package: "roslyn-language-server",
@@ -30,10 +31,88 @@ const SERVER: Tool = Tool {
     file: if cfg!(windows) { "roslyn-language-server.exe" } else { "roslyn-language-server" },
 };
 
+const FSHARP: Tool = Tool {
+    package: "fsautocomplete",
+    version: "0.88.3",
+    file: if cfg!(windows) { "fsautocomplete.exe" } else { "fsautocomplete" },
+};
+
+/// Formats F#. The server runs it.
+const FANTOMAS: Tool = Tool {
+    package: "fantomas",
+    version: "8.1.4",
+    file: if cfg!(windows) { "fantomas.exe" } else { "fantomas" },
+};
+
+/// A language that has a server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    /// Its server also answers for Razor.
+    #[default]
+    CSharp,
+    FSharp,
+}
+
+impl Language {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CSharp => "C#",
+            Self::FSharp => "F#",
+        }
+    }
+
+    /// The language of a file, and what servers call it.
+    pub fn of(path: &Path) -> Option<(Self, &'static str)> {
+        match path.extension()?.to_str()?.to_lowercase().as_str() {
+            "cs" | "csx" => Some((Self::CSharp, "csharp")),
+            "razor" | "cshtml" => Some((Self::CSharp, RAZOR)),
+            "fs" | "fsi" | "fsx" => Some((Self::FSharp, "fsharp")),
+            _ => None,
+        }
+    }
+
+    /// How much there is to download, once.
+    pub fn size(self) -> &'static str {
+        match self {
+            Self::CSharp => "about 280 MB",
+            Self::FSharp => "about 100 MB",
+        }
+    }
+
+    /// Where the server is, if this version of it is installed.
+    pub fn installed(self) -> Option<PathBuf> {
+        let (variable, tool) = match self {
+            Self::CSharp => ("RIDERCRAFT_CSHARP_SERVER", SERVER),
+            Self::FSharp => ("RIDERCRAFT_FSHARP_SERVER", FSHARP),
+        };
+        std::env::var_os(variable).map(PathBuf::from).or_else(|| tool.installed())
+    }
+
+    /// Downloads the server from NuGet. Takes a while.
+    pub fn install(self) -> Result<PathBuf> {
+        match self {
+            Self::CSharp => SERVER.install(),
+            Self::FSharp => {
+                let server = FSHARP.install()?;
+                // Everything but formatting works without it.
+                if let Err(error) = FANTOMAS.install() {
+                    log::warn!("installing Fantomas: {error:#}");
+                }
+                Ok(server)
+            }
+        }
+    }
+}
+
+/// What the server calls Razor, components and pages.
+pub const RAZOR: &str = "aspnetcorerazor";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     /// The solution's projects are loaded; answers are complete from here on.
     Loaded,
+    /// What is wrong with a file was found out unasked.
+    Checked(PathBuf),
     /// Earlier diagnostics and colors may be out of date.
     Refresh,
     Exited,
@@ -47,6 +126,11 @@ type Reply = oneshot::Sender<Result<Value>>;
 pub struct Client(Arc<Inner>);
 
 struct Inner {
+    language: Language,
+    /// The HTML of Razor files, with other things in place of the C#.
+    pages: Mutex<HashMap<String, String>>,
+    /// What an F# server says is wrong, by file. It does so unasked.
+    found: Mutex<HashMap<PathBuf, Value>>,
     out: mpsc::Sender<Value>,
     /// `None` once the server is gone.
     waiting: Mutex<Option<HashMap<i64, Reply>>>,
@@ -55,17 +139,36 @@ struct Inner {
 }
 
 impl Client {
-    /// Starts the server and has it load a solution or project file.
-    pub async fn start(server: &Path, target: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
+    /// Starts the server and has it load a solution or project file. The one
+    /// for F# only wants the projects.
+    pub async fn start(
+        language: Language,
+        server: &Path,
+        target: &Path,
+        projects: &[PathBuf],
+    ) -> Result<(Self, UnboundedReceiver<Event>)> {
         let mut command = Command::new(server);
+        match language {
+            Language::CSharp => {
+                command.args(["--stdio", "--logLevel", "Warning"]);
+            }
+            Language::FSharp => {
+                command.arg("--adaptive-lsp-server-enabled");
+                if let Some(folder) = FANTOMAS.installed().as_deref().and_then(Path::parent) {
+                    let known = std::env::var_os("PATH").unwrap_or_default();
+                    let all = std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&known));
+                    command.env("PATH", std::env::join_paths(all)?);
+                }
+            }
+        }
         command
-            .arg("--stdio")
-            .args(["--logLevel", "Warning"])
             .env("DOTNET_CLI_UI_LANGUAGE", "en")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = dotnet::hidden(&mut command).spawn().context("starting the C# server")?;
+        let mut child = dotnet::hidden(&mut command)
+            .spawn()
+            .with_context(|| format!("starting the {} server", language.name()))?;
         let mut input = child.stdin.take().context("no stdin")?;
         let output = child.stdout.take().context("no stdout")?;
 
@@ -81,12 +184,7 @@ impl Client {
                 }
             }
         });
-        let client = Self(Arc::new(Inner {
-            out,
-            waiting: Mutex::new(Some(HashMap::new())),
-            next: AtomicI64::new(1),
-            capabilities: OnceLock::new(),
-        }));
+        let client = Self::new(language, out);
         let (events, received) = unbounded();
         let inner = Arc::downgrade(&client.0);
         thread::spawn(move || {
@@ -109,6 +207,7 @@ impl Client {
                     "processId": std::process::id(),
                     "locale": "en",
                     "rootUri": folder,
+                    "initializationOptions": { "AutomaticWorkspaceInit": false },
                     "capabilities": {
                         "general": { "positionEncodings": ["utf-16"] },
                         "textDocument": {
@@ -126,6 +225,12 @@ impl Client {
                                 "activeParameterSupport": true,
                             }},
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                            "codeAction": {
+                                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } },
+                                "resolveSupport": { "properties": ["edit"] },
+                                "dataSupport": true,
+                            },
+                            "publishDiagnostics": {},
                             "diagnostic": {},
                             "inlayHint": {},
                             "semanticTokens": {
@@ -149,13 +254,38 @@ impl Client {
             .await?;
         let _ = client.0.capabilities.set(hello["capabilities"].clone());
         client.notify("initialized", json!({}));
-        // Not part of LSP: Roslyn's own way to say what to load.
-        if target.extension().is_some_and(|e| e == "sln" || e == "slnx") {
+        // Not part of LSP: each server's own way to say what to load.
+        if language == Language::FSharp {
+            let projects = projects.iter().map(|path| Ok(json!({ "uri": uri(path)? }))).collect::<Result<Vec<_>>>()?;
+            // Answered once all are loaded, which also comes as a message.
+            drop(client.request("fsharp/workspaceLoad", json!({ "textDocuments": projects })));
+        } else if target.extension().is_some_and(|e| e == "sln" || e == "slnx") {
             client.notify("solution/open", json!({ "solution": uri(target)? }));
         } else {
             client.notify("project/open", json!({ "projects": [uri(target)?] }));
         }
         Ok((client, received))
+    }
+
+    fn new(language: Language, out: mpsc::Sender<Value>) -> Self {
+        Self(Arc::new(Inner {
+            language,
+            pages: Mutex::default(),
+            found: Mutex::default(),
+            out,
+            waiting: Mutex::new(Some(HashMap::new())),
+            next: AtomicI64::new(1),
+            capabilities: OnceLock::new(),
+        }))
+    }
+
+    pub fn language(&self) -> Language {
+        self.0.language
+    }
+
+    /// What the server last said is wrong with a file, if it says so unasked.
+    pub fn found(&self, path: &Path) -> Value {
+        self.0.found.lock().unwrap().get(path).cloned().unwrap_or_else(|| json!([]))
     }
 
     /// Sends right away; the answer comes through the returned future.
@@ -171,7 +301,8 @@ impl Client {
             waiting.insert(id, reply);
         }
         self.send(json!({ "id": id, "method": method, "params": params }));
-        async move { answer.await.map_err(|_| anyhow!("the C# server is not running"))? }
+        let name = self.0.language.name();
+        async move { answer.await.map_err(|_| anyhow!("the {name} server is not running"))? }
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -195,14 +326,17 @@ impl Client {
 #[cfg(test)]
 impl Client {
     pub fn fake() -> (Self, mpsc::Receiver<Value>) {
+        Self::fake_for(Language::CSharp)
+    }
+
+    pub fn fake_for(language: Language) -> (Self, mpsc::Receiver<Value>) {
         let (out, sent) = mpsc::channel();
-        let inner = Inner {
-            out,
-            waiting: Mutex::new(Some(HashMap::new())),
-            next: AtomicI64::new(1),
-            capabilities: OnceLock::new(),
-        };
-        (Self(Arc::new(inner)), sent)
+        (Self::new(language, out), sent)
+    }
+
+    /// Has the server say something by itself.
+    pub fn tell(&self, message: Value) {
+        receive(message, &Arc::downgrade(&self.0), &unbounded().0);
     }
 
     pub fn answer(&self, id: &Value, result: Value) {
@@ -233,14 +367,40 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
         | "workspace/inlayHint/refresh" => {
             let _ = events.unbounded_send(Event::Refresh);
         }
-        "window/logMessage" => log::debug!("C# server: {}", message["params"]["message"]),
+        "fsharp/notifyWorkspace" => {
+            let content = message["params"]["content"].as_str().unwrap_or_default();
+            let content: Value = serde_json::from_str(content).unwrap_or_default();
+            if content["Kind"] == "workspaceLoad" && content["Data"]["Status"] == "finished" {
+                let _ = events.unbounded_send(Event::Loaded);
+            }
+        }
+        "textDocument/publishDiagnostics" => {
+            if let Some(path) = message["params"]["uri"].as_str().and_then(path) {
+                inner.found.lock().unwrap().insert(path.clone(), message["params"]["diagnostics"].clone());
+                let _ = events.unbounded_send(Event::Checked(path));
+            }
+        }
+        "razor/updateHtml" => {
+            let of = message["params"]["textDocument"]["uri"].as_str().unwrap_or_default();
+            let text = message["params"]["text"].as_str().unwrap_or_default();
+            inner.pages.lock().unwrap().insert(of.into(), text.into());
+        }
+        "window/logMessage" => log::debug!("{} server: {}", inner.language.name(), message["params"]["message"]),
         _ => {}
     }
     if let Some(id) = message.get("id") {
-        // The only question with a required answer is about settings; null
-        // means "use your default", one per setting asked for.
-        let result = match message["params"]["items"].as_array() {
-            Some(items) if method == "workspace/configuration" => items.iter().map(setting).collect(),
+        let params = &message["params"];
+        let result = match method {
+            // Null means "use your default", one per setting asked for.
+            "workspace/configuration" => params["items"].as_array().into_iter().flatten().map(setting).collect(),
+            // The server for Razor leaves its HTML to the editor.
+            "textDocument/completion" => {
+                let pages = inner.pages.lock().unwrap();
+                let page = params["textDocument"]["uri"].as_str().and_then(|uri| pages.get(uri));
+                let at = serde_json::from_value(params["request"]["position"].clone());
+                page.zip(at.ok()).map_or(Value::Null, |(page, at)| markup::html_items(page, at))
+            }
+            "textDocument/formatting" => json!([]),
             _ => Value::Null,
         };
         Client(inner).send(json!({ "id": id, "result": result }));
@@ -305,18 +465,6 @@ pub fn path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-/// Where the server is, if this version of it is installed.
-pub fn installed() -> Option<PathBuf> {
-    if let Some(server) = std::env::var_os("RIDERCRAFT_CSHARP_SERVER") {
-        return Some(server.into());
-    }
-    SERVER.installed()
-}
-
-/// Downloads the server from NuGet. Takes a while.
-pub fn install() -> Result<PathBuf> {
-    SERVER.install()
-}
 
 #[cfg(test)]
 mod tests {
@@ -339,6 +487,100 @@ mod tests {
         let (file, theirs) = ("/a b/ö.cs", "file:///a%20b/%C3%B6.cs");
         assert_eq!(path(theirs).unwrap(), Path::new(file));
         assert_eq!(path(&uri(Path::new(file)).unwrap()).unwrap(), Path::new(file));
+    }
+
+    /// Builds what the servers want to know about a project in a new folder.
+    fn restored(name: &str, project: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ridercraft-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let done = std::process::Command::new("dotnet").arg("restore").arg(dir.join(project)).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        dir
+    }
+
+    #[test]
+    #[ignore = "needs .NET and the F# server"]
+    fn answers_about_fsharp() {
+        use crate::csharp::{self, Buffer};
+        use futures::StreamExt as _;
+        let project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>
+            <ItemGroup><Compile Include="Calc.fs" /></ItemGroup></Project>"#;
+        let code = "module Calc\n\nlet add (a: int) (b: int) = a + b\nlet sum = add 1 2\nlet bad : int = \"x\"\nlet unused = StringBuilder()\n";
+        let dir = restored("fsharp", "App.fsproj", &[("App.fsproj", project), ("Calc.fs", code)]);
+        let path = dir.join("Calc.fs");
+        futures::executor::block_on(async {
+            if FANTOMAS.installed().is_none() {
+                Language::FSharp.install().unwrap();
+            }
+            let server = Language::FSharp.installed().unwrap();
+            let project = dir.join("App.fsproj");
+            let (client, mut events) = Client::start(Language::FSharp, &server, &project, &[project.clone()]).await.unwrap();
+            while events.next().await.expect("the server runs") != Event::Loaded {}
+            let text = ropey::Rope::from_str(code);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
+            let mut found = Vec::new();
+            while found.len() < 2 {
+                while events.next().await.expect("the server runs") != Event::Checked(path.clone()) {}
+                found = buffer.diagnostics(&text).await.unwrap();
+            }
+            assert!(found.iter().any(|one| one.range.start.line == 4), "{found:?}");
+            let at = code.find("add").unwrap();
+            let used = buffer.usages(&text, at).await.unwrap();
+            assert_eq!(used.iter().map(|place| place.range.start.line).collect::<Vec<_>>(), [3]);
+            let files = buffer.rename(&text, at, "plus").await.unwrap().unwrap().files;
+            assert_eq!(csharp::apply(code, &csharp::changes(&text, &files[0].1).unwrap()), code.replace("add", "plus"));
+            let at = code.find("StringBuilder").unwrap();
+            let fixes = buffer.fixes(&text, at..at).await.unwrap();
+            let titles: Vec<_> = fixes.iter().map(|fix| fix["title"].as_str().unwrap()).collect();
+            let named = titles.iter().position(|title| *title == "Replace with 'string'");
+            let named = named.unwrap_or_else(|| panic!("{titles:?}"));
+            let edits = buffer.fix(&text, fixes[named].clone()).await.unwrap().unwrap();
+            let after = csharp::apply(code, &csharp::changes(&text, &edits.files[0].1).unwrap());
+            assert_eq!(after, code.replace("StringBuilder", "string"));
+            let untidy = ropey::Rope::from_str(&code.replace("a + b", "a+b"));
+            let edits = buffer.format(&untidy).await.unwrap();
+            let after = csharp::apply(&untidy.to_string(), &csharp::changes(&untidy, &edits).unwrap());
+            assert!(after.contains("= a + b\n") && !after.contains('\r'), "{after:?}");
+            let _ = buffer.members(&text).await;
+            let members = buffer.members(&text).await.unwrap();
+            let (members, _) = crate::search::members(&members, &path, lsp_types::Position::new(3, 5));
+            let names: Vec<_> = members.iter().map(|member| member.name.to_string()).collect();
+            assert!(names.iter().any(|name| name == "add") && names.iter().any(|name| name == "sum"), "{names:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs .NET and the C# server"]
+    fn answers_about_razor() {
+        use crate::csharp::Buffer;
+        use futures::StreamExt as _;
+        let project = r#"<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#;
+        let page = "@using Microsoft.AspNetCore.Components.Web\n<Card />\n<p @onclick=\"Add\">@count</p>\n@code { int count; void Add() => count += missing; }\n";
+        let files = [("App.csproj", project), ("Program.cs", "return;\n"), ("Page.razor", page), ("Card.razor", "<b>Card</b>\n")];
+        let dir = restored("razor", "App.csproj", &files);
+        let path = dir.join("Page.razor");
+        futures::executor::block_on(async {
+            let server = Language::CSharp.installed().expect("the server is installed");
+            let project = dir.join("App.csproj");
+            let (client, mut events) = Client::start(Language::CSharp, &server, &project, &[]).await.unwrap();
+            while events.next().await.expect("the server runs") != Event::Loaded {}
+            let text = ropey::Rope::from_str(page);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
+            let used = buffer.usages(&text, page.find("count;").unwrap()).await.unwrap();
+            assert_eq!(used.len(), 2, "{used:?}");
+            let found = buffer.diagnostics(&text).await.unwrap();
+            assert!(found.iter().any(|one| one.message.contains("missing")), "{found:?}");
+            let ask = json!({ "textDocument": { "uri": uri(&path).unwrap() }, "position": { "line": 1, "character": 1 },
+                "context": { "triggerKind": 2, "triggerCharacter": "<" } });
+            let answer = client.request("textDocument/completion", ask).await.unwrap();
+            let names: Vec<_> = answer["items"].as_array().unwrap().iter().map(|one| one["label"].as_str().unwrap()).collect();
+            assert!(names.contains(&"Card") && names.contains(&"div"), "{names:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs .NET and the installed server: `cargo test -- --ignored`.
@@ -364,8 +606,8 @@ mod tests {
         futures::executor::block_on(async {
             use crate::csharp::{self, Buffer};
             use futures::StreamExt as _;
-            let server = installed().expect("the server is installed");
-            let (client, mut events) = Client::start(&server, &project).await.unwrap();
+            let server = Language::CSharp.installed().expect("the server is installed");
+            let (client, mut events) = Client::start(Language::CSharp, &server, &project, &[]).await.unwrap();
             while events.next().await.expect("the server runs") != Event::Loaded {}
             let answer = client.request("workspace/symbol", json!({ "query": "Gree" })).await.unwrap();
             let found = crate::search::symbols(&answer);

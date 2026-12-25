@@ -42,7 +42,8 @@ use crate::{
     git,
     icons,
     look,
-    lsp::{self, Client},
+    lsp::{self, Client, Language},
+    markup::{self, Markup},
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
@@ -144,8 +145,10 @@ struct Document {
     right: bool,
     /// Whether its last change came from the file's other tab.
     echo: bool,
-    /// The language server's side of a C# file.
+    /// The language server's side of a file that has one.
     buffer: Option<Rc<Buffer>>,
+    /// What there is to say about markup without a server.
+    markup: Option<Rc<Markup>>,
     page: Rc<Page>,
     /// Colors the lines of breakpoints, in files that can have them.
     stops: Option<page::Stops>,
@@ -332,6 +335,12 @@ pub struct Workspace {
     server: Option<Client>,
     server_status: SharedString,
     _server: gpui_kit::Task<()>,
+    /// The same for F#, in solutions that have some.
+    fsharp: Option<Client>,
+    fsharp_status: SharedString,
+    _fsharp: gpui_kit::Task<()>,
+    /// What XAML can use, by project.
+    names: HashMap<PathBuf, Arc<markup::Names>>,
     _refresh: gpui_kit::Task<()>,
     /// The last question about usages, a rename or formatting.
     _code: gpui_kit::Task<()>,
@@ -404,6 +413,10 @@ impl Workspace {
             server: None,
             server_status: SharedString::default(),
             _server: gpui_kit::Task::ready(()),
+            fsharp: None,
+            fsharp_status: SharedString::default(),
+            _fsharp: gpui_kit::Task::ready(()),
+            names: HashMap::new(),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
             _appearance: cx.observe_window_appearance(window, |this, window, cx| this.repaint(window, cx)),
@@ -440,7 +453,8 @@ impl Workspace {
                     this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
-                    this.start_server(scan.solution.path.clone(), cx);
+                    this.names.clear();
+                    this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
@@ -514,7 +528,7 @@ impl Workspace {
                 let needs = scan.needs != old.needs;
                 this.configurations.follow(&scan);
                 if scan.solution != old.solution {
-                    this.start_server(scan.solution.path.clone(), cx);
+                    this.start_servers(&scan, cx);
                 }
                 this.show(scan, cx);
                 if needs && !this.packages.working {
@@ -549,8 +563,8 @@ impl Workspace {
         let Some(scan) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
-        let client = self.server.clone();
-        let search = cx.new(|cx| Search::new(scan, client, window, cx));
+        let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
+        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -591,73 +605,123 @@ impl Workspace {
         });
     }
 
-    // C# language server
+    // Language servers
 
-    /// Starts the server for a solution, in place of the one before it.
-    fn start_server(&mut self, target: PathBuf, cx: &mut Context<Self>) {
-        self.server = None;
+    /// The running server for a file's language.
+    fn server_for(&self, path: &Path) -> Option<&Client> {
+        match Language::of(path)?.0 {
+            Language::CSharp => self.server.as_ref(),
+            Language::FSharp => self.fsharp.as_ref(),
+        }
+    }
+
+    fn set_server(&mut self, language: Language, client: Option<Client>) {
+        match language {
+            Language::CSharp => self.server = client,
+            Language::FSharp => self.fsharp = client,
+        }
+    }
+
+    fn set_server_status(&mut self, language: Language, status: String, cx: &mut Context<Self>) {
+        match language {
+            Language::CSharp => self.server_status = status.into(),
+            Language::FSharp => self.fsharp_status = status.into(),
+        }
+        cx.notify();
+    }
+
+    /// Starts the servers for a solution, in place of those before them.
+    fn start_servers(&mut self, scan: &Scan, cx: &mut Context<Self>) {
+        (self.server, self.fsharp) = (None, None);
+        (self._server, self._fsharp) = (gpui_kit::Task::ready(()), gpui_kit::Task::ready(()));
+        self.fsharp_status = SharedString::default();
         self.checked.clear();
         self.list_problems();
         for document in &mut self.documents {
             document.buffer = None;
         }
-        // Tests run without the server's process and its timing.
+        // Tests run without the servers' processes and their timing.
         if cfg!(test) {
             return;
         }
-        self._server = cx.spawn(async move |this, cx| {
+        let target = &scan.solution.path;
+        self._server = self.start_server(Language::CSharp, target.clone(), Vec::new(), cx);
+        let projects = scan.solution.projects.iter().map(|project| project.path.clone());
+        let projects: Vec<_> = projects.filter(|path| path.extension().is_some_and(|e| e == "fsproj")).collect();
+        if !projects.is_empty() {
+            self._fsharp = self.start_server(Language::FSharp, target.clone(), projects, cx);
+        }
+    }
+
+    fn start_server(
+        &self,
+        language: Language,
+        target: PathBuf,
+        projects: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<()> {
+        let name = language.name();
+        cx.spawn(async move |this, cx| {
             let say = |text: String, cx: &mut AsyncApp| {
-                this.update(cx, |this, cx| {
-                    this.server_status = text.into();
-                    cx.notify();
-                })
-                .ok();
+                this.update(cx, |this, cx| this.set_server_status(language, text, cx)).ok();
             };
-            let mut server = cx.background_spawn(async { lsp::installed() }).await;
+            let mut server = cx.background_spawn(async move { language.installed() }).await;
             if server.is_none() {
-                say("Downloading C# support (once, about 280 MB)…".into(), cx);
-                match cx.background_spawn(async { lsp::install() }).await {
+                say(format!("Downloading {name} support (once, {})…", language.size()), cx);
+                match cx.background_spawn(async move { language.install() }).await {
                     Ok(installed) => server = Some(installed),
-                    Err(error) => return say(format!("No C# support: {error:#}"), cx),
+                    Err(error) => return say(format!("No {name} support: {error:#}"), cx),
                 }
             }
             let Some(server) = server else { return };
-            say("C#: loading projects…".into(), cx);
-            let started = cx.background_spawn(async move { Client::start(&server, &target).await });
+            say(format!("{name}: loading projects…"), cx);
+            let started = cx.background_spawn(async move { Client::start(language, &server, &target, &projects).await });
             match started.await {
                 Ok((client, events)) => {
                     this.update(cx, |this, cx| {
-                        this.server = Some(client);
+                        this.set_server(language, Some(client));
                         for index in 0..this.documents.len() {
                             this.connect(index, cx);
                         }
                     })
                     .ok();
-                    Self::listen(this, events, cx).await;
+                    Self::listen(this, language, events, cx).await;
                 }
-                Err(error) => say(format!("No C# support: {error:#}"), cx),
+                Err(error) => say(format!("No {name} support: {error:#}"), cx),
             }
-        });
+        })
     }
 
     async fn listen(
         this: WeakEntity<Self>,
+        language: Language,
         mut events: UnboundedReceiver<lsp::Event>,
         cx: &mut AsyncApp,
     ) {
+        let name = language.name();
         while let Some(event) = events.next().await {
             let updated = this.update(cx, |this, cx| {
                 match event {
-                    lsp::Event::Loaded => this.server_status = "C#: ready".into(),
+                    lsp::Event::Checked(path) => {
+                        for index in this.all_at(&path) {
+                            this.check(index, CHECK_DELAY, cx);
+                        }
+                        return;
+                    }
+                    lsp::Event::Loaded => this.set_server_status(language, format!("{name}: ready"), cx),
                     lsp::Event::Refresh => {}
                     lsp::Event::Exited => {
-                        this.server = None;
-                        this.server_status = "C# support stopped; open the solution again to restart it".into();
-                        let notice = Notice::new(Group::Server, Level::Error, "C# support stopped");
+                        this.set_server(language, None);
+                        let status = format!("{name} support stopped; open the solution again to restart it");
+                        this.set_server_status(language, status, cx);
+                        let notice = Notice::new(Group::Server, Level::Error, format!("{name} support stopped"));
                         this.notify(notice.text("Open the solution again to restart it."), cx);
                     }
                 }
                 for index in 0..this.documents.len() {
+                    if Language::of(&this.documents[index].path).is_none_or(|(of, _)| of != language) {
+                        continue;
+                    }
                     if this.documents[index].buffer.is_some() {
                         // Has the editor ask for its colors again.
                         this.documents[index].editor.update(cx, |editor, cx| editor.refresh(cx));
@@ -672,19 +736,17 @@ impl Workspace {
         }
     }
 
-    /// Hands an open C# file to the server.
+    /// Hands an open file to the server for its language.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(path) = self.documents.get(index).map(|document| document.path.clone()) else { return };
         let shared = self.all_at(&path).into_iter().find_map(|other| self.documents[other].buffer.clone());
-        let (Some(client), Some(document)) = (&self.server, self.documents.get_mut(index)) else {
-            return;
-        };
-        if document::language(&document.path) != "csharp" {
-            return;
+        if let Some(markup) = &self.documents[index].markup {
+            markup.client.replace(self.server.clone());
         }
+        let Some(client) = self.server_for(&path).cloned() else { return };
+        let Some(document) = self.documents.get_mut(index) else { return };
         let Ok(uri) = lsp::uri(&document.path) else { return };
         let this = cx.entity().downgrade();
-        let client = client.clone();
         // The file's other tab may have told the server about it.
         let shared = shared.filter(|_| document.buffer.is_none());
         document.buffer = Some(document.editor.update(cx, |editor, cx| {
@@ -710,16 +772,64 @@ impl Workspace {
         }
     }
 
+    /// Reads what XAML can use in the project that a file is in. What was
+    /// read before serves until then.
+    fn read_names(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let projects = self.scan.iter().flat_map(|scan| &scan.solution.projects);
+        let project = projects.filter(|project| path.starts_with(project.dir()));
+        let Some(project) = project.max_by_key(|project| project.dir().as_os_str().len()) else { return };
+        let project = project.path.clone();
+        let read = cx.background_spawn({
+            let project = project.clone();
+            async move { markup::Names::read(&project) }
+        });
+        cx.spawn(async move |this, cx| {
+            let names = read.await;
+            if names.is_empty() {
+                return;
+            }
+            this.update(cx, |this, _| {
+                this.names.insert(project, Arc::new(names));
+                this.share_names();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn share_names(&self) {
+        for document in &self.documents {
+            let Some(markup) = &document.markup else { continue };
+            let of = self.names.iter().filter(|(project, _)| {
+                project.parent().is_some_and(|folder| document.path.starts_with(folder))
+            });
+            if let Some((_, names)) = of.max_by_key(|(project, _)| project.as_os_str().len()) {
+                markup.names.replace(names.clone());
+            }
+        }
+    }
+
     /// Asks what is wrong with a file, unless it changes again before `delay`.
     fn check(&mut self, index: usize, delay: Duration, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get_mut(index) else { return };
-        let Some(buffer) = document.buffer.clone() else { return };
+        let buffer = document.buffer.clone();
+        let markup = document.markup.as_ref().is_some_and(|markup| markup.kind() != markup::Kind::Html);
+        if buffer.is_none() && !markup {
+            return;
+        }
         let (editor, path) = (document.editor.clone(), document.path.clone());
         let page = document.page.clone();
         document._check = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let text = editor.read_with(cx, |editor, _| editor.text().clone());
-            let found = match buffer.diagnostics(&text).await {
+            let found = match &buffer {
+                Some(buffer) => buffer.diagnostics(&text).await,
+                None => Ok(markup::problem(&text.to_string()).into_iter().map(|(at, message)| lsp_types::Diagnostic {
+                    severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                    ..lsp_types::Diagnostic::new_simple(lsp_types::Range::new(at, at), message)
+                }).collect()),
+            };
+            let found = match found {
                 Ok(found) => found,
                 Err(error) => return log::warn!("checking {}: {error:#}", path.display()),
             };
@@ -737,6 +847,7 @@ impl Workspace {
                 cx.notify();
             })
             .ok();
+            let Some(buffer) = buffer else { return };
             let locals = buffer.locals(&text).await;
             // This takes longer, so it comes after what is wrong.
             match page::count(&buffer, &text).await {
@@ -886,6 +997,19 @@ impl Workspace {
             this.fill(&editor, event, cx);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
+        events.push(cx.subscribe_in(&editor, window, |this, editor, event: &InputEditsEvent, window, cx| {
+            this.end_tag(editor, event, window, cx);
+        }));
+        let markup = match Language::of(path) {
+            Some(_) => None,
+            None => markup::Kind::of(path).map(|kind| Markup::new(kind, path.to_path_buf())),
+        };
+        if let Some(markup) = &markup {
+            editor.update(cx, |editor, _| markup.attach(editor));
+            if markup.kind() == markup::Kind::Xaml {
+                self.read_names(path, cx);
+            }
+        }
         // The compared change comes after the documents.
         let comparing = self.comparing();
         self.documents.push(Document {
@@ -897,6 +1021,7 @@ impl Workspace {
             right,
             echo: false,
             buffer: None,
+            markup,
             page,
             stops,
             base: None,
@@ -914,6 +1039,10 @@ impl Workspace {
             None => self.mark_coverage(index),
         }
         self.connect(index, cx);
+        if self.documents[index].buffer.is_none() {
+            self.check(index, Duration::ZERO, cx);
+        }
+        self.share_names();
         self.show_stops(&self.documents[index], cx);
         self.read_bases(cx);
         self.find_tests(index, Duration::ZERO, cx);

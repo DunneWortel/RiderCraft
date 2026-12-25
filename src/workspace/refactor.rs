@@ -234,7 +234,7 @@ impl Workspace {
             let old = Rope::from_str(&old);
             let buffer = match open {
                 Some(document) => document.buffer.clone().map(|buffer| (buffer, false)),
-                None => self.server.clone().zip(lsp::uri(path).ok()).map(|(server, uri)| {
+                None => self.server_for(path).cloned().zip(lsp::uri(path).ok()).map(|(server, uri)| {
                     (Buffer::open(server, uri, &old), true)
                 }),
             };
@@ -418,7 +418,7 @@ impl Workspace {
             },
         };
         let Some((old, at, new)) = files::renamed_type(path, name, &text.to_string()) else { return false };
-        if open.map_or(self.server.is_none(), |document| document.buffer.is_none()) {
+        if open.map_or(self.server_for(path).is_none(), |document| document.buffer.is_none()) {
             return false;
         }
         let question = format!("The file is named after its type {old}. Rename that to {new} too?");
@@ -457,7 +457,10 @@ impl Workspace {
         }
         let buffer = match open {
             Some(document) => document.buffer.clone(),
-            None => self.server.clone().zip(lsp::uri(path).ok()).map(|(server, uri)| Buffer::open(server, uri, text)),
+            None => {
+                let server = self.server_for(path).cloned().zip(lsp::uri(path).ok());
+                server.map(|(server, uri)| Buffer::open(server, uri, text))
+            }
         };
         let Some(buffer) = buffer else { return self.set_status("This needs C# support", cx) };
         let answer = buffer.rename(text, offset, &new);

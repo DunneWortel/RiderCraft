@@ -13,6 +13,7 @@ mod git;
 mod icons;
 mod look;
 mod lsp;
+mod markup;
 mod packages;
 mod processes;
 mod plugins;

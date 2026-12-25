@@ -47,7 +47,12 @@ impl Workspace {
             let written = text.slice(edit.start_byte..edit.new_end_byte).to_string();
             let mut before = text.clone();
             before.remove(edit.start_byte..edit.new_end_byte);
-            let found = self.templates(&before, edit.start_byte, cx).into_iter().find(|one| one.text == written);
+            let document = &self.documents[self.active];
+            let offered = document.buffer.as_ref().and_then(|buffer| buffer.expansion(&written));
+            let offered = offered.or_else(|| document.markup.as_ref()?.expansion(&written));
+            let found = offered.or_else(|| {
+                self.templates(&before, edit.start_byte, cx).into_iter().find(|one| one.text == written)
+            });
             if let Some(found) = found {
                 self.filling = Some((editor.clone(), Filling::new(found, edit.start_byte)));
                 // The editor puts its cursor first.
@@ -57,6 +62,38 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    /// Writes the end of a tag when its `>` was typed.
+    pub(super) fn end_tag(&self, editor: &Entity<EditorState>, event: &InputEditsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.documents.get(self.active).filter(|document| document.editor == *editor) else {
+            return;
+        };
+        let razor = lsp::Language::of(&document.path).is_some_and(|(_, name)| name == lsp::RAZOR);
+        let html = razor || document.markup.as_ref().is_some_and(|markup| markup.kind() == markup::Kind::Html);
+        if !razor && document.markup.is_none() {
+            return;
+        }
+        let edits = event.edits();
+        let [(edit, text)] = edits else { return };
+        let (start, end) = (edit.start_byte, edit.new_end_byte);
+        if edit.old_end_byte != start || end != start + 1 || text.slice(start..end) != ">" {
+            return;
+        }
+        let whole = text.to_string();
+        let Some(tag) = markup::end_tag(&whole, end, html).filter(|_| !razor || markup::is_html(&whole, start)) else {
+            return;
+        };
+        let editor = editor.clone();
+        window.defer(cx, move |window, cx| {
+            editor.update(cx, |editor, cx| {
+                // Unless something else was typed or undone since.
+                if editor.cursor() == end && editor.text().to_string() == whole {
+                    editor.insert(tag, window, cx);
+                    editor.set_selections(vec![(end..end, false)], cx);
+                }
+            });
+        });
     }
 
     fn select_place(&mut self, cx: &mut Context<Self>) {

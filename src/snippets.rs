@@ -107,6 +107,11 @@ pub fn offered(own: &[Snippet], text: &str, at: usize, file: &str) -> Vec<Expans
     all(own).iter().filter(|one| fits(one)).map(|one| one.expand(&indent, class, file)).collect()
 }
 
+/// A text with places to fill in that did not come from a template.
+pub fn fill_in(name: &str, body: &str) -> Expansion {
+    Snippet { name: name.into(), body: body.into(), ..Snippet::default() }.expand("", "", "")
+}
+
 impl Snippet {
     fn expand(&self, indent: &str, class: &str, file: &str) -> Expansion {
         let newline = format!("\n{indent}");
