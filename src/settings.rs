@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::snippets::Snippet;
+use crate::{inspections::Strengths, snippets::Snippet};
 
 /// What a notification is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -96,6 +96,12 @@ pub struct Settings {
     pub changes: bool,
     pub update: Update,
     pub side_by_side: bool,
+    /// Shows what a rename or a fix changes before it does.
+    pub preview_refactorings: bool,
+    /// The light bulb, where something can be fixed or refactored.
+    pub bulb: bool,
+    /// Marks the other uses of the name at the cursor.
+    pub mark_same: bool,
     /// Lists the commits before they are pushed.
     pub ask_push: bool,
     pub show_output: bool,
@@ -108,6 +114,28 @@ pub struct Settings {
     pub plugins: BTreeSet<String>,
     pub balloons: bool,
     pub appears: BTreeMap<Group, Appears>,
+    /// Looks for problems in all files, not only in open ones.
+    pub solution_wide: bool,
+    /// How much an inspection matters, where that is not as usual.
+    pub inspections: Strengths,
+    /// What a code cleanup does.
+    pub cleanup: Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cleanup {
+    pub format: bool,
+    pub usings: bool,
+    pub sort: bool,
+    pub redundant: bool,
+    pub style: bool,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self { format: true, usings: true, sort: true, redundant: true, style: false }
+    }
 }
 
 impl Default for Settings {
@@ -131,6 +159,9 @@ impl Default for Settings {
             changes: true,
             update: Update::Ask,
             side_by_side: true,
+            preview_refactorings: false,
+            bulb: true,
+            mark_same: true,
             ask_push: true,
             show_output: true,
             show_problems: true,
@@ -139,6 +170,9 @@ impl Default for Settings {
             plugins: BTreeSet::new(),
             balloons: true,
             appears: BTreeMap::new(),
+            solution_wide: true,
+            inspections: Strengths::new(),
+            cleanup: Cleanup::default(),
         }
     }
 }

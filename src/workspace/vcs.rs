@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use super::*;
 use crate::{
-    git::{Branch, Kind, Place, Repo, State, Unfinished},
+    git::{Branch, Commit, Kind, Place, Repo, State, Unfinished},
     settings::Update,
 };
 
@@ -99,7 +99,7 @@ impl Workspace {
             self.vcs.repo = None;
             self.compare = None;
             self.log.clear();
-            self.take_git(State::default(), Vec::new(), cx);
+            self.take_git(State::default(), Vec::new(), Vec::new(), cx);
         }
         self.reread_git(cx);
     }
@@ -112,19 +112,19 @@ impl Workspace {
         }
         let read = cx.background_spawn(async move {
             let Some(repo) = Repo::find(&folder) else { return Ok(None) };
-            let (state, branches) = (repo.state()?, repo.branches()?);
-            anyhow::Ok(Some((repo, state, branches)))
+            let (state, branches, stashes) = (repo.state()?, repo.branches()?, repo.stashes()?);
+            anyhow::Ok(Some((repo, state, branches, stashes)))
         });
         self.vcs._read = cx.spawn(async move |this, cx| {
             let read = read.await;
             this.update(cx, |this, cx| match read {
-                Ok(Some((repo, state, branches))) => {
+                Ok(Some((repo, state, branches, stashes))) => {
                     this.vcs.repo = Some(repo);
-                    this.take_git(state, branches, cx);
+                    this.take_git(state, branches, stashes, cx);
                 }
                 Ok(None) => {
                     this.vcs.repo = None;
-                    this.take_git(State::default(), Vec::new(), cx);
+                    this.take_git(State::default(), Vec::new(), Vec::new(), cx);
                 }
                 // The next time may go better, such as after another program is done.
                 Err(error) => log::warn!("git: {error:#}"),
@@ -133,7 +133,9 @@ impl Workspace {
         });
     }
 
-    fn take_git(&mut self, state: State, branches: Vec<Branch>, cx: &mut Context<Self>) {
+    fn take_git(&mut self, state: State, branches: Vec<Branch>, stashes: Vec<Commit>, cx: &mut Context<Self>) {
+        let moved = self.vcs.state.head != state.head;
+        self.stashes.take(stashes);
         if self.vcs.state != state || self.vcs.branches != branches {
             self.vcs.kinds = Rc::new(state.changes.iter().map(|c| (c.path.clone(), c.kind)).collect());
             (self.vcs.state, self.vcs.branches) = (state, branches);
@@ -141,6 +143,10 @@ impl Workspace {
             if self.panel == Some(Panel::Git) {
                 self.read_log(cx);
             }
+        }
+        self.sort_changes();
+        if moved {
+            (0..self.documents.len()).for_each(|index| self.read_blame(index, Duration::ZERO, cx));
         }
         self.read_bases(cx);
         self.reread_change(cx);
@@ -587,11 +593,13 @@ impl Workspace {
         let separator = || div().flex_none().my(px(5.)).mx(px(12.)).h(px(1.)).bg(look::EDGE.rgb());
 
         type Do = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
-        let actions: [(&str, icons::Glyph, &dyn Action, Do); 5] = [
+        let actions: [(&str, icons::Glyph, &dyn Action, Do); 7] = [
             ("Update project…", icons::UPDATE, &UpdateProject, |this, w, cx| this.update_project(&UpdateProject, w, cx)),
             ("Commit…", icons::COMMIT, &ShowCommit, |this, w, cx| this.show_commit(&ShowCommit, w, cx)),
             ("Push…", icons::PUSH, &Push, |this, w, cx| this.push(&Push, w, cx)),
             ("Fetch", icons::FETCH, &Fetch, |this, w, cx| this.fetch(&Fetch, w, cx)),
+            ("Stash changes…", icons::STASH, &StashChanges, |this, w, cx| this.stash_changes(&StashChanges, w, cx)),
+            ("Unstash…", icons::UNSTASH, &Unstash, |this, w, cx| this.show_stashes(&Unstash, w, cx)),
             ("New branch…", icons::ADD, &NewBranch, |this, w, cx| this.new_branch(&NewBranch, w, cx)),
         ];
         let actions: Vec<_> = actions

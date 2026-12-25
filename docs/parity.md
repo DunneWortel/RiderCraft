@@ -4,15 +4,20 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 
 - **window**: used in a real window
 - **test**: automated tests without a window; how it looks is not checked
-- **server**: automated test against the real C# language server
+- **server**: automated test against the real language servers
 - **no**: written, but not checked yet
 
 | Job | RiderCraft | Checked |
 | --- | --- | --- |
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
-| Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file does not rename its class, and files are not moved by dragging | window, test |
+| Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file offers to rename its type. Files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |
+| Razor | Completion of components, HTML and C#, errors, colours, usages, rename and formatting through Roslyn; tags are ended while typing | test, server |
+| F# | Completion, errors, fixes, usages, rename and formatting through FsAutoComplete and Fantomas, downloaded when a solution has F#; far fewer refactorings than Rider's | test, server |
+| XAML | For WPF and for Avalonia: completion of elements, properties, events, enum values and names from the project's assemblies, errors in the XML, go to the class; no check of names and bindings, no designer, not for WinUI; read from the real assemblies of WPF only, not yet from those of Avalonia | test |
+| XML and project files | Colours, errors in the XML, completion of tags in use and of what MSBuild knows | test |
+| Visual Basic | Colours only; its projects load, build and run; breakpoints can be set, but were not tried in a running program | test |
 | Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
@@ -24,27 +29,34 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Errors while typing, problems list | Yes | window |
 | Search everywhere | Types, members and files; no actions or settings | window, test, server |
 | Find usages | Yes; not grouped by kind of use | window, test, server |
-| Rename | Whole solution; no conflict warning, does not rename the file | window, test, server |
+| Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
+| Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
+| Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |
+| Solution-wide analysis | Errors, warnings and suggestions of all files, listed as Roslyn and the inspections find them; next and previous error; the count of errors in the status bar | test |
+| Inspections | 28 of Rider's own beside those of Roslyn, with fixes, strengths in the settings and `ReSharper disable` comments; Rider has over a thousand | test |
+| Code cleanup | Unneeded usings, their order, redundant code, code style and formatting, for a file, folder, project or the solution; what it does is set once, there are no profiles | test, server |
 | Format file | Yes | test, server |
+| Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
 | Find in files | Case, whole words, regular expressions; no file mask | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
-| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | window, test, server |
+| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |
 | Go to implementation, file structure | Yes | window, test, server |
 | Build, test | Through `dotnet`, as text output | window |
 | Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; one at a time | window, test |
 | Run configurations | One for each launch profile, and own ones with arguments, folder, environment and framework; for .NET projects only, not for several at once or for steps before the start | window, test |
-| Test explorer | Results by class, failures first, run failed or selected again; tests are listed only after a run, not run from the editor; text output only with Microsoft.Testing.Platform | window, test, `dotnet test` |
+| Test explorer | Tests of xUnit, NUnit, MSTest and TUnit, found in the code by their attributes; results by class, failures first; run, debug or cover from the list, the marks beside the code or the menu; by class only, no own test sessions, and no results with Microsoft.Testing.Platform | test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
 | Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
 | Changing code while debugging | Changed and added methods, also in libraries; other changes need a restart | window, test |
 | Attach to process | .NET programs of this user, the solution's own first; stopping lets the program run on | window, test |
-| Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; not from the editor | window |
+| Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; also from the editor | window, test |
 | Dependent breakpoints, remove once hit | Yes; a breakpoint can wait for another once or each time | window, test |
 | Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
 | Console of a debugged program | A terminal too | window, test |
 | Terminal | Tabs with any shell of this computer, colours, mouse, selection, history; no search, split or links to files | window, test |
-| Git | Commit with amend, rollback, branches, tags, merge, rebase, conflicts by whole file, fetch, update, push, the log, differences, marks beside the code; no stash, blame, change lists, or merging within a file | window, test |
+| Git | Commit with amend, rollback, branches, tags, merge, rebase, fetch, update, push, the log, differences, marks beside the code | window, test |
+| Git: change lists, stash, blame, merging | Files in lists of their own, of which the active one is committed; stash all or some files, look into a stash, apply, pop and drop it; who changed each line, beside the code; conflicts resolved one by one. Lists hold whole files, not parts of one; a merge shows both sides in one text, not three panes to type in | test |
 | Files tab | The folder as it is on disk, with the colours of version control | window, test |
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
@@ -59,5 +71,5 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Platform | State |
 | --- | --- |
 | Windows | Main development platform |
-| Linux | Window and solution loading checked on Arch; the language server is not |
+| Linux | Window and solution loading checked on Arch; the language servers are not |
 | macOS | Not started |

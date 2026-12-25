@@ -60,7 +60,8 @@ pub struct Chosen(pub Hit);
 pub struct Search {
     state: Entity<CommandState>,
     files: Vec<Hit>,
-    client: Option<Client>,
+    /// The servers to ask for symbols.
+    clients: Vec<Client>,
     symbols: Vec<Hit>,
     /// The symbols are all there are: those of one file.
     one_file: bool,
@@ -76,11 +77,11 @@ type Listed = (Hit, Vec<Range<usize>>);
 impl EventEmitter<Chosen> for Search {}
 
 impl Search {
-    pub fn new(scan: &Scan, client: Option<Client>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(scan: &Scan, clients: Vec<Client>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             state: cx.new(|cx| CommandState::new(window, cx)),
             files: files(scan),
-            client,
+            clients,
             symbols: Vec::new(),
             one_file: false,
             select: None,
@@ -117,7 +118,7 @@ impl Search {
         Self {
             state,
             files: Vec::new(),
-            client: None,
+            clients: Vec::new(),
             symbols: Vec::new(),
             one_file: true,
             select: None,
@@ -133,7 +134,7 @@ impl Search {
         let mut this = Self {
             state: cx.new(|cx| CommandState::new(window, cx)),
             files: Vec::new(),
-            client: None,
+            clients: Vec::new(),
             select: (symbols.len() > 1).then_some(1),
             symbols,
             one_file: true,
@@ -155,21 +156,28 @@ impl Search {
         if self.one_file {
             return;
         }
-        let client = self.client.clone().filter(|_| !typed.is_empty());
+        let clients = if typed.is_empty() { Vec::new() } else { self.clients.clone() };
         let state = self.state.clone();
-        state.update(cx, |state, cx| state.set_loading(client.is_some(), window, cx));
-        let Some(client) = client else {
+        state.update(cx, |state, cx| state.set_loading(!clients.is_empty(), window, cx));
+        if clients.is_empty() {
             self._ask = Task::ready(());
             return;
-        };
+        }
         // Replacing the task drops the question about what was typed before.
         self._ask = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(ASK_DELAY).await;
-            let answer = client.request("workspace/symbol", json!({ "query": typed })).await;
+            let asked = clients.iter().map(|client| client.request("workspace/symbol", json!({ "query": typed })));
+            let answers = futures::future::join_all(asked).await;
             this.update_in(cx, |this, window, cx| {
-                match answer {
-                    Ok(answer) => this.symbols = symbols(&answer),
-                    Err(error) => log::warn!("searching for {typed}: {error:#}"),
+                let mut found = None;
+                for answer in answers {
+                    match answer {
+                        Ok(answer) => found.get_or_insert_with(Vec::new).extend(symbols(&answer)),
+                        Err(error) => log::warn!("searching for {typed}: {error:#}"),
+                    }
+                }
+                if let Some(found) = found {
+                    this.symbols = found;
                 }
                 this.list(&typed);
                 state.update(cx, |state, cx| state.set_loading(false, window, cx));
@@ -227,7 +235,7 @@ impl Render for Search {
                 "Search recent files"
             } else if one_file {
                 "Search this file"
-            } else if self.client.is_some() {
+            } else if !self.clients.is_empty() {
                 "Search types, members and files"
             } else {
                 "Search files (C# support is not ready yet)"

@@ -76,8 +76,8 @@
   Microsoft's Roslyn language server.
 - **Its own debugger.** Written in Rust on .NET's debugging interface: breakpoints with conditions,
   changing code while it runs, parallel stacks, memory, modules and tasks.
-- **Git built in.** Commit, branch, merge, rebase, push, read the log and take back single changes
-  from the edge of the editor.
+- **Git built in.** Commit, stash, branch, merge, rebase, push, resolve conflicts, read the log, see
+  who changed each line and take back single changes from the edge of the editor.
 - **Honest about gaps.** [docs/parity.md](docs/parity.md) compares it with Rider job by job, and says
   how each part was checked.
 
@@ -93,11 +93,12 @@ cargo build --release --workspace              # the IDE and its debugger
 cargo run --release -- path/to/App.sln         # open a solution
 ```
 
-There are no ready-made downloads yet. Two parts from Microsoft are fetched when they are first needed:
+There are no ready-made downloads yet. Some parts are fetched when they are first needed:
 
 | Part | When | Use your own copy |
 | --- | --- | --- |
 | [Roslyn language server](https://www.nuget.org/packages/roslyn-language-server), through `dotnet tool install` | A solution opens | `RIDERCRAFT_CSHARP_SERVER` |
+| [FsAutoComplete](https://www.nuget.org/packages/fsautocomplete) and [Fantomas](https://www.nuget.org/packages/fantomas), likewise | The solution has F# | `RIDERCRAFT_FSHARP_SERVER` |
 | [dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim), checked against a known hash | You debug | `RIDERCRAFT_DBGSHIM` |
 
 ## Using it
@@ -136,8 +137,12 @@ Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks ca
 as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
 Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
 
-Tests run in the debugger with Debug All and Debug Selected in the Tests panel. Stopping a program
-that RiderCraft attached to lets it run on.
+Stopping a program that RiderCraft attached to lets it run on.
+
+### Tests
+
+The Tests panel lists the tests in the code before they run. Click the mark beside a test or a class
+to run, debug or cover it, or press Ctrl+U Ctrl+R (run) or Ctrl+U Ctrl+D (debug) inside it.
 
 **Run with Coverage**, and Cover All and Cover Selected in the Tests panel, say how much of the code
 ran: by project, type and method in the Coverage panel, and by colour beside the lines. It is measured
@@ -153,7 +158,12 @@ out until you ask for it with Waiting. Nothing has to be installed for it.
 Version control is git, through the `git` command. The button with the branch in the title bar has
 the branches and what can be done with them; the Commit panel stands where the explorer is. Coloured
 marks beside the line numbers show what changed since the last commit; click one to see what was
-there, or to take it back.
+there, or to take it back. **Annotate with Git Blame** in the menu of the code or a tab shows who
+changed each line; click there to see that change.
+
+The files of the Commit panel can be put in change lists from their menu. Only the active list is
+chosen for a commit at first. Files put aside with **Stash changes…** are at the end of the panel.
+Double-click a file with conflicts to choose a side for each.
 
 ### Editor
 
@@ -164,12 +174,26 @@ change them and add your own.
 
 The settings also have a light theme, and the Keymap page, where every command can get other keys.
 
+### Languages
+
+C# and Razor get their completion, errors and refactorings from Roslyn, F# from FsAutoComplete. XAML
+for WPF and Avalonia is completed from the assemblies of the project, so build it once to have your own
+controls listed. Project files know what MSBuild does, and any XML is checked while you type. Visual
+Basic only has colours.
+
 ### Files
 
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
 
-Undo takes a rename back only in open files, and nothing warns about a new name that is already taken.
+Undo takes a rename back only in open files, and does not move files back.
+
+### Refactoring
+
+A rename takes files along that are named after the type, and asks first if it would bring new errors.
+**Preview** in its window shows all changes before they are made; a setting does that for every
+refactoring. Where the cursor rests, a light bulb shows that Alt+Enter has something to offer: yellow
+for a fix, red if there is an error, gray for a refactoring.
 
 ### Plugins
 
@@ -212,6 +236,13 @@ Rider do not work.
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |
 | Ctrl+K, Ctrl+D | Format the file |
+| Ctrl+K, Ctrl+E | Clean up the code of the file |
+| Alt+Shift+Page Down / Page Up | Next, previous error in the solution |
+| Ctrl+/, Ctrl+Shift+/ | Make the lines, or what is selected, a comment or code again |
+| Ctrl+D | Repeat the line or the selection |
+| Alt+Up, Alt+Down | Move the lines |
+| Shift+Alt+., Shift+Alt+; | Also select the next, or every, place with the same text |
+| Shift+Alt+=, Shift+Alt+- | Grow the selection by syntax, and shrink it again |
 | Tab, Shift+Tab | Fill in a live template, and go between its places |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |
@@ -223,7 +254,7 @@ Rider do not work.
 
 ## Status
 
-RiderCraft is early work in progress. Parts of git such as stash and blame are missing.
+RiderCraft is early work in progress.
 
 | Platform | State |
 | --- | --- |

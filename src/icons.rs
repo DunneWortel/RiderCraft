@@ -73,6 +73,8 @@ glyphs! {
     UPDATE = 16. "expui/vcs/update",
     PUSH = 16. "expui/vcs/push",
     MERGE = 16. "expui/vcs/merge",
+    STASH = 16. "own/stash",
+    UNSTASH = 16. "own/unstash",
     REVERT = 16. "expui/vcs/revert",
     ABORT = 16. "expui/vcs/abort",
     DIFF = 16. "expui/vcs/diff",
@@ -109,9 +111,11 @@ glyphs! {
     READY = 16. "own/ready",
     // Running and debugging.
     RUN = 16. "own/run",
+    BULB = 16. "own/bulb",
     RERUN = 16. "expui/run/rerun",
     ERROR = 16. "expui/status/error",
     WARNING = 16. "own/warning",
+    SUGGESTION = 16. "own/suggestion",
     // Beside questions.
     QUESTION = 24. "own/question",
     CAUTION = 24. "own/caution",
@@ -132,6 +136,7 @@ glyphs! {
     TEST_PASSED = 16. "expui/run/testPassed",
     TEST_FAILED = 16. "expui/run/testFailed",
     TEST_IGNORED = 16. "expui/run/testIgnored",
+    TEST_NOT_RUN = 16. "own/testNotRun",
     THREADS = 16. "expui/toolwindows/debug",
     CONSOLE = 16. "own/console",
     STACKS = 16. "own/stacks",

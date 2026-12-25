@@ -93,8 +93,12 @@ pub fn language(path: &Path) -> &'static str {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     match extension.as_str() {
         "cs" | "csx" => "csharp",
-        "html" | "htm" | "cshtml" | "razor" | "xml" | "xaml" | "axaml" | "csproj" | "props"
-        | "targets" | "slnx" | "config" | "resx" => "html",
+        "html" | "htm" | "cshtml" | "razor" => "html",
+        "xml" | "xaml" | "axaml" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" | "slnx" | "config"
+        | "resx" | "nuspec" | "xsd" | "xslt" | "svg" | "runsettings" | "ruleset" | "wxs" => "xml",
+        "fs" | "fsx" => "fsharp",
+        "fsi" => "fsharp-signature",
+        "vb" => "vb",
         "json" => "json",
         _ => "text",
     }

@@ -6,8 +6,8 @@ use gpui_kit::component::{
     menu::ContextMenuExt as _,
 };
 
-use super::{compare::Source, vcs::{self, count}, *};
-use crate::git::{Change, Kind, Unfinished};
+use super::{compare::Source, history::when, lists::Lists, vcs::{self, count}, *};
+use crate::git::{Change, Commit, Kind, Unfinished};
 
 actions!([ShowCommit]);
 
@@ -15,36 +15,37 @@ actions!([ShowCommit]);
 const MARK: &str = "<<<<<<< ";
 const ROW: f32 = 24.;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Sort {
     Conflicts,
-    Changes,
+    /// A change list, by its place among them.
+    List(usize),
     Unversioned,
 }
 
-impl Sort {
-    fn of(change: &Change) -> Self {
-        match change.kind {
-            Kind::Conflict => Self::Conflicts,
-            Kind::Unversioned => Self::Unversioned,
-            _ => Self::Changes,
-        }
-    }
+/// Whether a file has a change that a commit takes and a rollback undoes.
+fn tracked(change: &Change) -> bool {
+    !matches!(change.kind, Kind::Conflict | Kind::Unversioned)
+}
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::Conflicts => "Merge Conflicts",
-            Self::Changes => "Changes",
-            Self::Unversioned => "Unversioned Files",
-        }
-    }
+/// What the list of changes shows in a row.
+#[derive(Clone)]
+enum Row {
+    Sort(Sort, Rc<Vec<Change>>),
+    Change(Sort, Change),
+    Stashes(usize),
+    Stash(Commit),
+    Stashed(Commit, Change),
 }
 
 pub(super) struct Committing {
     /// What the next commit gets.
     pub chosen: HashSet<PathBuf>,
     selected: Option<PathBuf>,
-    folded: HashSet<Sort>,
+    pub folded: HashSet<Sort>,
+    pub lists: Lists,
+    /// The repository that `lists` is about.
+    pub root: PathBuf,
     pub amend: bool,
     pub message: Entity<TextareaState>,
     /// What `amend` put in the field.
@@ -57,6 +58,8 @@ impl Committing {
             chosen: HashSet::new(),
             selected: None,
             folded: HashSet::new(),
+            lists: Lists::default(),
+            root: PathBuf::new(),
             amend: false,
             message: cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message")),
             amended: None,
@@ -68,11 +71,32 @@ impl Workspace {
     pub(super) fn show_commit(&mut self, _: &ShowCommit, window: &mut Window, cx: &mut Context<Self>) {
         self.left = Some(Left::Commit);
         if self.committing.chosen.is_empty() {
-            let known = self.vcs.state.changes.iter().filter(|change| Sort::of(change) == Sort::Changes);
-            self.committing.chosen = known.map(|change| change.path.clone()).collect();
+            let changes = self.vcs.state.changes.iter();
+            let active = changes.filter(|change| tracked(change) && self.is_active(self.sort(change)));
+            self.committing.chosen = active.map(|change| change.path.clone()).collect();
         }
         self.committing.message.update(cx, |message, cx| message.focus(window, cx));
         cx.notify();
+    }
+
+    fn sort(&self, change: &Change) -> Sort {
+        match change.kind {
+            Kind::Conflict => Sort::Conflicts,
+            Kind::Unversioned => Sort::Unversioned,
+            _ => Sort::List(self.committing.lists.of(&change.path)),
+        }
+    }
+
+    fn sort_name(&self, sort: Sort) -> &str {
+        match sort {
+            Sort::Conflicts => "Merge Conflicts",
+            Sort::List(at) => self.committing.lists.names().get(at).map_or("", |name| name),
+            Sort::Unversioned => "Unversioned Files",
+        }
+    }
+
+    fn is_active(&self, sort: Sort) -> bool {
+        matches!(sort, Sort::List(_)) && self.sort_name(sort) == self.committing.lists.active
     }
 
     /// Forgets the choice for files that are no longer changed.
@@ -157,7 +181,7 @@ impl Workspace {
 
     /// Puts files back as they were in the last commit, after asking.
     pub(super) fn rollback(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) {
-        let changes: Vec<_> = changes.into_iter().filter(|c| Sort::of(c) == Sort::Changes).collect();
+        let changes: Vec<_> = changes.into_iter().filter(tracked).collect();
         if changes.is_empty() {
             return;
         }
@@ -179,7 +203,13 @@ impl Workspace {
         self.git(("Adding", "Nothing was added"), window, cx, move |repo| repo.add(&paths), |_, (), _, _| {});
     }
 
-    fn resolve(&mut self, path: PathBuf, theirs: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ends conflicts with what is in the files now.
+    pub(super) fn mark_resolved(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let names = ("Resolving", "The conflict is not resolved");
+        self.git_files(names, window, cx, move |repo| repo.resolved(&path), |_, (), _, _| {});
+    }
+
+    pub(super) fn resolve(&mut self, path: PathBuf, theirs: bool, window: &mut Window, cx: &mut Context<Self>) {
         let names = ("Resolving", "The conflict is not resolved");
         // A rebase puts our commits on top of theirs, so git has the sides the other way around.
         let theirs = theirs != (self.vcs.state.unfinished == Some(Unfinished::Rebase));
@@ -189,7 +219,8 @@ impl Workspace {
     fn select_change(&mut self, change: Change, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.committing.selected = Some(change.path.clone());
         if open || self.comparing() {
-            self.show_change(Source::Now(change), window, cx);
+            let source = if change.kind == Kind::Conflict { Source::Merge } else { Source::Now };
+            self.show_change(source(change), window, cx);
         }
         cx.notify();
     }
@@ -223,6 +254,8 @@ impl Workspace {
         let selected = self.committing.selected.clone();
         let current = state.changes.iter().find(|change| Some(&change.path) == selected.as_ref()).cloned();
         let (shown, taken) = (current.clone(), current);
+        let chosen = state.changes.iter().filter(|change| self.committing.chosen.contains(&change.path));
+        let chosen: Vec<_> = chosen.cloned().collect();
         let bar = div()
             .flex_none()
             .h(px(32.))
@@ -236,7 +269,7 @@ impl Workspace {
             )
             .child(
                 button("commit-rollback", icons::REVERT, "Rollback…")
-                    .disabled(taken.as_ref().is_none_or(|change| Sort::of(change) != Sort::Changes))
+                    .disabled(!taken.as_ref().is_some_and(tracked))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.rollback(taken.clone().into_iter().collect(), window, cx);
                     })),
@@ -249,6 +282,15 @@ impl Workspace {
                         }
                     },
                 )),
+            )
+            .child(
+                button("commit-stash", icons::STASH, "Stash selected changes…")
+                    .disabled(chosen.is_empty())
+                    .on_click(cx.listener(move |this, _, window, cx| this.stash(Some(chosen.clone()), window, cx))),
+            )
+            .child(
+                button("commit-list", icons::ADD, "New changelist…")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_list(Vec::new(), window, cx))),
             );
         let unfinished = state.unfinished.map(|what| {
             let name = if what == Unfinished::Merge { "Merge" } else { "Rebase" };
@@ -322,24 +364,34 @@ impl Workspace {
 
     fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let quiet = cx.theme().muted_foreground;
-        let mut sorts: BTreeMap<u8, (Sort, Vec<Change>)> = BTreeMap::new();
+        let mut sorts: BTreeMap<Sort, Vec<Change>> = BTreeMap::new();
+        // One list is only there for its files, but of more each is shown.
+        let lists = self.committing.lists.names().len();
+        sorts.extend((0..lists).filter(|_| lists > 1).map(|at| (Sort::List(at), Vec::new())));
         for change in &self.vcs.state.changes {
-            let sort = Sort::of(change);
-            sorts.entry(sort as u8).or_insert_with(|| (sort, Vec::new())).1.push(change.clone());
+            sorts.entry(self.sort(change)).or_default().push(change.clone());
         }
-        if sorts.is_empty() {
+        let stashes = &self.stashes;
+        if sorts.is_empty() && stashes.list.is_empty() {
             let text = div().flex_1().flex().items_center().justify_center().text_sm().text_color(quiet);
             return text.child("Nothing has changed").into_any_element();
         }
-        // Each row is a group, or one of its files.
-        let mut rows: Vec<(Sort, Rc<Vec<Change>>, Option<usize>)> = Vec::new();
-        for (sort, mut changes) in sorts.into_values() {
+        let mut rows = Vec::new();
+        for (sort, mut changes) in sorts {
             changes.sort_by_key(|c| (c.path.file_name().map(|n| n.to_ascii_lowercase()), c.path.clone()));
             let changes = Rc::new(changes);
-            rows.push((sort, changes.clone(), None));
+            rows.push(Row::Sort(sort, changes.clone()));
             if !self.committing.folded.contains(&sort) {
-                rows.extend((0..changes.len()).map(|i| (sort, changes.clone(), Some(i))));
+                rows.extend(changes.iter().map(|change| Row::Change(sort, change.clone())));
             }
+        }
+        if !stashes.list.is_empty() {
+            rows.push(Row::Stashes(stashes.list.len()));
+        }
+        for stash in stashes.list.iter().filter(|_| stashes.shown) {
+            rows.push(Row::Stash(stash.clone()));
+            let files = stashes.open.iter().filter(|(id, _)| *id == stash.id).flat_map(|(_, files)| files.iter());
+            rows.extend(files.map(|(commit, change)| Row::Stashed(commit.clone(), change.clone())));
         }
         let list = uniform_list(
             "changes",
@@ -347,10 +399,14 @@ impl Workspace {
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 range
                     .map(|i| {
-                        let (sort, changes, at) = &rows[i];
-                        let row = match at {
-                            None => this.render_sort(*sort, changes, cx).into_any_element(),
-                            Some(at) => this.render_changed(i, *sort, &changes[*at], cx).into_any_element(),
+                        let row = match &rows[i] {
+                            Row::Sort(sort, changes) => this.render_sort(*sort, changes, cx).into_any_element(),
+                            Row::Change(sort, change) => this.render_changed(i, *sort, change, cx).into_any_element(),
+                            Row::Stashes(many) => this.render_stashes(*many, cx).into_any_element(),
+                            Row::Stash(stash) => this.render_stash(i, stash, cx).into_any_element(),
+                            Row::Stashed(commit, change) => {
+                                this.render_stashed(i, commit, change, cx).into_any_element()
+                            }
                         };
                         div().w_full().px(px(8.)).child(row)
                     })
@@ -362,7 +418,12 @@ impl Workspace {
 
     fn render_sort(&self, sort: Sort, changes: &Rc<Vec<Change>>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chosen = changes.iter().filter(|c| self.committing.chosen.contains(&c.path)).count();
-        let all = chosen == changes.len();
+        let all = chosen == changes.len() && chosen > 0;
+        let name = self.sort_name(sort).to_string();
+        let many = self.committing.lists.names().len() > 1;
+        let active = many && self.is_active(sort);
+        let (this, files) = (cx.entity(), changes.clone());
+        let list = matches!(sort, Sort::List(_)).then(|| name.clone());
         let arrow =
             if self.committing.folded.contains(&sort) { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN };
         let choose = {
@@ -378,7 +439,7 @@ impl Workspace {
             })
         };
         div()
-            .id(sort.name())
+            .id(ElementId::Name(format!("sort {sort:?}").into()))
             .h(px(ROW))
             .px(px(4.))
             .flex()
@@ -393,7 +454,7 @@ impl Workspace {
                 let some = chosen > 0 && !all;
                 row.child(Checkbox::new("all").checked(all).indeterminate(some).on_click(choose))
             })
-            .child(sort.name())
+            .child(div().when(active, |label| label.font_weight(FontWeight::SEMIBOLD)).child(name))
             .child(div().text_color(cx.theme().muted_foreground).child(count(changes.len(), "file")))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.committing.folded.remove(&sort) {
@@ -401,6 +462,115 @@ impl Workspace {
                 }
                 cx.notify();
             }))
+            .context_menu(move |menu, _, _| {
+                type Act = fn(&mut Workspace, String, Vec<Change>, &mut Window, &mut Context<Workspace>);
+                let item = |label: &'static str, act: Act| {
+                    let (this, files, name) = (this.clone(), files.clone(), list.clone().unwrap_or_default());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let (name, files) = (name.clone(), files.to_vec());
+                        this.update(cx, |this, cx| act(this, name, files, window, cx))
+                    })
+                };
+                let menu = menu.item(item("New Changelist…", |this, _, _, w, cx| this.new_list(Vec::new(), w, cx)));
+                if list.is_none() {
+                    return menu;
+                }
+                menu.item(item("Rename Changelist…", |this, name, _, w, cx| this.rename_list(name, w, cx)))
+                    .item(item("Set Active Changelist", |this, name, _, _, cx| {
+                        this.change_lists(|lists| lists.active = name, cx);
+                    }).disabled(!many || active))
+                    .item(item("Delete Changelist", |this, name, _, _, cx| this.delete_list(name, cx)).disabled(!many))
+                    .separator()
+                    .item(item("Stash Changes…", |this, _, files, w, cx| this.stash(Some(files), w, cx))
+                        .disabled(files.is_empty()))
+                    .item(item("Rollback…", |this, _, files, w, cx| this.rollback(files, w, cx))
+                        .disabled(files.is_empty()))
+            })
+    }
+
+    fn render_stashes(&self, many: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("stashes")
+            .h(px(ROW))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .text_sm()
+            .hover(|row| row.bg(cx.theme().list_hover))
+            .child(if self.stashes.shown { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT })
+            .child("Stashes")
+            .child(div().text_color(cx.theme().muted_foreground).child(many.to_string()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.stashes.shown ^= true;
+                cx.notify();
+            }))
+    }
+
+    fn render_stash(&self, i: usize, stash: &Commit, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let open = self.stashes.open.as_ref().is_some_and(|(id, _)| *id == stash.id);
+        let (this, clicked, stash) = (cx.entity(), stash.clone(), stash.clone());
+        div()
+            .id(("stash", i))
+            .h(px(ROW))
+            .pl(px(22.))
+            .pr(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .text_sm()
+            .whitespace_nowrap()
+            .hover(|row| row.bg(cx.theme().list_hover))
+            .child(if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT })
+            .child(div().flex_1().min_w_0().truncate().child(stash.subject.clone()))
+            .child(div().text_color(cx.theme().muted_foreground).child(when(stash.time)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_stash(clicked.clone(), cx)))
+            .context_menu(move |menu, _, _| {
+                let item = |label: &'static str, act: fn(&mut Self, Commit, &mut Window, &mut Context<Self>)| {
+                    let (this, stash) = (this.clone(), stash.clone());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let stash = stash.clone();
+                        this.update(cx, |this, cx| act(this, stash, window, cx))
+                    })
+                };
+                menu.item(item("Pop", |this, stash, w, cx| this.unstash(stash, true, w, cx)))
+                    .item(item("Apply", |this, stash, w, cx| this.unstash(stash, false, w, cx)))
+                    .separator()
+                    .item(item("Drop…", |this, stash, w, cx| this.drop_stash(stash, w, cx)))
+            })
+    }
+
+    /// A file that was put aside, which shows what was done to it.
+    fn render_stashed(
+        &self,
+        i: usize,
+        commit: &Commit,
+        change: &Change,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = change.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let source = Source::Then(commit.clone(), change.clone());
+        let shown = self.compare.as_ref().is_some_and(|compare| compare.source == source);
+        div()
+            .id(("stashed", i))
+            .h(px(ROW))
+            .pl(px(44.))
+            .pr(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .text_sm()
+            .whitespace_nowrap()
+            .map(|row| match shown {
+                true => row.bg(look::TAB.rgb()),
+                false => row.hover(|row| row.bg(cx.theme().list_hover)),
+            })
+            .child(icons::file(&change.path))
+            .child(div().text_color(vcs::color(change.kind)).child(name))
+            .on_click(cx.listener(move |this, _, window, cx| this.show_change(source.clone(), window, cx)))
     }
 
     fn render_changed(&self, i: usize, sort: Sort, change: &Change, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -422,6 +592,8 @@ impl Workspace {
         };
         let clicked = change.clone();
         let change = change.clone();
+        let others = self.committing.lists.names().iter().enumerate();
+        let others: Vec<_> = others.filter(|(at, _)| Sort::List(*at) != sort).map(|(_, name)| name.clone()).collect();
         div()
             .id(("change", i))
             .h(px(ROW))
@@ -456,7 +628,8 @@ impl Workspace {
                         this.update(cx, |this, cx| act(this, change, window, cx))
                     })
                 };
-                let menu = menu.item(item("Show Diff", |this, change, w, cx| this.select_change(change, true, w, cx)));
+                let label = if sort == Sort::Conflicts { "Merge…" } else { "Show Diff" };
+                let menu = menu.item(item(label, |this, change, w, cx| this.select_change(change, true, w, cx)));
                 let menu = menu.item(
                     item("Jump to Source", |this, change, w, cx| this.open_file(&change.path, None, w, cx))
                         .disabled(!change.path.is_file()),
@@ -466,12 +639,22 @@ impl Workspace {
                     Sort::Conflicts => menu
                         .item(item("Accept Yours", |this, change, w, cx| this.resolve(change.path, false, w, cx)))
                         .item(item("Accept Theirs", |this, change, w, cx| this.resolve(change.path, true, w, cx)))
-                        .item(item("Mark as Resolved", |this, change, w, cx| {
-                            this.follow_files(vec![change.path], w, cx);
-                        })),
-                    Sort::Changes => {
-                        menu.item(item("Rollback…", |this, change, w, cx| this.rollback(vec![change], w, cx)))
-                    }
+                        .item(item("Mark as Resolved", |this, change, w, cx| this.mark_resolved(change.path, w, cx))),
+                    Sort::List(_) => others
+                        .iter()
+                        .fold(menu, |menu, name| {
+                            let (this, path, name) = (this.clone(), change.path.clone(), name.clone());
+                            menu.item(PopupMenuItem::new(format!("Move to '{name}'")).on_click(move |_, _, cx| {
+                                let (path, name) = (path.clone(), name.clone());
+                                this.update(cx, |this, cx| this.move_to_list(vec![path], name, cx));
+                            }))
+                        })
+                        .item(item("Move to New Changelist…", |this, change, w, cx| {
+                            this.new_list(vec![change.path], w, cx);
+                        }))
+                        .separator()
+                        .item(item("Stash…", |this, change, w, cx| this.stash(Some(vec![change]), w, cx)))
+                        .item(item("Rollback…", |this, change, w, cx| this.rollback(vec![change], w, cx))),
                     Sort::Unversioned => {
                         menu.item(item("Add to Git", |this, change, w, cx| this.follow_files(vec![change.path], w, cx)))
                     }
