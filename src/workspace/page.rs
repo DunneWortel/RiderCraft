@@ -147,8 +147,7 @@ pub(super) async fn count(buffer: &Buffer, text: &Rope) -> anyhow::Result<Found>
     members(&outline, &mut |symbol, at| {
         let range = serde_json::from_value::<lsp_types::Range>(symbol["range"].clone());
         let icon = match symbol["kind"].as_u64() {
-            Some(5 | 10 | 11 | 23) => Some(icons::TYPE),
-            Some(6 | 9 | 12) => Some(icons::METHOD),
+            Some(5 | 6 | 9..=12 | 23) => Some(crate::kinds::symbol(&symbol["kind"])),
             _ => None,
         };
         if let (Ok(range), Some(icon)) = (range, icon) {

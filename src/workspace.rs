@@ -47,7 +47,7 @@ use crate::{
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
-    search::{Chosen, Search},
+    search::{Chosen, Search, Sort},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
 };
@@ -66,6 +66,7 @@ mod configurations;
 mod coverage;
 mod debug;
 mod disk;
+mod drag;
 mod editing;
 mod files;
 mod find;
@@ -95,6 +96,7 @@ mod tables;
 mod vcs;
 mod scratches;
 mod versions;
+mod usages;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -110,9 +112,10 @@ use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
 use configurations::{ConfigurationEditor, EditConfigurations};
-use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
+use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename};
+use usages::Usages;
 use find::{
-    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
+    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, Scope, match_list,
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
@@ -142,6 +145,7 @@ use vcs::Vcs;
 use views::View;
 
 actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
+actions!([GoToType, GoToFile, GoToSymbol, FindAction]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
@@ -154,8 +158,8 @@ struct Document {
     stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
-    /// Whether it is on the second side of a split.
-    right: bool,
+    /// Which pane of the editors it is in.
+    pane: usize,
     /// Whether its last change came from the file's other tab.
     echo: bool,
     /// The language server's side of a file that has one.
@@ -331,7 +335,9 @@ pub struct Workspace {
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
-    usages: Option<Rc<Usages>>,
+    usages: Option<Usages>,
+    /// What the usages are grouped by.
+    levels: crate::usages::Levels,
     hierarchy: Option<hierarchy::Shown>,
     bookmarks: Bookmarks,
     versions: Versions,
@@ -352,6 +358,8 @@ pub struct Workspace {
     notices: Notices,
     /// The settings, while they are open.
     preferences: WeakEntity<preferences::Preferences>,
+    #[cfg(test)]
+    searching: WeakEntity<Search>,
     editing_configurations: WeakEntity<ConfigurationEditor>,
     /// How many questions are open.
     asking: usize,
@@ -426,6 +434,7 @@ impl Workspace {
             bookmarks: Bookmarks::default(),
             versions: Versions::default(),
             scratches: Scratches::default(),
+            levels: Default::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -440,6 +449,8 @@ impl Workspace {
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
+            #[cfg(test)]
+            searching: WeakEntity::new_invalid(),
             editing_configurations: WeakEntity::new_invalid(),
             asking: 0,
             stopped: false,
@@ -484,6 +495,7 @@ impl Workspace {
                     this.usages = None;
                     this.hierarchy = None;
                     this.find.clear();
+                    this.find.scope = Scope::Solution;
                     this.packages.clear();
                     this.tests = Tests::default();
                     this.clear_coverage(cx);
@@ -602,12 +614,14 @@ impl Workspace {
         .detach();
     }
 
-    fn search(&mut self, _: &SearchEverywhere, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else {
+    fn search(&mut self, sort: Sort, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_none() && sort != Sort::Actions {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        let mut offers = keymap::offers(window, cx);
+        offers.extend(preferences::offers());
         let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
-        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
+        let search = cx.new(|cx| Search::new(sort, self.scan.as_ref(), offers, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -634,9 +648,20 @@ impl Workspace {
         if let Some(document) = self.documents.get(self.active) {
             document.editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
         }
-        cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
+        #[cfg(test)]
+        {
+            self.searching = search.downgrade();
+        }
+        cx.subscribe_in(&search, window, |this, _, chosen, window, cx| {
+            // This gives the focus back, so a command runs where it was.
             window.close_dialog(cx);
-            this.open_file(&hit.path, hit.at, window, cx);
+            match chosen {
+                Chosen::Place(hit) => {
+                    this.open_file(&hit.path, hit.at, window, cx);
+                }
+                Chosen::Run(action) => window.dispatch_action(action.boxed_clone(), cx),
+                Chosen::Settings(page) => this.show_settings_page(*page, window, cx),
+            }
         })
         .detach();
         let opening = Cell::new(true);
@@ -975,7 +1000,7 @@ impl Workspace {
     ) {
         let index = match self.open_at(path) {
             Some(index) => index,
-            None => match self.open_view(path, self.side(self.active), window, cx) {
+            None => match self.open_view(path, self.pane(self.active), window, cx) {
                 Ok(index) => index,
                 Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
             },
@@ -992,7 +1017,7 @@ impl Workspace {
     }
 
     /// Opens a tab, which starts as the file's other one if there is one.
-    fn open_view(&mut self, path: &Path, right: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
+    fn open_view(&mut self, path: &Path, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
         let (text, format, stamp, dirty) = match self.open_at(path).map(|index| &self.documents[index]) {
             Some(other) => (other.editor.read(cx).value().to_string(), other.format, other.stamp, other.dirty),
             None => {
@@ -1017,7 +1042,7 @@ impl Workspace {
                     this.hint = None;
                     cx.notify();
                 }
-                InputEvent::Focus if this.front(this.side(index)) == Some(index) && index != this.active => {
+                InputEvent::Focus if this.front(this.pane(index)) == Some(index) && index != this.active => {
                     this.turn_to(index);
                     cx.notify();
                 }
@@ -1081,7 +1106,7 @@ impl Workspace {
             stamp,
             editor,
             dirty,
-            right,
+            pane,
             echo: false,
             buffer: None,
             markup,
@@ -1831,16 +1856,7 @@ impl Workspace {
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
             | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins => self.render_output(),
-            Panel::Usages => {
-                let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
-                let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
-                    let found = this.usages.as_ref().and_then(|found| found.list.get(i).cloned());
-                    if let Some(found) = found {
-                        this.open_file(&found.path, Some(found.at), window, cx);
-                    }
-                };
-                match_list("usages", list, None, open, cx)
-            }
+            Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
                 match_list("matches", list, selected, Self::open_match, cx)
@@ -1914,6 +1930,7 @@ impl Workspace {
                     ),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
+            .when(shown == Panel::Usages, |card| card.child(self.render_usage_bar(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))
@@ -1976,7 +1993,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_chosen))
             .on_action(cx.listener(Self::delete_chosen))
             .on_action(cx.listener(Self::rename_chosen))
-            .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search(Sort::All, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToType, window, cx| this.search(Sort::Classes, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| this.search(Sort::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| this.search(Sort::Symbols, window, cx)))
+            .on_action(cx.listener(|this, _: &FindAction, window, cx| this.search(Sort::Actions, window, cx)))
             .on_action(cx.listener(Self::show_recent))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))
@@ -2023,6 +2044,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
             .on_action(cx.listener(Self::split_and_move))
+            .on_action(cx.listener(Self::split_and_move_down))
+            .on_action(cx.listener(Self::open_opposite))
+            .on_action(cx.listener(Self::move_opposite))
+            .on_action(cx.listener(Self::turn_split))
+            .on_action(cx.listener(Self::unsplit_all))
+            .on_action(cx.listener(Self::previous_splitter))
             .on_action(cx.listener(Self::unsplit))
             .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))

@@ -18,21 +18,21 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | XAML | For WPF and for Avalonia: completion of elements, properties, events, enum values and names from the project's assemblies, errors in the XML, go to the class; no check of names and bindings, no designer, not for WinUI; read from the real assemblies of WPF only, not yet from those of Avalonia | test |
 | XML and project files | Colours, errors in the XML, completion of tags in use and of what MSBuild knows | test |
 | Visual Basic | Colours only; its projects load, build and run; breakpoints can be set, but were not tried in a running program | test |
-| Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
+| Split editor | Any number of sides, inside each other, right or down, each resizable; tabs are dragged to another place, another side, or an edge that makes a new side; not out of the window | test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
 | Look | Rider's dark and light colours, its fonts and text sizes; own icons | window |
-| Completion | Yes; no icons for kinds | window, test |
+| Completion | Yes, with icons for kinds, in all languages | window, test, server |
 | Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |
 | Framework code | Decompiled by the language server, read-only | window |
 | Errors while typing, problems list | Yes | window |
-| Search everywhere | Types, members and files; no actions or settings | window, test, server |
-| Find usages | Yes; not grouped by kind of use | window, test, server |
+| Search everywhere | Types, members, files, actions with their keys, and settings, with tabs; text and Git are not searched, and there is no choice of scope | window, test, server |
+| Find usages | In a tree by kind (invocation, read, write, type, `new`, attribute, `nameof` and more), project and file; places outside C# files have no kind, and there is no preview beside the list | test, server |
 | Call hierarchy | Callers or callees of a member as a tree that opens step by step, with a jump to each call; no filters by solution or project, and the tree is used with the mouse only | test, server |
 | Bookmarks | Marks beside the code, with numbers and descriptions, in a list; they stay with their line and are kept with the solution. No letters, no groups, and the side of the editor is not clicked to set them | test |
 | Local history | Versions of a file, folder or the solution at saves, at outside changes to open files, before deletes, rollbacks and refactorings, with labels for builds, test runs, commits and by hand; a version is compared with the file as it is, taken back whole or change by change, and deleted files come back one by one. Kept for 5 days, files up to 4 MB. Changes from outside to files that are not open are not seen, a whole folder is not taken back at once, and there is no history of a selection | test |
-| Scratch files | Twelve languages, kept outside the solution and shown under “Scratches and Consoles” in the explorer; made from the selection, renamed and deleted like other files; C# runs with `dotnet run` (SDK 10 or later), F# with `dotnet fsi` (not tried). No changing of the language afterwards other than by renaming, no debugging, no consoles | test |
+| Scratch files | Twelve languages, kept outside the solution and shown under “Scratches and Consoles” in the explorer; made from the selection, renamed and deleted like other files; C# runs with `dotnet run` (SDK 10 or later), F# with `dotnet fsi` (no test of that). No changing of the language afterwards other than by renaming, no debugging, no consoles | test |
 | Type hierarchy | Base types or derived types as a tree that opens step by step; types without source, such as `object`, are left out, and both ways are not shown in one tree | test, server |
 | Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
 | Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
@@ -42,7 +42,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Code cleanup | Unneeded usings, their order, redundant code, code style and formatting, for a file, folder, project or the solution; what it does is set once, there are no profiles | test, server |
 | Format file | Yes | test, server |
 | Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
-| Find in files | Case, whole words, regular expressions; no file mask | window, test |
+| Find in files | Case, whole words, regular expressions, a file mask, and the whole solution, a project or a folder; only files that belong to the solution | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |

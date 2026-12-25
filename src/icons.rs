@@ -62,6 +62,7 @@ glyphs! {
     GIT_WINDOW = 20. "expui/toolwindows/vcs@20x20",
     NOTICES_WINDOW = 20. "expui/toolwindows/notifications@20x20",
     SETTINGS = 20. "expui/general/settings@20x20",
+    SETTING = 16. "expui/general/settings",
     // Version control.
     OUTGOING = 10. "own/outgoing",
     INCOMING = 10. "own/incoming",
@@ -174,6 +175,20 @@ glyphs! {
     METHOD = 16. "own/method",
     NAMESPACE = 16. "own/namespace",
     PROPERTY = 16. "expui/nodes/property",
+    STRUCT = 16. "own/struct",
+    INTERFACE = 16. "own/interface",
+    ENUM = 16. "own/enum",
+    ENUM_MEMBER = 16. "own/enumMember",
+    DELEGATE = 16. "own/delegate",
+    FIELD = 16. "own/field",
+    CONSTANT = 16. "own/constant",
+    EVENT = 16. "own/event",
+    KEYWORD = 16. "own/keyword",
+    SNIPPET = 16. "own/snippet",
+    LOCAL = 16. "own/local",
+    PARAMETER = 16. "own/parameter",
+    TYPE_PARAMETER = 16. "own/typeParameter",
+    VALUE = 16. "own/value",
 }
 
 impl Glyph {
@@ -189,6 +204,12 @@ impl Glyph {
 
     pub fn path(self) -> &'static str {
         if crate::look::is_light() { self.light } else { self.path }
+    }
+}
+
+impl std::fmt::Debug for Glyph {
+    fn fmt(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+        to.write_str(self.path)
     }
 }
 

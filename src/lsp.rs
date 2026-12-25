@@ -218,6 +218,7 @@ impl Client {
                                     "labelDetailsSupport": true,
                                     "resolveSupport": { "properties": ["textEdit", "additionalTextEdits"] },
                                 },
+                                "completionItemKind": { "valueSet": crate::kinds::known() },
                                 "completionList": { "itemDefaults": ["editRange", "data"] },
                             },
                             "hover": { "contentFormat": ["markdown"] },
@@ -598,6 +599,44 @@ pub(crate) mod tests {
             let answer = client.request("textDocument/completion", ask).await.unwrap();
             let names: Vec<_> = answer["items"].as_array().unwrap().iter().map(|one| one["label"].as_str().unwrap()).collect();
             assert!(names.contains(&"Card") && names.contains(&"div"), "{names:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs .NET and the C# server"]
+    fn offers_with_kinds() {
+        use crate::{icons, kinds};
+        use futures::StreamExt as _;
+        let project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#;
+        let code = "namespace Zoo;\ndelegate void ZDelegate(); struct ZStruct { } interface ZInterface { } enum ZEnum { ZOne }\nstatic class ZClass { public static void ZLater(this ZDelegate zMe) { } }\nclass Z<ZGeneric> { int zField; const int ZConst = 1; event ZDelegate ZEvent; int ZProperty => 1;\nvoid ZMethod(int zParameter) { int zLocal = 1; ZDelegate zCall = null;\n  \n  ZEnum.;\n  zCall.;\n } }\n";
+        let dir = restored("kinds", "App.csproj", &[("App.csproj", project), ("Zoo.cs", code)]);
+        let path = uri(&dir.join("Zoo.cs")).unwrap();
+        futures::executor::block_on(async {
+            let server = Language::CSharp.installed().expect("the server is installed");
+            let project = dir.join("App.csproj");
+            let (client, mut events) = Client::start(Language::CSharp, &server, &project, &[]).await.unwrap();
+            while events.next().await.expect("the server runs") != Event::Loaded {}
+            let _buffer = crate::csharp::Buffer::open(client.clone(), path.clone(), &ropey::Rope::from_str(code));
+            let mut drawn = std::collections::HashMap::new();
+            for (line, character) in [(5, 2), (6, 8), (7, 8)] {
+                let ask = json!({ "textDocument": { "uri": path }, "position": { "line": line, "character": character },
+                    "context": { "triggerKind": 1 } });
+                let answer = client.request("textDocument/completion", ask).await.unwrap();
+                for item in answer["items"].as_array().unwrap_or_else(|| panic!("{line}: {answer}")) {
+                    drawn.insert(item["label"].as_str().unwrap().to_string(), (kinds::offered(kinds::read(item)), item["kind"].clone()));
+                }
+            }
+            let expected = [
+                ("ZDelegate", icons::DELEGATE), ("ZStruct", icons::STRUCT), ("ZInterface", icons::INTERFACE),
+                ("ZEnum", icons::ENUM), ("ZOne", icons::ENUM_MEMBER), ("ZClass", icons::TYPE),
+                ("ZGeneric", icons::TYPE_PARAMETER), ("zField", icons::FIELD), ("ZConst", icons::CONSTANT),
+                ("ZEvent", icons::EVENT), ("ZProperty", icons::PROPERTY), ("ZMethod", icons::METHOD),
+                ("ZLater", icons::METHOD), ("zLocal", icons::LOCAL), ("System", icons::NAMESPACE), ("while", icons::KEYWORD),
+            ];
+            let wrong = expected.iter().filter(|(name, icon)| drawn.get(*name).is_none_or(|(drawn, _)| drawn != icon));
+            let wrong: Vec<_> = wrong.map(|(name, _)| (name, drawn.get(*name).map(|(_, kind)| kind))).collect();
+            assert!(wrong.is_empty(), "{wrong:?}");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

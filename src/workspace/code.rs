@@ -25,7 +25,7 @@ use ropey::Rope;
 use serde_json::Value;
 
 use super::{
-    Annotate, Panel, Workspace, analysis,
+    Annotate, Workspace, analysis,
     cleanup::CleanUp,
     debug::{JumpToCursor, RunToCursor},
     bookmarks::ToggleBookmark,
@@ -46,12 +46,6 @@ use crate::{
 
 actions!([FindUsages, GoToImplementation, FileMembers, Rename, FormatFile]);
 
-/// Places that have to do with one symbol.
-pub struct Usages {
-    /// Such as "Usages of Greet".
-    pub title: SharedString,
-    pub list: Rc<Vec<Match>>,
-}
 
 /// Where a command was given.
 pub(super) struct Place {
@@ -107,13 +101,13 @@ impl Workspace {
             return self.set_status("Put the cursor on a name to find its implementations", cx);
         }
         let answer = place.buffer.implementations(&place.text, place.offset);
-        let open = self.open_texts(cx);
+        let mut open = self.open_texts(cx);
         let here = self.documents[self.active].path.clone();
         let cursor = csharp::to_utf16(&place.text, place.offset);
         self.set_status(format!("Looking for implementations of {name}…"), cx);
         self._code = cx.spawn_in(window, async move |this, cx| {
             let found = match answer.await {
-                Ok(found) => Ok(cx.background_spawn(async move { read_usages(found, open) }).await),
+                Ok(found) => Ok(cx.background_spawn(async move { read_usages(found, &mut open) }).await),
                 Err(error) => Err(error),
             };
             this.update_in(cx, |this, window, cx| {
@@ -138,9 +132,7 @@ impl Workspace {
                     }
                     several => {
                         this.set_status(format!("{} implementations of {name}", several.len()), cx);
-                        let title = format!("Implementations of {name}").into();
-                        this.usages = Some(Rc::new(Usages { title, list: Rc::new(list) }));
-                        this.panel = Some(Panel::Usages);
+                        this.show_usages(format!("Implementations of {name}"), list, None);
                     }
                 }
             })
@@ -168,20 +160,26 @@ impl Workspace {
             return self.set_status("Put the cursor on a name to find its usages", cx);
         }
         let answer = place.buffer.usages(&place.text, place.offset);
-        let open = self.open_texts(cx);
+        let mut open = self.open_texts(cx);
         self.set_status(format!("Looking for usages of {name}…"), cx);
         self._code = cx.spawn(async move |this, cx| {
             let found = match answer.await {
-                Ok(found) => Ok(cx.background_spawn(async move { read_usages(found, open) }).await),
+                Ok(found) => {
+                    let read = async move {
+                        let list = read_usages(found, &mut open);
+                        let kinds = super::usages::kinds(&list, &open);
+                        (list, kinds)
+                    };
+                    Ok(cx.background_spawn(read).await)
+                }
                 Err(error) => Err(error),
             };
             this.update(cx, |this, cx| match found {
-                Ok(list) => {
+                Ok((list, kinds)) => {
                     let count = list.len();
                     let s = if count == 1 { "" } else { "s" };
                     this.set_status(format!("{count} usage{s} of {name}"), cx);
-                    this.usages = Some(Rc::new(Usages { title: format!("Usages of {name}").into(), list: Rc::new(list) }));
-                    this.panel = Some(Panel::Usages);
+                    this.show_usages(format!("Usages of {name}"), list, Some(kinds));
                 }
                 Err(error) => this.set_status(format!("Could not find usages: {error:#}"), cx),
             })
@@ -419,7 +417,8 @@ pub(super) fn change(editor: &Entity<EditorState>, changes: &[Change], window: &
 }
 
 /// Adds the line of each usage, from the editor if the file is open.
-fn read_usages(found: Vec<lsp_types::Location>, mut texts: HashMap<PathBuf, Rope>) -> Vec<Match> {
+/// Texts that had to be read are in `texts` afterwards.
+fn read_usages(found: Vec<lsp_types::Location>, texts: &mut HashMap<PathBuf, Rope>) -> Vec<Match> {
     let mut list: Vec<Match> = found
         .into_iter()
         .filter_map(|place| {
