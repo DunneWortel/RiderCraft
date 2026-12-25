@@ -1115,13 +1115,13 @@ throw new InvalidOperationException("done for");
         assert!(cargo.status().unwrap().success());
 
         let shim = installed().map_or_else(install, Ok).unwrap();
-        let launch = Target::Program(target(&Configuration { project, ..Default::default() }).unwrap());
+        let launch = Target::Program(target(&Configuration { project, profile: Some("App".into()), ..Default::default() }).unwrap());
         let (client, mut events) = Client::start(&shim, &launch).unwrap();
         let mut output = String::new();
         block_on(async {
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
-                    Event::Output(text) => output.push_str(&text),
+                    Event::Output(text) | Event::Terminal(text) => output.push_str(&text),
                     Event::Breakpoint { .. } | Event::Modules | Event::Log(_) => {}
                     event => return event,
                 }
@@ -1132,8 +1132,9 @@ throw new InvalidOperationException("done for");
             assert_eq!(set.len(), 1);
             client.begin(false);
 
-            let Event::Stopped { thread, reason, .. } = next(&mut output).await else { panic!("no stop") };
-            assert_eq!(reason, "breakpoint");
+            let event = next(&mut output).await;
+            let Event::Stopped { thread, reason, text } = event else { panic!("no stop but {event:?}: {output}") };
+            assert_eq!(reason, "breakpoint", "{text}");
             let frames = client.frames(thread, true).await.unwrap();
             assert_eq!((frames[0].row, frames[0].path.as_deref()), (9, Some(&*program)));
             let locals = client.locals(frames[0].id).await.unwrap();
@@ -1244,7 +1245,7 @@ throw new InvalidOperationException("done for");
         block_on(async {
             let mut next = async |output: &mut String| loop {
                 match events.next().await.expect("an event") {
-                    Event::Output(text) => output.push_str(&text),
+                    Event::Output(text) | Event::Terminal(text) => output.push_str(&text),
                     Event::Breakpoint { .. } | Event::Changed | Event::Modules | Event::Log(_) => {}
                     event => return event,
                 }
