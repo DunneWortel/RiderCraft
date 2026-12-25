@@ -99,6 +99,7 @@ mod terminal;
 mod testing;
 mod heap;
 mod snapshots;
+mod timeline;
 mod hierarchy;
 mod history;
 mod market;
@@ -152,6 +153,7 @@ use page::Page;
 use plugins::Plugins;
 use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use snapshots::{Snapshots, TakeSnapshot};
+use timeline::{OpenProfile, SaveProfile};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
@@ -2184,6 +2186,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::profile))
             .on_action(cx.listener(Self::profile_process))
             .on_action(cx.listener(Self::take_snapshot))
+            .on_action(cx.listener(Self::save_profile))
+            .on_action(cx.listener(Self::open_profile))
             .on_action(cx.listener(|this, _: &StopProfiler, _, cx| this.stop_measuring(cx)))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))

@@ -169,6 +169,12 @@ that already runs. The Profiler panel shows it as a tree of calls, or as a list 
 methods first; double-click a method to go to its source. Time in which a thread only waits is left
 out until you ask for it with Waiting. Nothing has to be installed for it.
 
+The strip above the list shows how busy each thread was over time, with garbage collections as bands
+and exceptions as red lines; point at one to see what it was. Drag over a stretch of time to list
+only what ran in it, and click the strip, or Whole Time, to have all again. **Save…** keeps the
+result in a `.nettrace` file, which Visual Studio, PerfView and `dotnet-trace` read too, and
+**Open profile…** opens one, from those as well.
+
 **Take Memory Snapshot…**, or Memory in the same panel, lists what a running program has on its heap,
 by type, with what would go with those objects (Retained). Take another one later and it says what
 grew. Double-click a type for its objects, and to see what keeps one alive.

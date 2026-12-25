@@ -11,7 +11,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Level, Notice, Panel, Task, Workspace, terminal::How};
+use super::{
+    Level, Notice, Panel, Task, Workspace,
+    terminal::How,
+    timeline::{OpenProfile, SaveProfile, Strip},
+};
 use crate::{
     configuration::Configuration,
     debug::Launch,
@@ -19,6 +23,7 @@ use crate::{
     processes::Process,
     profiler::{self, Report, Session, Trace, WAIT},
     settings::Group,
+    timeline::Timeline,
 };
 
 actions!([ProfileProcess, RunWithProfiler, StopProfiler]);
@@ -53,10 +58,11 @@ impl Drop for Live {
 
 #[derive(Default)]
 pub(super) struct Profiler {
-    trace: Trace,
+    pub trace: Trace,
     pub report: Report,
+    pub strip: Strip,
     /// What was measured.
-    name: SharedString,
+    pub name: SharedString,
     /// Whether time counts in which a thread only waited.
     pub waiting: bool,
     /// The methods by their own time, not the call tree.
@@ -68,12 +74,26 @@ pub(super) struct Profiler {
 }
 
 impl Profiler {
-    fn add_up(&mut self) {
+    /// Draws the time line, once for each trace and way to count.
+    fn lay_out(&mut self) {
+        let methods = self.report.methods.clone();
+        let time = Timeline::new(&self.trace, &methods, self.waiting);
+        // The names come from what is listed without a limit.
+        let nodes = &self.report.nodes;
+        let of = |thread: u64| {
+            let end = format!("({thread})");
+            self.report.roots.iter().map(|at| &nodes[*at].name).find(|name| name.ends_with(&end)).cloned()
+        };
+        let names = time.lanes.iter().map(|lane| of(lane.thread).unwrap_or_default().into()).collect();
+        (self.strip.time, self.strip.names) = (Rc::new(time), Rc::new(names));
+    }
+
+    pub fn add_up(&mut self) {
         let methods = match self.report.methods.is_empty() {
             true => Rc::new(std::mem::take(&mut self.trace.methods)),
             false => self.report.methods.clone(),
         };
-        self.report = Report::new(&self.trace, methods, self.waiting);
+        self.report = Report::new(&self.trace, methods, self.waiting, self.strip.chosen.as_ref());
         self.selected = None;
         self.opened.clear();
         // Down to where the time splits up.
@@ -95,7 +115,13 @@ impl Profiler {
 
     pub fn count_waiting(&mut self, waiting: bool) {
         self.waiting = waiting;
+        let chosen = self.strip.chosen.take();
         self.add_up();
+        self.lay_out();
+        if chosen.is_some() {
+            self.strip.chosen = chosen;
+            self.add_up();
+        }
     }
 
     fn arrange(&mut self) {
@@ -131,7 +157,7 @@ impl Profiler {
     }
 
     fn any(&self) -> bool {
-        !self.trace.times.is_empty()
+        !self.trace.samples.is_empty()
     }
 }
 
@@ -207,7 +233,7 @@ impl Workspace {
             self.interrupt_program(cx);
         }
         match found {
-            Ok(trace) if !trace.times.is_empty() => self.show_profile(live.name.clone(), trace, cx),
+            Ok(trace) if !trace.samples.is_empty() => self.show_profile(live.name.clone(), trace, cx),
             Ok(_) => {
                 let notice = Notice::new(Group::Build, Level::Warning, "Nothing was measured");
                 self.notify(notice.text(format!("{} ran no .NET code in that time.", live.name)), cx);
@@ -224,6 +250,7 @@ impl Workspace {
         let (waiting, flat) = (self.profiler.waiting, self.profiler.flat);
         self.profiler = Profiler { trace, name, waiting, flat, live: self.profiler.live.take(), ..Default::default() };
         self.profiler.add_up();
+        self.profiler.lay_out();
         self.snapshots.open = false;
         self.set_status(format!("{} was profiled", self.profiler.name), cx);
         self.show_panel(Panel::Profiler, cx);
@@ -325,6 +352,7 @@ impl Workspace {
         let live = self.profiler.live.as_ref();
         let idle = live.is_none() && self.scan.is_some() && !self.busy();
         let any = self.profiler.any();
+        let limited = self.profiler.strip.chosen.is_some();
         let button = |id, label, tooltip, enabled: bool| {
             Button::new(id).ghost().small().label(label).tooltip(tooltip).disabled(!enabled)
         };
@@ -372,6 +400,19 @@ impl Workspace {
                     })),
             )
             .child(
+                button("profile-whole", "Whole Time", "List all again, not only the chosen stretch of time", limited)
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_time(None, cx))),
+            )
+            .child(line())
+            .child(
+                button("profile-save", "Save…", "Keep the result in a .nettrace file", any)
+                    .on_click(cx.listener(|this, _, w, cx| this.save_profile(&SaveProfile, w, cx))),
+            )
+            .child(
+                button("profile-open", "Open…", "Open a .nettrace file, also from dotnet-trace", live.is_none())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_profile(&OpenProfile, w, cx))),
+            )
+            .child(
                 button("profile-clear", "Clear", "Forget what was measured", any)
                     .on_click(cx.listener(|this, _, _, cx| this.clear_profile(cx))),
             )
@@ -401,7 +442,8 @@ impl Workspace {
         }
         if self.profiler.rows.is_empty() {
             let text = "All threads only waited. Waiting shows for what.";
-            return div().p_3().text_sm().text_color(quiet).child(text).into_any_element();
+            let text = div().p_3().text_sm().text_color(quiet).child(text);
+            return div().size_full().flex().flex_col().child(self.render_timeline(cx)).child(text).into_any_element();
         }
         let share = || div().flex_none().w(px(140.)).flex().items_center().gap(px(8.));
         let time = || div().flex_none().w(px(100.)).text_right();
@@ -520,6 +562,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .text_sm()
+            .child(self.render_timeline(cx))
             .child(title)
             .child(list.flex_1().min_h_0())
             .into_any_element()
@@ -527,7 +570,7 @@ impl Workspace {
 }
 
 /// Nanoseconds as milliseconds, with thousands apart.
-fn millis(time: u64) -> String {
+pub(super) fn millis(time: u64) -> String {
     let whole = ((time + 500_000) / 1_000_000).to_string();
     let mut text = String::new();
     for (at, digit) in whole.chars().enumerate() {

@@ -310,6 +310,7 @@ impl Workspace {
                             .menu_with_disabled("Run with profiler", Box::new(RunWithProfiler), !starts)
                             .menu("Profile process…", Box::new(ProfileProcess))
                             .menu("Take memory snapshot…", Box::new(TakeSnapshot))
+                            .menu("Open profile…", Box::new(OpenProfile))
                             .separator()
                             .menu("Attach to process…", Box::new(AttachToProcess))
                             .menu_with_disabled("Run all tests", Box::new(Test), !idle)

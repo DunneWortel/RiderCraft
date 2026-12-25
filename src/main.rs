@@ -32,6 +32,7 @@ mod packages;
 mod paint;
 mod panes;
 mod processes;
+mod timeline;
 mod plugins;
 mod profiler;
 mod publish;
