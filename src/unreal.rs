@@ -229,10 +229,12 @@ pub fn build(project: &Path, verb: Verb) -> Result<(Command, Vec<String>)> {
     Ok((command, [vec![said], args].concat()))
 }
 
-/// The editor that opens the project, which has to be built.
+/// The editor that opens the project, which has to be built. On Windows there
+/// is a second one, which is the same but writes its log to a terminal.
 pub fn program(project: &Path) -> Result<PathBuf> {
-    let engine = engine(project).with_context(|| no_engine(project))?;
-    Ok(editor(&engine))
+    let editor = editor(&engine(project).with_context(|| no_engine(project))?);
+    let talks = editor.with_file_name("UnrealEditor-Cmd.exe");
+    Ok(if cfg!(windows) && talks.is_file() { talks } else { editor })
 }
 
 /// A problem in a line of the build. One without a file of its own is shown
@@ -334,6 +336,10 @@ mod tests {
         assert_eq!(said[4], format!("-Project={}", project.display()));
         assert_eq!(said.last().unwrap(), "-Rebuild");
         assert_eq!(program(&project).unwrap(), editor(&folder.0));
+        if cfg!(windows) {
+            let talks = folder.write("Engine/Binaries/Win64/UnrealEditor-Cmd.exe", "");
+            assert_eq!(program(&project).unwrap(), talks);
+        }
     }
 
     #[test]
