@@ -169,6 +169,10 @@ that already runs. The Profiler panel shows it as a tree of calls, or as a list 
 methods first; double-click a method to go to its source. Time in which a thread only waits is left
 out until you ask for it with Waiting. Nothing has to be installed for it.
 
+**Take Memory Snapshot…**, or Memory in the same panel, lists what a running program has on its heap,
+by type, with what would go with those objects (Retained). Take another one later and it says what
+grew. Double-click a type for its objects, and to see what keeps one alive.
+
 ### Version control
 
 Version control is git, through the `git` command. The button with the branch in the title bar has

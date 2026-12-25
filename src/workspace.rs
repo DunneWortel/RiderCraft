@@ -98,6 +98,7 @@ mod stash;
 mod terminal;
 mod testing;
 mod heap;
+mod snapshots;
 mod hierarchy;
 mod history;
 mod market;
@@ -150,6 +151,7 @@ use packages::{Packages, ShowPackages};
 use page::Page;
 use plugins::Plugins;
 use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
+use snapshots::{Snapshots, TakeSnapshot};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
@@ -389,6 +391,7 @@ pub struct Workspace {
     tests: Tests,
     coverage: Coverage,
     profiler: Profiler,
+    snapshots: Snapshots,
     plugins: Plugins,
     debugger: Debugger,
     shells: Shells,
@@ -484,6 +487,7 @@ impl Workspace {
             tests: Tests::default(),
             coverage: Coverage::default(),
             profiler: Profiler::default(),
+            snapshots: Snapshots::new(window, cx),
             plugins: Plugins::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
@@ -2179,6 +2183,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_coverage))
             .on_action(cx.listener(Self::profile))
             .on_action(cx.listener(Self::profile_process))
+            .on_action(cx.listener(Self::take_snapshot))
             .on_action(cx.listener(|this, _: &StopProfiler, _, cx| this.stop_measuring(cx)))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))

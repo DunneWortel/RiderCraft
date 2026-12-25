@@ -20,8 +20,8 @@ pub const WAIT: &str = "DOTNET_DefaultDiagnosticPortSuspend";
 /// How long a program may take until it listens.
 const PATIENCE: Duration = Duration::from_secs(15);
 
-const SAMPLES: &str = "Microsoft-DotNETCore-SampleProfiler";
-const RUNTIME: &str = "Microsoft-Windows-DotNETRuntime";
+pub(crate) const SAMPLES: &str = "Microsoft-DotNETCore-SampleProfiler";
+pub(crate) const RUNTIME: &str = "Microsoft-Windows-DotNETRuntime";
 const RUNDOWN: &str = "Microsoft-Windows-DotNETRuntimeRundown";
 
 /// Which modules and methods there are.
@@ -43,6 +43,17 @@ impl Session {
     /// Starts to measure a process. `waits` says that it was started with
     /// [`WAIT`] and has to be let go.
     pub fn start(process: u32, waits: bool) -> Result<(Self, Stream)> {
+        Self::open(process, waits, true, &[(SAMPLES, 0, 5), (RUNTIME, NAMES, 4)])
+    }
+
+    /// Asks for the events of `providers`: their name, the kinds and the
+    /// level. `names` says whether those of all methods come at the end.
+    pub(crate) fn open(
+        process: u32,
+        waits: bool,
+        names: bool,
+        providers: &[(&str, u64, u32)],
+    ) -> Result<(Self, Stream)> {
         let deadline = Instant::now() + PATIENCE;
         let place = loop {
             match processes::endpoint(process) {
@@ -53,11 +64,11 @@ impl Session {
         };
         let mut body = Vec::new();
         body.extend(256u32.to_le_bytes());
-        // The format, and that the names of all methods come at the end.
+        // The format.
         body.extend(1u32.to_le_bytes());
-        body.push(1);
-        body.extend(2u32.to_le_bytes());
-        for (name, keywords, level) in [(SAMPLES, 0, 5u32), (RUNTIME, NAMES, 4)] {
+        body.push(names as u8);
+        body.extend((providers.len() as u32).to_le_bytes());
+        for &(name, keywords, level) in providers {
             body.extend(u64::to_le_bytes(keywords));
             body.extend(level.to_le_bytes());
             body.extend(text(name));
@@ -91,17 +102,17 @@ fn text(text: &str) -> Vec<u8> {
 }
 
 /// Reads a part of a block. Past the end there are zeros, and `short` is set.
-struct Bytes<'a> {
-    rest: &'a [u8],
-    short: bool,
+pub(crate) struct Bytes<'a> {
+    pub rest: &'a [u8],
+    pub short: bool,
 }
 
 impl<'a> Bytes<'a> {
-    fn new(rest: &'a [u8]) -> Self {
+    pub fn new(rest: &'a [u8]) -> Self {
         Self { rest, short: false }
     }
 
-    fn take(&mut self, count: usize) -> &'a [u8] {
+    pub fn take(&mut self, count: usize) -> &'a [u8] {
         match self.rest.split_at_checked(count) {
             Some((taken, rest)) => {
                 self.rest = rest;
@@ -114,7 +125,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    fn number(&mut self, size: usize) -> u64 {
+    pub fn number(&mut self, size: usize) -> u64 {
         self.take(size).iter().rev().fold(0, |number, byte| number << 8 | *byte as u64)
     }
 
@@ -131,7 +142,7 @@ impl<'a> Bytes<'a> {
         number
     }
 
-    fn text(&mut self) -> String {
+    pub fn text(&mut self) -> String {
         let mut units = Vec::new();
         loop {
             match self.number(2) as u16 {
@@ -211,8 +222,19 @@ struct Sample {
     managed: bool,
 }
 
+/// Is told each event: its provider, its number, how many bytes an address
+/// has, and what it says.
+type Hears<'a> = Box<dyn FnMut(&str, u32, usize, Bytes) + 'a>;
+
+/// Tells `hears` all events until the stream ends.
+pub(crate) fn listen<'a>(stream: impl Read, hears: impl FnMut(&str, u32, usize, Bytes) + 'a) -> Result<()> {
+    Reading { hears: Some(Box::new(hears)), ..Default::default() }.all(stream)
+}
+
 #[derive(Default)]
-struct Reading {
+struct Reading<'a> {
+    /// Gets the events in place of what follows.
+    hears: Option<Hears<'a>>,
     /// The provider and the number of each kind of event.
     kinds: HashMap<u32, (String, u32)>,
     /// The stacks that events can speak of now.
@@ -251,19 +273,8 @@ fn idles(methods: &[Method], stack: &[usize]) -> bool {
 impl Trace {
     /// Reads until the program has said all.
     pub fn read(stream: impl Read) -> Result<Self> {
-        let mut stream = Counted { stream, at: 0 };
-        ensure!(stream.bytes(8)? == b"Nettrace", "this is no trace");
-        let size = stream.number()? as usize;
-        ensure!(stream.bytes(size)? == b"!FastSerialization.1", "a trace of an unknown kind");
         let mut reading = Reading::default();
-        let ended = loop {
-            match reading.object(&mut stream) {
-                Ok(true) => {}
-                Ok(false) => break Ok(()),
-                Err(error) => break Err(error),
-            }
-        };
-        match ended {
+        match reading.all(stream) {
             // A program that was killed leaves what it had sent.
             Err(error) if reading.samples.is_empty() => Err(error),
             _ => Ok(reading.finish()),
@@ -291,7 +302,16 @@ impl<R: Read> Counted<R> {
     }
 }
 
-impl Reading {
+impl Reading<'_> {
+    fn all(&mut self, stream: impl Read) -> Result<()> {
+        let mut stream = Counted { stream, at: 0 };
+        ensure!(stream.bytes(8)? == b"Nettrace", "this is no trace");
+        let size = stream.number()? as usize;
+        ensure!(stream.bytes(size)? == b"!FastSerialization.1", "a trace of an unknown kind");
+        while self.object(&mut stream)? {}
+        Ok(())
+    }
+
     /// Reads the next object. There is none after the last.
     fn object(&mut self, stream: &mut Counted<impl Read>) -> Result<bool> {
         const BEGIN: u8 = 5;
@@ -381,6 +401,9 @@ impl Reading {
 
     fn event(&mut self, header: &Header, mut body: Bytes) {
         let Some((provider, number)) = self.kinds.get(&header.kind) else { return };
+        if let Some(hears) = &mut self.hears {
+            return hears(provider, *number, if self.wide { 8 } else { 4 }, body);
+        }
         match (&**provider, number) {
             (SAMPLES, 0) => {
                 if let Some(stack) = self.recent.get(&header.stack) {

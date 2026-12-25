@@ -190,6 +190,7 @@ fn commands() -> Vec<Command> {
         row(Anywhere, RunWithProfiler, &[]),
         row(Anywhere, ProfileProcess, &[]),
         row(Anywhere, StopProfiler, &[]),
+        row(Anywhere, TakeSnapshot, &[]),
         row(Anywhere, Stop, &["shift-f5"]),
         row(Anywhere, EditConfigurations, &[]),
         row(Anywhere, AttachToProcess, &["secondary-alt-p"]),

@@ -36,6 +36,7 @@ mod languages;
 mod packages;
 mod plugins;
 mod profiler;
+mod snapshots;
 mod publish;
 mod refactor;
 mod search;

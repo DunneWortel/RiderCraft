@@ -40,6 +40,7 @@ mod recent;
 mod scratches;
 mod search;
 mod settings;
+mod snapshot;
 mod snippets;
 mod solution;
 mod sources;

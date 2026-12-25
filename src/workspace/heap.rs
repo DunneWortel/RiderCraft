@@ -129,7 +129,7 @@ fn compare(before: Option<&[Class]>, now: &[Class]) -> Vec<Counted> {
 }
 
 /// `1,234,567`
-fn grouped(number: u64) -> String {
+pub(super) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -141,7 +141,7 @@ fn grouped(number: u64) -> String {
     text
 }
 
-fn difference(diff: i64) -> String {
+pub(super) fn difference(diff: i64) -> String {
     let sign = match diff {
         0 => "",
         1.. => "+",
@@ -150,7 +150,7 @@ fn difference(diff: i64) -> String {
     format!("{sign}{}", grouped(diff.unsigned_abs()))
 }
 
-fn number() -> Div {
+pub(super) fn number() -> Div {
     div().flex_none().w(px(110.)).flex().justify_end()
 }
 

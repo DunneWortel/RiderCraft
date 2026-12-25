@@ -195,6 +195,7 @@ impl Workspace {
             this.update(cx, |this, cx| this.measured(found, cx)).ok();
         });
         self.set_status(format!("Profiling {name}"), cx);
+        self.snapshots.open = false;
         self.profiler.live = Some(Live { name, session: None, ending: false, ends: false, _work });
         cx.notify();
     }
@@ -223,6 +224,7 @@ impl Workspace {
         let (waiting, flat) = (self.profiler.waiting, self.profiler.flat);
         self.profiler = Profiler { trace, name, waiting, flat, live: self.profiler.live.take(), ..Default::default() };
         self.profiler.add_up();
+        self.snapshots.open = false;
         self.set_status(format!("{} was profiled", self.profiler.name), cx);
         self.show_panel(Panel::Profiler, cx);
     }
@@ -260,12 +262,13 @@ impl Workspace {
 
     pub(super) fn clear_profile(&mut self, cx: &mut Context<Self>) {
         self.profiler = Profiler { live: self.profiler.live.take(), ..Default::default() };
+        self.snapshots.clear();
         cx.notify();
     }
 
     /// Whether there is something for the panel to show.
     pub(super) fn has_profile(&self) -> bool {
-        self.profiler.any() || self.profiler.live.is_some()
+        self.profiler.any() || self.profiler.live.is_some() || self.snapshots.any()
     }
 
     /// Opens the source of a method.
@@ -287,7 +290,38 @@ impl Workspace {
         .detach();
     }
 
+    /// What is measured, and the buttons for that.
     pub(super) fn render_profiler_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let memory = self.snapshots.open;
+        let side = |id, label, tooltip, to: bool| {
+            Button::new(id).ghost().small().label(label).tooltip(tooltip).selected(memory == to).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.snapshots.open = to;
+                    cx.notify();
+                },
+            ))
+        };
+        let (time, heap) = (
+            side("profile-time", "Time", "Where a program spends its time", false),
+            side("profile-memory", "Memory", "What a program has on its heap", true),
+        );
+        let bar = match memory {
+            true => self.render_snapshot_bar(cx).into_any_element(),
+            false => self.render_time_bar(cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .child(time)
+            .child(heap)
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(look::EDGE.rgb()))
+            .child(bar)
+    }
+
+    fn render_time_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let live = self.profiler.live.as_ref();
         let idle = live.is_none() && self.scan.is_some() && !self.busy();
         let any = self.profiler.any();
@@ -308,8 +342,6 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_1()
-            .px_2()
-            .pb_1()
             .child(
                 button("profile-run", "Profile", "Run the program and measure where it spends its time", idle)
                     .on_click(cx.listener(|this, _, w, cx| this.profile(&RunWithProfiler, w, cx))),
@@ -349,6 +381,9 @@ impl Workspace {
     }
 
     pub(super) fn render_profiler(&self, cx: &Context<Self>) -> AnyElement {
+        if self.snapshots.open {
+            return self.render_snapshots(cx);
+        }
         let quiet = cx.theme().muted_foreground;
         if let Some(live) = &self.profiler.live {
             let text = match live.ending {
