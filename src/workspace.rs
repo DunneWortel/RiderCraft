@@ -42,7 +42,8 @@ use crate::{
     git,
     icons,
     look,
-    lsp::{self, Client},
+    lsp::{self, Client, Language},
+    markup::{self, Markup},
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
@@ -51,7 +52,10 @@ use crate::{
     solution::{self, Needs, Node, Project, Scan},
 };
 
+mod analysis;
 mod attach;
+mod cleanup;
+mod blame;
 mod breakpoints;
 mod changes;
 mod code;
@@ -61,12 +65,16 @@ mod configurations;
 mod coverage;
 mod debug;
 mod disk;
+mod editing;
 mod files;
 mod find;
 mod frame;
 mod graph;
 mod hint;
+mod refactor;
+mod rest;
 mod keymap;
+mod lists;
 mod packages;
 mod page;
 mod plugins;
@@ -74,6 +82,7 @@ mod preferences;
 mod profiler;
 mod snippets;
 mod split;
+mod stash;
 mod terminal;
 mod testing;
 mod heap;
@@ -85,7 +94,10 @@ mod views;
 #[cfg(test)]
 mod tests;
 
+use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
+use cleanup::CleanUp;
+use blame::Annotate;
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
@@ -97,6 +109,10 @@ use find::{
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
 use disk::Disk;
+use editing::{
+    CommentBlock, CommentLines, DuplicateLines, ExtendSelection, MoveLinesDown, MoveLinesUp, SelectAllOccurrences,
+    SelectNextOccurrence, ShrinkSelection,
+};
 use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
@@ -110,8 +126,9 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
+use stash::{StashChanges, Stashes, Unstash};
 use terminal::{How, Running, Shells, ShowTerminal};
-use testing::{TestRun, Tests};
+use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
 use vcs::Vcs;
 use views::View;
 
@@ -132,8 +149,10 @@ struct Document {
     pane: usize,
     /// Whether its last change came from the file's other tab.
     echo: bool,
-    /// The language server's side of a C# file.
+    /// The language server's side of a file that has one.
     buffer: Option<Rc<Buffer>>,
+    /// What there is to say about markup without a server.
+    markup: Option<Rc<Markup>>,
     page: Rc<Page>,
     /// Colors the lines of breakpoints, in files that can have them.
     stops: Option<page::Stops>,
@@ -141,6 +160,8 @@ struct Document {
     base: Option<Arc<str>>,
     hunks: Rc<Vec<git::Hunk>>,
     _hunks: gpui_kit::Task<()>,
+    _blame: gpui_kit::Task<()>,
+    _tests: gpui_kit::Task<()>,
     _check: gpui_kit::Task<()>,
     _events: Vec<Subscription>,
 }
@@ -227,7 +248,7 @@ enum Left {
     Commit,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Task {
     Build,
     /// The build that comes before debugging, or running.
@@ -268,9 +289,13 @@ pub struct Workspace {
     documents: Vec<Document>,
     /// The tab in front. The one of `compare` comes after the documents.
     active: usize,
+    selecting: editing::Selecting,
     compare: Option<Compare>,
     vcs: Vcs,
     committing: Committing,
+    stashes: Stashes,
+    /// The commit whose menu is open beside the code.
+    asked: Option<Arc<git::Blame>>,
     log: Log,
     packages: Packages,
     peek: Option<Peek>,
@@ -284,10 +309,11 @@ pub struct Workspace {
     recent: Recent,
     /// The places of a live template that are still to be filled in.
     filling: Option<(Entity<EditorState>, Filling)>,
-    /// What the panel lists: `checked`, then `built` for the other files.
+    /// What the panel lists, of all that `list_problems` puts together.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
     checked: BTreeMap<PathBuf, Vec<Problem>>,
+    analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
     find: Find,
@@ -301,6 +327,7 @@ pub struct Workspace {
     /// What a program that is about to run waits for.
     starting: Option<gpui_kit::Task<()>>,
     hint: Option<Hint>,
+    rest: rest::Rest,
     job: Option<(Task, Job)>,
     notices: Notices,
     /// The settings, while they are open.
@@ -313,6 +340,12 @@ pub struct Workspace {
     server: Option<Client>,
     server_status: SharedString,
     _server: gpui_kit::Task<()>,
+    /// The same for F#, in solutions that have some.
+    fsharp: Option<Client>,
+    fsharp_status: SharedString,
+    _fsharp: gpui_kit::Task<()>,
+    /// What XAML can use, by project.
+    names: HashMap<PathBuf, Arc<markup::Names>>,
     _refresh: gpui_kit::Task<()>,
     /// The last question about usages, a rename or formatting.
     _code: gpui_kit::Task<()>,
@@ -342,9 +375,12 @@ impl Workspace {
             disk: Disk::new(cx),
             documents: Vec::new(),
             active: 0,
+            selecting: Default::default(),
             compare: None,
             vcs: Vcs::new(window, cx),
             committing: Committing::new(window, cx),
+            stashes: Stashes::default(),
+            asked: None,
             log: Log::new(window, cx),
             packages: Packages::new(window, cx),
             peek: None,
@@ -359,6 +395,7 @@ impl Workspace {
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
+            analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
             find: Find::new(window, cx),
@@ -371,6 +408,7 @@ impl Workspace {
             running: None,
             starting: None,
             hint: None,
+            rest: Default::default(),
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
@@ -381,6 +419,10 @@ impl Workspace {
             server: None,
             server_status: SharedString::default(),
             _server: gpui_kit::Task::ready(()),
+            fsharp: None,
+            fsharp_status: SharedString::default(),
+            _fsharp: gpui_kit::Task::ready(()),
+            names: HashMap::new(),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
             _appearance: cx.observe_window_appearance(window, |this, window, cx| this.repaint(window, cx)),
@@ -417,7 +459,8 @@ impl Workspace {
                     this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
-                    this.start_server(scan.solution.path.clone(), cx);
+                    this.names.clear();
+                    this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
@@ -449,6 +492,8 @@ impl Workspace {
             self.show_git(folder, cx);
         }
         self.scan = Some(scan);
+        self.list_tests(cx);
+        self.look_over(cx);
         cx.notify();
     }
 
@@ -481,6 +526,7 @@ impl Workspace {
                         this.reload(index, bytes, window, cx);
                     }
                 }
+                this.list_tests(cx);
                 let (Some(scan), Some(old)) = (scan, &this.scan) else { return };
                 // Another solution may have been opened since.
                 if scan == *old || scan.solution.path != old.solution.path {
@@ -489,7 +535,7 @@ impl Workspace {
                 let needs = scan.needs != old.needs;
                 this.configurations.follow(&scan);
                 if scan.solution != old.solution {
-                    this.start_server(scan.solution.path.clone(), cx);
+                    this.start_servers(&scan, cx);
                 }
                 this.show(scan, cx);
                 if needs && !this.packages.working {
@@ -524,8 +570,8 @@ impl Workspace {
         let Some(scan) = &self.scan else {
             return self.set_status("Open a solution first", cx);
         };
-        let client = self.server.clone();
-        let search = cx.new(|cx| Search::new(scan, client, window, cx));
+        let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
+        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -566,73 +612,128 @@ impl Workspace {
         });
     }
 
-    // C# language server
+    // Language servers
 
-    /// Starts the server for a solution, in place of the one before it.
-    fn start_server(&mut self, target: PathBuf, cx: &mut Context<Self>) {
-        self.server = None;
+    /// The running server for a file's language.
+    fn server_for(&self, path: &Path) -> Option<&Client> {
+        match Language::of(path)?.0 {
+            Language::CSharp => self.server.as_ref(),
+            Language::FSharp => self.fsharp.as_ref(),
+        }
+    }
+
+    fn set_server(&mut self, language: Language, client: Option<Client>) {
+        match language {
+            Language::CSharp => self.server = client,
+            Language::FSharp => self.fsharp = client,
+        }
+    }
+
+    fn set_server_status(&mut self, language: Language, status: String, cx: &mut Context<Self>) {
+        match language {
+            Language::CSharp => self.server_status = status.into(),
+            Language::FSharp => self.fsharp_status = status.into(),
+        }
+        cx.notify();
+    }
+
+    /// Starts the servers for a solution, in place of those before them.
+    fn start_servers(&mut self, scan: &Scan, cx: &mut Context<Self>) {
+        (self.server, self.fsharp) = (None, None);
+        (self._server, self._fsharp) = (gpui_kit::Task::ready(()), gpui_kit::Task::ready(()));
+        self.fsharp_status = SharedString::default();
         self.checked.clear();
-        self.list_problems();
+        self.forget_analysis();
         for document in &mut self.documents {
             document.buffer = None;
         }
-        // Tests run without the server's process and its timing.
+        // Tests run without the servers' processes and their timing.
         if cfg!(test) {
             return;
         }
-        self._server = cx.spawn(async move |this, cx| {
+        let target = &scan.solution.path;
+        self._server = self.start_server(Language::CSharp, target.clone(), Vec::new(), cx);
+        let projects = scan.solution.projects.iter().map(|project| project.path.clone());
+        let projects: Vec<_> = projects.filter(|path| path.extension().is_some_and(|e| e == "fsproj")).collect();
+        if !projects.is_empty() {
+            self._fsharp = self.start_server(Language::FSharp, target.clone(), projects, cx);
+        }
+    }
+
+    fn start_server(
+        &self,
+        language: Language,
+        target: PathBuf,
+        projects: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<()> {
+        let name = language.name();
+        cx.spawn(async move |this, cx| {
             let say = |text: String, cx: &mut AsyncApp| {
-                this.update(cx, |this, cx| {
-                    this.server_status = text.into();
-                    cx.notify();
-                })
-                .ok();
+                this.update(cx, |this, cx| this.set_server_status(language, text, cx)).ok();
             };
-            let mut server = cx.background_spawn(async { lsp::installed() }).await;
+            let mut server = cx.background_spawn(async move { language.installed() }).await;
             if server.is_none() {
-                say("Downloading C# support (once, about 280 MB)…".into(), cx);
-                match cx.background_spawn(async { lsp::install() }).await {
+                say(format!("Downloading {name} support (once, {})…", language.size()), cx);
+                match cx.background_spawn(async move { language.install() }).await {
                     Ok(installed) => server = Some(installed),
-                    Err(error) => return say(format!("No C# support: {error:#}"), cx),
+                    Err(error) => return say(format!("No {name} support: {error:#}"), cx),
                 }
             }
             let Some(server) = server else { return };
-            say("C#: loading projects…".into(), cx);
-            let started = cx.background_spawn(async move { Client::start(&server, &target).await });
+            say(format!("{name}: loading projects…"), cx);
+            let started = cx.background_spawn(async move { Client::start(language, &server, &target, &projects).await });
             match started.await {
                 Ok((client, events)) => {
                     this.update(cx, |this, cx| {
-                        this.server = Some(client);
+                        this.set_server(language, Some(client));
                         for index in 0..this.documents.len() {
                             this.connect(index, cx);
                         }
                     })
                     .ok();
-                    Self::listen(this, events, cx).await;
+                    Self::listen(this, language, events, cx).await;
                 }
-                Err(error) => say(format!("No C# support: {error:#}"), cx),
+                Err(error) => say(format!("No {name} support: {error:#}"), cx),
             }
-        });
+        })
     }
 
     async fn listen(
         this: WeakEntity<Self>,
+        language: Language,
         mut events: UnboundedReceiver<lsp::Event>,
         cx: &mut AsyncApp,
     ) {
+        let name = language.name();
         while let Some(event) = events.next().await {
             let updated = this.update(cx, |this, cx| {
                 match event {
-                    lsp::Event::Loaded => this.server_status = "C#: ready".into(),
+                    lsp::Event::Checked(path) => {
+                        for index in this.all_at(&path) {
+                            this.check(index, CHECK_DELAY, cx);
+                        }
+                        return;
+                    }
+                    lsp::Event::Loaded => {
+                        this.set_server_status(language, format!("{name}: ready"), cx);
+                        if language == Language::CSharp {
+                            this.analyse(cx);
+                        }
+                    }
                     lsp::Event::Refresh => {}
                     lsp::Event::Exited => {
-                        this.server = None;
-                        this.server_status = "C# support stopped; open the solution again to restart it".into();
-                        let notice = Notice::new(Group::Server, Level::Error, "C# support stopped");
+                        this.set_server(language, None);
+                        let status = format!("{name} support stopped; open the solution again to restart it");
+                        this.set_server_status(language, status, cx);
+                        let notice = Notice::new(Group::Server, Level::Error, format!("{name} support stopped"));
                         this.notify(notice.text("Open the solution again to restart it."), cx);
                     }
                 }
                 for index in 0..this.documents.len() {
+                    if Language::of(&this.documents[index].path).is_none_or(|(of, _)| of != language) {
+                        continue;
+                    }
                     if this.documents[index].buffer.is_some() {
                         // Has the editor ask for its colors again.
                         this.documents[index].editor.update(cx, |editor, cx| editor.refresh(cx));
@@ -647,19 +748,17 @@ impl Workspace {
         }
     }
 
-    /// Hands an open C# file to the server.
+    /// Hands an open file to the server for its language.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(path) = self.documents.get(index).map(|document| document.path.clone()) else { return };
         let shared = self.all_at(&path).into_iter().find_map(|other| self.documents[other].buffer.clone());
-        let (Some(client), Some(document)) = (&self.server, self.documents.get_mut(index)) else {
-            return;
-        };
-        if document::language(&document.path) != "csharp" {
-            return;
+        if let Some(markup) = &self.documents[index].markup {
+            markup.client.replace(self.server.clone());
         }
+        let Some(client) = self.server_for(&path).cloned() else { return };
+        let Some(document) = self.documents.get_mut(index) else { return };
         let Ok(uri) = lsp::uri(&document.path) else { return };
         let this = cx.entity().downgrade();
-        let client = client.clone();
         // The file's other tab may have told the server about it.
         let shared = shared.filter(|_| document.buffer.is_none());
         document.buffer = Some(document.editor.update(cx, |editor, cx| {
@@ -685,19 +784,80 @@ impl Workspace {
         }
     }
 
+    /// Reads what XAML can use in the project that a file is in. What was
+    /// read before serves until then.
+    fn read_names(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let projects = self.scan.iter().flat_map(|scan| &scan.solution.projects);
+        let project = projects.filter(|project| path.starts_with(project.dir()));
+        let Some(project) = project.max_by_key(|project| project.dir().as_os_str().len()) else { return };
+        let project = project.path.clone();
+        let read = cx.background_spawn({
+            let project = project.clone();
+            async move { markup::Names::read(&project) }
+        });
+        cx.spawn(async move |this, cx| {
+            let names = read.await;
+            if names.is_empty() {
+                return;
+            }
+            this.update(cx, |this, _| {
+                this.names.insert(project, Arc::new(names));
+                this.share_names();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn share_names(&self) {
+        for document in &self.documents {
+            let Some(markup) = &document.markup else { continue };
+            let of = self.names.iter().filter(|(project, _)| {
+                project.parent().is_some_and(|folder| document.path.starts_with(folder))
+            });
+            if let Some((_, names)) = of.max_by_key(|(project, _)| project.as_os_str().len()) {
+                markup.names.replace(names.clone());
+            }
+        }
+    }
+
     /// Asks what is wrong with a file, unless it changes again before `delay`.
     fn check(&mut self, index: usize, delay: Duration, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get_mut(index) else { return };
-        let Some(buffer) = document.buffer.clone() else { return };
+        let buffer = document.buffer.clone();
+        let markup = document.markup.as_ref().is_some_and(|markup| markup.kind() != markup::Kind::Html);
+        if buffer.is_none() && !markup {
+            return;
+        }
         let (editor, path) = (document.editor.clone(), document.path.clone());
         let page = document.page.clone();
+        let own = analysis::is_csharp(&path) && !document.generated();
         document._check = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let text = editor.read_with(cx, |editor, _| editor.text().clone());
-            let found = match buffer.diagnostics(&text).await {
+            let own = own.then(|| {
+                let about = this.read_with(cx, |this, cx| (Settings::of(cx).inspections.clone(), this.unused_in(&path)));
+                let (path, text) = (path.clone(), text.clone());
+                cx.background_spawn(async move {
+                    let Ok((strengths, unused)) = about else { return Vec::new() };
+                    let found = analysis::inspect(&path, &text.to_string(), &strengths, unused);
+                    found.iter().map(|one| one.diagnostic(&text)).collect()
+                })
+            });
+            let found = match &buffer {
+                Some(buffer) => buffer.diagnostics(&text).await,
+                None => Ok(markup::problem(&text.to_string()).into_iter().map(|(at, message)| lsp_types::Diagnostic {
+                    severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                    ..lsp_types::Diagnostic::new_simple(lsp_types::Range::new(at, at), message)
+                }).collect()),
+            };
+            let mut found = match found {
                 Ok(found) => found,
                 Err(error) => return log::warn!("checking {}: {error:#}", path.display()),
             };
+            if let Some(own) = own {
+                found.extend(own.await);
+            }
             this.update(cx, |this, cx| {
                 let problems = found.iter().filter_map(|d| Problem::from_diagnostic(&path, d)).collect();
                 this.checked.insert(path, problems);
@@ -712,6 +872,7 @@ impl Workspace {
                 cx.notify();
             })
             .ok();
+            let Some(buffer) = buffer else { return };
             let locals = buffer.locals(&text).await;
             // This takes longer, so it comes after what is wrong.
             match page::count(&buffer, &text).await {
@@ -738,10 +899,6 @@ impl Workspace {
         });
     }
 
-    fn list_problems(&mut self) {
-        let elsewhere = self.built.iter().filter(|p| !self.checked.contains_key(&p.path));
-        self.problems = Rc::new(self.checked.values().flatten().chain(elsewhere).cloned().collect());
-    }
 
     // Documents
 
@@ -834,6 +991,8 @@ impl Workspace {
                     cx.notify();
                     this.check(index, CHECK_DELAY, cx);
                     this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.read_blame(index, blame::DELAY, cx);
+                    this.find_tests(index, testing::FIND_DELAY, cx);
                     this.peek = None;
                 }
                 _ => {}
@@ -841,7 +1000,11 @@ impl Workspace {
         });
         let mut events = vec![changes, typed, moved];
         let page = Rc::<Page>::default();
-        let marked = self.open_at(path).map(|index| self.documents[index].page.covered());
+        let marked = self.open_at(path).map(|index| {
+            let other = &self.documents[index].page;
+            page.blame.replace(other.blame.borrow().clone());
+            other.covered()
+        });
         let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
             events.push(edits);
             editor.update(cx, page::stops)
@@ -855,6 +1018,19 @@ impl Workspace {
             this.fill(&editor, event, cx);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
+        events.push(cx.subscribe_in(&editor, window, |this, editor, event: &InputEditsEvent, window, cx| {
+            this.end_tag(editor, event, window, cx);
+        }));
+        let markup = match Language::of(path) {
+            Some(_) => None,
+            None => markup::Kind::of(path).map(|kind| Markup::new(kind, path.to_path_buf())),
+        };
+        if let Some(markup) = &markup {
+            editor.update(cx, |editor, _| markup.attach(editor));
+            if markup.kind() == markup::Kind::Xaml {
+                self.read_names(path, cx);
+            }
+        }
         // The compared change comes after the documents.
         let comparing = self.comparing();
         self.documents.push(Document {
@@ -866,11 +1042,14 @@ impl Workspace {
             pane,
             echo: false,
             buffer: None,
+            markup,
             page,
             stops,
             base: None,
             hunks: Rc::default(),
             _hunks: gpui_kit::Task::ready(()),
+            _blame: gpui_kit::Task::ready(()),
+            _tests: gpui_kit::Task::ready(()),
             _check: gpui_kit::Task::ready(()),
             _events: events,
         });
@@ -881,8 +1060,13 @@ impl Workspace {
             None => self.mark_coverage(index),
         }
         self.connect(index, cx);
+        if self.documents[index].buffer.is_none() {
+            self.check(index, Duration::ZERO, cx);
+        }
+        self.share_names();
         self.show_stops(&self.documents[index], cx);
         self.read_bases(cx);
+        self.find_tests(index, Duration::ZERO, cx);
         Ok(index)
     }
 
@@ -932,6 +1116,8 @@ impl Workspace {
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
+        self.read_blame(index, Duration::ZERO, cx);
+        self.find_tests(index, Duration::ZERO, cx);
         self.mark_coverage(index);
         let document = &self.documents[index];
         if let Some(buffer) = &document.buffer {
@@ -980,6 +1166,7 @@ impl Workspace {
         let saved = document.save(cx)?;
         if saved {
             self.saved_at(index, cx);
+            self.look_over(cx);
             if of_solution {
                 self.refresh(window, cx);
             } else {
@@ -1369,11 +1556,11 @@ impl Workspace {
                 None => format!("{} was ended by a signal", task.label()),
             };
             if task.label() == Task::Build.label() {
-                let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
             }
-            if Settings::of(cx).show_problems && self.problems.iter().any(|p| p.severity == Severity::Error) {
+            if Settings::of(cx).show_problems && self.built.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
             // Tests that did not come to run leave nothing.
@@ -1397,7 +1584,7 @@ impl Workspace {
                 }
                 None => {
                     if code != Some(0) && !self.stopped {
-                        let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                        let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
                         let notice = match errors {
                             0 => notice.action("Show Output", |this, _, cx| this.show_panel(Panel::Output, cx)),
@@ -1606,10 +1793,7 @@ impl Workspace {
                         .map(|i| {
                             let problem = problems[i].clone();
                             let this = this.clone();
-                            let icon = match problem.severity {
-                                Severity::Error => icons::ERROR,
-                                Severity::Warning => icons::WARNING,
-                            };
+                            let icon = analysis::icon(problem.severity);
                             let file = problem.path.file_name().unwrap_or_default().to_string_lossy();
                             let place = format!("{file}:{}", problem.line);
                             div()
@@ -1626,10 +1810,7 @@ impl Workspace {
                                 .child(format!("{}  {}", problem.code, problem.message))
                                 .child(div().text_color(cx.theme().muted_foreground).child(place))
                                 .on_click(move |_, window, cx| {
-                                    let at = Position::new(
-                                        problem.line.saturating_sub(1),
-                                        problem.column.saturating_sub(1),
-                                    );
+                                    let at = analysis::place(&problem);
                                     this.update(cx, |this, cx| {
                                         this.open_file(&problem.path, Some(at), window, cx)
                                     })
@@ -1660,10 +1841,7 @@ impl Workspace {
                     .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
-                    .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
-                        let count = self.problems.len().to_string();
-                        row.child(div().text_sm().text_color(cx.theme().muted_foreground).child(count))
-                    })
+                    .when(shown == Panel::Problems, |row| row.child(self.render_kinds(cx)))
                     .child(div().flex_1())
                     .child(
                         frame::tool("hide-panel", icons::HIDE, 24., "Hide", true)
@@ -1725,6 +1903,9 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_plugin_command))
+            .on_action(cx.listener(Self::clean_up))
+            .on_action(cx.listener(Self::next_error))
+            .on_action(cx.listener(Self::previous_error))
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::new_solution))
             .on_action(cx.listener(Self::open_chosen))
@@ -1744,6 +1925,19 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::format_file))
+            .on_action(cx.listener(Self::run_these))
+            .on_action(cx.listener(Self::run_tests_here))
+            .on_action(cx.listener(Self::debug_tests_here))
+            .on_action(cx.listener(Self::cover_tests_here))
+            .on_action(cx.listener(Self::comment_lines))
+            .on_action(cx.listener(Self::comment_block))
+            .on_action(cx.listener(Self::duplicate_lines))
+            .on_action(cx.listener(Self::move_lines_up))
+            .on_action(cx.listener(Self::move_lines_down))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_every))
+            .on_action(cx.listener(Self::extend_selection))
+            .on_action(cx.listener(Self::shrink_selection))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::close_tab))
@@ -1788,6 +1982,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
+            .on_action(cx.listener(Self::stash_changes))
+            .on_action(cx.listener(Self::show_stashes))
+            .on_action(cx.listener(Self::annotate))
             .on_action(cx.listener(Self::show_log))
             .on_action(cx.listener(Self::show_packages))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))

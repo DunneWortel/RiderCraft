@@ -278,3 +278,145 @@ fn without_a_repository_one_can_be_made(cx: &mut TestAppContext) {
     this.read_with(cx, |this, _| assert!(this.vcs.repo.is_some()));
     assert!(kinds(&this, &sample, cx).iter().all(|(_, kind)| *kind == Kind::Unversioned));
 }
+
+fn change_of(this: &Entity<Workspace>, path: &std::path::Path, cx: &VisualTestContext) -> Change {
+    this.read_with(cx, |this, _| this.vcs.state.changes.iter().find(|change| change.path == path).cloned().unwrap())
+}
+
+#[gpui_kit::test]
+fn changes_are_kept_in_lists(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    git::tests::start(&sample.0);
+    let (program, user) = (sample.path("App/Program.cs"), sample.path("App/Models/User.cs"));
+    sample.write("App/Program.cs", "one\n");
+    let (this, cx) = sample.open(cx);
+    this.update_in(cx, |this, window, cx| this.new_list(Vec::new(), window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("Later");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    this.update(cx, |this, cx| {
+        assert_eq!(this.committing.lists.names(), ["Changes", "Later"]);
+        this.change_lists(|lists| lists.active = "Later".into(), cx);
+    });
+    sample.write("App/Models/User.cs", "class Person;\n");
+    switch_away_and_back(cx);
+    let lists = |cx: &VisualTestContext| {
+        this.read_with(cx, |this, _| [this.committing.lists.of(&program), this.committing.lists.of(&user)])
+    };
+    assert_eq!(lists(cx), [0, 1]);
+
+    // Only the active list is chosen for the next commit.
+    this.update_in(cx, |this, window, cx| this.show_commit(&crate::workspace::ShowCommit, window, cx));
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| assert_eq!(this.committing.chosen, [user.clone()].into()));
+    this.update(cx, |this, cx| this.move_to_list(vec![program.clone()], "Later".into(), cx));
+    assert_eq!(lists(cx), [1, 1]);
+    this.update(cx, |this, cx| this.delete_list("Later".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(lists(cx), [0, 0]);
+}
+
+#[gpui_kit::test]
+fn changes_are_stashed_and_brought_back(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    git::tests::start(&sample.0);
+    sample.write("App/Program.cs", "changed\n");
+    sample.write("App/New.cs", "class New;\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let only = change_of(&this, &sample.path("App/Program.cs"), cx);
+    this.update_in(cx, |this, window, cx| this.stash(Some(vec![only]), window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("For later");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(text(&this, cx), "one\ntwo\nthree\n");
+    assert_eq!(kinds(&this, &sample, cx), [("App/New.cs".to_string(), Kind::Unversioned)]);
+
+    // Its files can be looked at.
+    this.update_in(cx, |this, window, cx| this.show_stashes(&crate::workspace::Unstash, window, cx));
+    cx.run_until_parked();
+    let stash = this.read_with(cx, |this, _| {
+        let (_, files) = this.stashes.open.as_ref().unwrap();
+        assert_eq!(files.len(), 1);
+        this.stashes.list[0].clone()
+    });
+    assert_eq!(stash.subject, "On main: For later");
+    this.update_in(cx, |this, window, cx| this.unstash(stash, true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(text(&this, cx), "changed\n");
+    this.read_with(cx, |this, _| assert!(this.stashes.list.is_empty() && this.stashes.open.is_none()));
+}
+
+#[gpui_kit::test]
+fn conflicts_are_resolved_one_by_one(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let repo = git::tests::start(&sample.0);
+    let path = sample.path("App/Program.cs");
+    let long = |first: &str, last: &str| format!("{first}\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n{last}\r\n");
+    let commit = |text: String| {
+        sample.write("App/Program.cs", &text);
+        repo.commit(&repo.state().unwrap().changes, "Change", false).unwrap();
+    };
+    commit(long("one", "nine"));
+    repo.new_branch("other", "HEAD", true).unwrap();
+    commit(long("other one", "other nine"));
+    let main = repo.branches().unwrap().into_iter().find(|branch| branch.name == "main").unwrap();
+    repo.check_out(&main).unwrap();
+    commit(long("main one", "main nine"));
+    repo.merge("other").unwrap_err();
+
+    let (this, cx) = sample.open(cx);
+    let change = change_of(&this, &path, cx);
+    assert_eq!(change.kind, Kind::Conflict);
+    this.update_in(cx, |this, window, cx| this.show_change(Source::Merge(change), window, cx));
+    cx.run_until_parked();
+    let state = this.read_with(cx, |this, _| this.compare.as_ref().unwrap().state.clone());
+    let choose = |at: usize, how, cx: &mut VisualTestContext| {
+        state.update(cx, |state, cx| state.resolve_conflict("Program.cs", at, Some(how), cx));
+        this.update_in(cx, |this, window, cx| this.apply_merge(window, cx));
+        cx.run_until_parked();
+    };
+    use gpui_kit::component::diff::DiffConflictResolution::{Current, Incoming};
+    choose(0, Current, cx);
+    assert!(sample.read("App/Program.cs").contains("<<<<<<<"));
+    choose(1, Incoming, cx);
+    assert_eq!(sample.read("App/Program.cs"), long("main one", "other nine"));
+    assert_eq!(kinds(&this, &sample, cx), [("App/Program.cs".to_string(), Kind::Modified)]);
+    this.read_with(cx, |this, _| assert!(this.compare.is_none()));
+}
+
+#[gpui_kit::test]
+fn lines_say_who_changed_them(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let repo = git::tests::start(&sample.0);
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let said = |cx: &VisualTestContext| {
+        this.read_with(cx, |this, _| {
+            let blame = this.documents[0].page.blame.borrow();
+            let rows = blame.as_ref()?.iter().map(|(row, line)| (*row, !line.is_new())).collect::<Vec<_>>();
+            Some(rows)
+        })
+    };
+    let annotate = |cx: &mut VisualTestContext| {
+        this.update_in(cx, |this, window, cx| this.annotate(&crate::workspace::Annotate, window, cx));
+        cx.run_until_parked();
+    };
+    assert_eq!(said(cx), None);
+    annotate(cx);
+    // What is after the last line end is no line to git.
+    assert_eq!(said(cx).unwrap(), [(0, true), (1, true), (2, true)]);
+    cx.simulate_input("zero\n");
+    assert_eq!(said(cx).unwrap(), [(0, true), (2, true), (3, true)]);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(said(cx).unwrap(), [(0, false), (1, true), (2, true), (3, true)]);
+    let id = repo.log(None, 1).unwrap()[0].id.clone();
+    this.update_in(cx, |this, window, cx| this.show_in_log(id.clone(), window, cx));
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| assert_eq!(this.log.selected.as_ref(), Some(&id)));
+    annotate(cx);
+    assert_eq!(said(cx), None);
+}

@@ -452,13 +452,15 @@ impl Workspace {
                 .child(div().flex().items_center().gap(px(4.)).child(icons::INDENT).child("4 spaces"))
                 .child(lock)
         });
-        let ready = (!self.server_status.is_empty()).then(|| {
+        let statuses = [&self.server_status, &self.fsharp_status].into_iter().filter(|status| !status.is_empty());
+        let statuses = statuses.map(|status| status.as_ref()).collect::<Vec<_>>().join("\n");
+        let ready = (!statuses.is_empty()).then(|| {
             div()
                 .id("server")
                 .flex_none()
                 .child(icons::READY)
                 .tooltip({
-                    let status = self.server_status.clone();
+                    let status = SharedString::from(statuses);
                     move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(status.clone()).build(window, cx)
                     }
@@ -477,6 +479,7 @@ impl Workspace {
             .whitespace_nowrap()
             .children(Settings::of(cx).breadcrumb.then(|| self.render_breadcrumb(cx)))
             .child(div().flex_1().min_w_0().flex().justify_end().child(div().truncate().child(self.status.clone())))
+            .children(self.render_errors(cx))
             .children(ready)
             .children(place)
     }

@@ -365,14 +365,15 @@ fn without_namespace(value: &str) -> &str {
 impl Workspace {
     // Breakpoints
 
-    /// Keeps a C# file's breakpoints with their lines.
+    /// Keeps the breakpoints in a file of code with their lines.
     pub(super) fn show_breakpoints(
         &self,
         path: &Path,
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) -> Option<Subscription> {
-        if document::language(path) != "csharp" || super::generated(path) {
+        let code = crate::lsp::Language::of(path).is_some() || document::language(path) == "vb";
+        if !code || super::generated(path) {
             return None;
         }
         let path = path.to_path_buf();
@@ -655,6 +656,22 @@ impl Workspace {
         cx: &mut Context<Self>,
         accept: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.ask_with(title, label, None, old, window, cx, move |this, new, _, window, cx| {
+            accept(this, new, window, cx)
+        });
+    }
+
+    /// The same with a second button, and `accept` learns whether that was it.
+    pub(super) fn ask_with(
+        &mut self,
+        title: impl Into<SharedString>,
+        label: &'static str,
+        other: Option<&'static str>,
+        old: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        accept: impl Fn(&mut Self, String, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let (title, old) = (title.into(), old.into());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(old));
         let (this, accept) = (cx.entity().downgrade(), Rc::new(accept));
@@ -668,25 +685,32 @@ impl Workspace {
             }
             let accept = {
                 let (this, accept, input) = (this.clone(), accept.clone(), input.clone());
-                move |window: &mut Window, cx: &mut App| {
+                move |other: bool, window: &mut Window, cx: &mut App| {
                     let new = input.read(cx).value().trim().to_string();
-                    this.update(cx, |this, cx| accept(this, new, window, cx)).ok();
+                    this.update(cx, |this, cx| accept(this, new, other, window, cx)).ok();
                 }
             };
+            let second = other.map(|label| {
+                let accept = accept.clone();
+                Button::new("other").label(label).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    accept(true, window, cx);
+                })
+            });
             dialog
                 .title(title.clone())
                 .w(px(420.))
                 .on_ok({
                     let accept = accept.clone();
                     move |_, window, cx| {
-                        accept(window, cx);
+                        accept(false, window, cx);
                         true
                     }
                 })
-                .child(div().flex().gap_2().child(div().flex_1().child(Input::new(&input))).child(
+                .child(div().flex().gap_2().child(div().flex_1().child(Input::new(&input))).children(second).child(
                     Button::new("accept").primary().label(label).on_click(move |_, window, cx| {
                         window.close_dialog(cx);
-                        accept(window, cx);
+                        accept(false, window, cx);
                     }),
                 ))
         });

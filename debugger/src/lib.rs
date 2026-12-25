@@ -16,6 +16,7 @@ mod model;
 mod names;
 mod nearby;
 mod number;
+pub mod outline;
 mod pdb;
 pub mod pty;
 mod reload;

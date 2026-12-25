@@ -1,5 +1,7 @@
 //! Tabs in several panes.
 
+use gpui_kit::Action;
+
 use super::*;
 use crate::panes::Panes;
 use crate::workspace::split::{
@@ -202,7 +204,6 @@ fn splits_go_inside_splits(cx: &mut TestAppContext) {
 
     act(ChangeSplitterOrientation, cx);
     assert_eq!(panes(&this, cx), "[Program.cs *User.cs | [*User.cs / [*User.cs | *App.csproj]]]");
-    act(PreviousSplitter, cx);
     act(MoveToOppositeGroup, cx);
     assert_eq!(panes(&this, cx), "[Program.cs *User.cs | [*User.cs / App.csproj *User.cs]]");
     act(Unsplit, cx);

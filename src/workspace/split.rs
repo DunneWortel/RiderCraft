@@ -19,7 +19,7 @@ actions!([
 /// Where the panes are, and what is in them.
 #[derive(Default)]
 pub(super) struct Split {
-    panes: Panes,
+    pub(super) panes: Panes,
     /// The number of the last pane that was made.
     last: usize,
     /// What the panes without the cursor show. Without this it is the
@@ -476,6 +476,7 @@ impl Workspace {
                 .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
                 }))
+                .item(item("Annotate with Git Blame", |this, w, cx| this.annotate(&Annotate, w, cx)))
                 .separator();
             let menu = menu
                 .item(item("Split Right", |this, w, cx| this.split_active(false, w, cx)))
@@ -551,10 +552,12 @@ impl Workspace {
             .map(|area| match shown {
                 Some((index, document)) => area
                     .child(tabs)
-                    .child(
+                    // The column at the left is painted last, as it goes by where the code is.
+                    .child(div().flex_1().min_h_0().flex().flex_row_reverse().child(
                         self.with_hint(div(), &document.editor, cx)
                             .flex_1()
-                            .min_h_0()
+                            .min_w_0()
+                            .h_full()
                             .relative()
                             .capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
                                 if this.active != index && index < this.documents.len() {
@@ -576,10 +579,13 @@ impl Workspace {
                                         .bordered(false)
                                         .readonly(document.generated())
                                         .when(document.buffer.is_some(), |editor| {
-                                            let state = document.editor.clone();
+                                            let (state, page) = (document.editor.clone(), document.page.clone());
                                             let readonly = document.generated();
                                             editor.context_menu(move |menu, _, cx| {
-                                                code::menu(menu, &state, readonly, cx)
+                                                {
+                                                    let tested = !page.tests.borrow().is_empty();
+                                                    code::menu(menu, &state, readonly, tested, cx)
+                                                }
                                             })
                                         }),
                                 ),
@@ -588,7 +594,7 @@ impl Workspace {
                             .children(self.render_beside(document, cx))
                             .children(self.render_tally(document, cx))
                             .children((index == self.active).then(|| self.render_peek(cx)).flatten()),
-                    ),
+                    ).children(self.render_blame(index, document, cx))),
                 None if let Some(compare) = &self.compare
                     && compared => area.child(tabs).child(self.render_change(compare, cx)),
                 None => area

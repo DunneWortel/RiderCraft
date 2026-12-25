@@ -92,6 +92,7 @@ impl Workspace {
             _ => None,
         };
         let whole = matches!(row, Row::Solution | Row::Group(_));
+        let tidied = row.clone();
 
         let mut adds: Vec<Option<PopupMenuItem>> = Vec::new();
         if whole {
@@ -187,6 +188,16 @@ impl Workspace {
                 items
             }
         };
+        let mut more = more;
+        if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
+            let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
+                this.clean_up_files(this.cleanable(&tidied), window, cx)
+            }));
+            if !more.is_empty() {
+                more.push(None);
+            }
+            more.push(Some(clean));
+        }
         [adds, more]
     }
 
@@ -290,26 +301,17 @@ impl Workspace {
         self.ask(format!("Rename {name}"), "Rename", name.clone(), window, cx, move |this, new, window, cx| {
             let kind = path.extension().unwrap_or_default().to_string_lossy();
             let new = if project { format!("{new}.{kind}") } else { new };
-            if path.file_name().is_none_or(|old| *old != *new) {
+            if path.file_name().is_none_or(|old| *old != *new) && !this.offer_type(&path, &new, window, cx) {
                 this.rename_path(&path, &new, window, cx);
             }
         });
     }
 
     pub(super) fn rename_path(&mut self, from: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else { return };
-        let solution = scan.solution.clone();
-        // What is unsaved would otherwise end up under the old name.
-        let inside: Vec<usize> = (0..self.documents.len()).filter(|i| self.documents[*i].path.starts_with(from)).collect();
-        for index in inside {
-            if self.documents[index].dirty && !self.save_at(index, window, cx) {
-                return;
-            }
-        }
-        match files::rename(from, name, &solution) {
-            Ok(to) => {
-                self.moved(from, &to, window, cx);
-                self.configurations.moved(|path| moved(path, from, &to));
+        let result = files::check_name(name).and_then(|()| self.relocate(from, &from.with_file_name(name), window, cx));
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
                 self.set_status(format!("Renamed to {name}"), cx);
                 self.refresh(window, cx);
             }
@@ -318,6 +320,38 @@ impl Workspace {
                 self.failed(format!("{old} was not renamed"), &error, cx);
             }
         }
+    }
+
+    /// Gives a file or folder another path, unless something in it cannot be saved.
+    pub(super) fn relocate(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<bool> {
+        let Some(scan) = &self.scan else { return Ok(false) };
+        let solution = scan.solution.clone();
+        // What is unsaved would otherwise end up under the old name.
+        let inside: Vec<usize> = (0..self.documents.len()).filter(|i| self.documents[*i].path.starts_with(from)).collect();
+        for index in inside {
+            if self.documents[index].dirty && !self.save_at(index, window, cx) {
+                return Ok(false);
+            }
+        }
+        files::relocate(from, to, &solution)?;
+        self.moved(from, to, window, cx);
+        self.configurations.moved(|path| moved(path, from, to));
+        Ok(true)
+    }
+
+    /// Closes the tabs of what was deleted, and drops its breakpoints.
+    pub(super) fn forget(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(index) = self.documents.iter().position(|d| d.path.starts_with(path)) {
+            self.remove(index, window, cx);
+        }
+        self.debugger.marks.borrow_mut().files.retain(|file, _| !file.starts_with(path));
+        self.save_breakpoints();
     }
 
     /// Has tabs, breakpoints and the way back follow a file or folder.
@@ -389,11 +423,7 @@ impl Workspace {
                     if let Err(error) = result {
                         return this.failed("Not everything was deleted", &error, cx);
                     }
-                    while let Some(index) = this.documents.iter().position(|d| d.path.starts_with(&path)) {
-                        this.remove(index, window, cx);
-                    }
-                    this.debugger.marks.borrow_mut().files.retain(|file, _| !file.starts_with(&path));
-                    this.save_breakpoints();
+                    this.forget(&path, window, cx);
                     this.refresh(window, cx);
                 })
                 .ok();

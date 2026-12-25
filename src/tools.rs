@@ -20,7 +20,9 @@ pub struct Tool {
 impl Tool {
     /// Where it is, if this version of it is installed.
     pub fn installed(&self) -> Option<PathBuf> {
-        find(&self.home()?.join(".store"), self.file)
+        let home = self.home()?;
+        // Tools that need .NET itself only have a small program that starts them.
+        find(&home.join(".store"), self.file).or_else(|| Some(home.join(self.file)).filter(|file| file.is_file()))
     }
 
     /// Downloads it with `dotnet tool`. Takes a while.
