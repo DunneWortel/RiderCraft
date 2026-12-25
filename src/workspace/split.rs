@@ -1,31 +1,56 @@
-//! The tabs of open files, on one side or on two. A file can be open on both
-//! sides, in editors that follow each other.
+//! The tabs of open files, in one pane or in many beside each other. A file
+//! can be open in several panes, in editors that follow each other.
 
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::{
+    menu::{ContextMenuExt as _, PopupMenu},
+    resizable::ResizableState,
+};
 use lsp_types::{Range as Span, TextEdit};
 use ropey::Rope;
 
 use super::*;
+use crate::panes::Panes;
 
-actions!([SplitRight, SplitDown, SplitAndMoveRight, Unsplit, NextSplitter, CloseOtherTabs, CloseAllTabs]);
+actions!([
+    SplitRight, SplitDown, SplitAndMoveRight, SplitAndMoveDown, OpenInOppositeGroup, MoveToOppositeGroup,
+    ChangeSplitterOrientation, Unsplit, UnsplitAll, NextSplitter, PreviousSplitter, CloseOtherTabs, CloseAllTabs
+]);
 
-/// The two sides, or one of them if there is no split.
+/// Where the panes are, and what is in them.
 #[derive(Default)]
 pub(super) struct Split {
-    /// What the side without the cursor shows. Without this it is the
-    /// compared change, or its last file.
-    beside: Option<Entity<EditorState>>,
-    /// Whether the second side is below the first.
-    down: bool,
-    scrolls: [ScrollHandle; 2],
+    panes: Panes,
+    /// The number of the last pane that was made.
+    last: usize,
+    /// What the panes without the cursor show. Without this it is the
+    /// compared change, or the last file.
+    fronts: HashMap<usize, Entity<EditorState>>,
+    /// The pane with the compared change.
+    compared: usize,
+    scrolls: RefCell<HashMap<usize, ScrollHandle>>,
+    /// How much of each split its parts have.
+    sizes: RefCell<HashMap<usize, Entity<ResizableState>>>,
 }
 
 impl Split {
     /// An editor took the place of another.
     pub(super) fn moved(&mut self, old: &Entity<EditorState>, new: &Entity<EditorState>) {
-        if self.beside.as_ref() == Some(old) {
-            self.beside = Some(new.clone());
-        }
+        self.fronts.values_mut().filter(|front| *front == old).for_each(|front| *front = new.clone());
+    }
+
+    /// Makes a pane beside another.
+    fn divide(&mut self, pane: usize, down: bool, after: bool) -> usize {
+        self.last += 1;
+        self.panes.split(pane, self.last, down, after);
+        self.last
+    }
+
+    fn scroll(&self, pane: usize) -> ScrollHandle {
+        self.scrolls.borrow_mut().entry(pane).or_default().clone()
+    }
+
+    fn sizes(&self, split: usize, cx: &mut App) -> Entity<ResizableState> {
+        self.sizes.borrow_mut().entry(split).or_insert_with(|| cx.new(|_| ResizableState::default())).clone()
     }
 }
 
@@ -44,34 +69,58 @@ fn difference(old: &Rope, new: &Rope) -> Option<TextEdit> {
 }
 
 impl Workspace {
-    /// Whether a tab is on the second side.
-    pub(super) fn side(&self, index: usize) -> bool {
-        self.documents.get(index).is_some_and(|document| document.right)
+    /// The pane that a tab is in. The compared change comes after the files.
+    pub(super) fn pane(&self, index: usize) -> usize {
+        match self.documents.get(index) {
+            Some(document) => document.pane,
+            None if self.compare.is_some() && self.split.panes.has(self.split.compared) => self.split.compared,
+            None => self.split.panes.first(),
+        }
     }
 
     pub(super) fn is_split(&self) -> bool {
-        self.documents.iter().any(|document| document.right)
+        self.split.panes.is_split()
     }
 
-    /// The tab that a side shows.
-    pub(super) fn front(&self, right: bool) -> Option<usize> {
-        let compared = (!right && self.compare.is_some()).then_some(self.documents.len());
-        if self.side(self.active) == right && (self.active < self.documents.len() || compared.is_some()) {
+    /// The tabs of a pane, in order.
+    pub(super) fn tabs(&self, pane: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let all = self.documents.len() + self.compare.is_some() as usize;
+        (0..all).filter(move |index| self.pane(*index) == pane)
+    }
+
+    /// The tab that a pane shows.
+    pub(super) fn front(&self, pane: usize) -> Option<usize> {
+        let mut tabs = self.tabs(pane);
+        if tabs.any(|index| index == self.active) {
             return Some(self.active);
         }
-        let beside = self.split.beside.as_ref();
-        let beside = beside.and_then(|editor| {
-            self.documents.iter().position(|document| document.editor == *editor && document.right == right)
+        let front = self.split.fronts.get(&pane).and_then(|editor| {
+            self.documents.iter().position(|document| document.editor == *editor && document.pane == pane)
         });
-        beside.or(compared).or_else(|| self.documents.iter().rposition(|document| document.right == right))
+        front.or_else(|| self.tabs(pane).next_back())
     }
 
-    /// Where a file is open, with the side of the cursor first.
+    /// The tabs that can be seen.
+    pub(super) fn fronts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.split.panes.all().into_iter().filter_map(|pane| self.front(pane))
+    }
+
+    /// Where the compared change opens: beside what has the cursor.
+    pub(super) fn compare_here(&mut self) {
+        self.split.compared = self.pane(self.active);
+    }
+
+    /// Where a file is open, with the pane of the cursor first.
     pub(super) fn open_at(&self, path: &Path) -> Option<usize> {
         let of = |index: &usize| self.documents[*index].path == path;
-        let right = self.side(self.active);
+        let pane = self.pane(self.active);
         let mut open = (0..self.documents.len()).filter(of);
-        open.clone().find(|index| *index == self.active || self.side(*index) == right).or_else(|| open.next())
+        open.clone().find(|index| *index == self.active || self.pane(*index) == pane).or_else(|| open.next())
+    }
+
+    /// The tab of a file in a pane.
+    fn open_in(&self, path: &Path, pane: usize) -> Option<usize> {
+        self.all_at(path).into_iter().find(|index| self.pane(*index) == pane)
     }
 
     /// All tabs of a file.
@@ -79,52 +128,67 @@ impl Workspace {
         (0..self.documents.len()).filter(|index| self.documents[*index].path == path).collect()
     }
 
+    /// Remembers what a pane shows once the cursor is elsewhere.
+    fn set_front(&mut self, pane: usize, index: Option<usize>) {
+        let editor = index.and_then(|index| self.documents.get(index)).map(|document| document.editor.clone());
+        match editor {
+            Some(editor) => self.split.fronts.insert(pane, editor),
+            None => self.split.fronts.remove(&pane),
+        };
+    }
+
     /// Makes a tab the one that commands are about.
     pub(super) fn turn_to(&mut self, index: usize) {
-        if self.side(index) != self.side(self.active) {
-            self.split.beside = self.documents.get(self.active).map(|document| document.editor.clone());
+        let pane = self.pane(self.active);
+        if self.pane(index) != pane {
+            self.set_front(pane, Some(self.active));
         }
         self.active = index;
     }
 
     pub(super) fn show_tab(&self, index: usize) {
-        let right = self.side(index);
-        let place = (0..index).filter(|other| self.side(*other) == right).count();
-        self.split.scrolls[right as usize].scroll_to_item(place);
+        let pane = self.pane(index);
+        let place = self.tabs(pane).take_while(|other| *other < index).count();
+        self.split.scroll(pane).scroll_to_item(place);
     }
 
-    /// The tab that takes the place of one on the same side.
+    /// The tab that takes the place of one in the same pane.
     fn neighbour(&self, index: usize) -> Option<usize> {
-        let right = self.side(index);
-        let last = self.documents.len() + self.compare.is_some() as usize;
-        let beside = |other: &usize| self.side(*other) == right;
-        (index + 1..last).find(beside).or_else(|| (0..index).rev().find(beside))
+        let tabs = || self.tabs(self.pane(index));
+        tabs().find(|other| *other > index).or_else(|| tabs().rev().find(|other| *other < index))
     }
 
     /// Chooses what is shown before a tab goes away. Gives the active tab as
     /// it is counted afterwards.
     pub(super) fn leave(&mut self, index: usize) -> usize {
-        let next = self.neighbour(index);
-        if let (Some(gone), Some(beside)) = (self.documents.get(index), &self.split.beside)
-            && gone.editor == *beside
-        {
-            self.split.beside = next.and_then(|next| self.documents.get(next)).map(|next| next.editor.clone());
-        }
+        let (pane, next) = (self.pane(index), self.neighbour(index));
         let active = match index == self.active {
-            true => next.or_else(|| self.front(!self.side(index))).unwrap_or_default(),
+            true => {
+                let beside = self.split.panes.opposite(pane);
+                next.or_else(|| self.front(beside?)).unwrap_or_default()
+            }
             false => self.active,
         };
+        if index != self.active && self.front(pane) == Some(index) {
+            self.set_front(pane, next);
+        }
         if active > index { active - 1 } else { active }
     }
 
-    /// A split ends when a side has nothing left.
+    /// Panes with nothing left go away.
     pub(super) fn settle(&mut self) {
-        if self.compare.is_none() && self.documents.iter().all(|document| document.right) {
-            self.documents.iter_mut().for_each(|document| document.right = false);
+        for pane in self.split.panes.all() {
+            if self.tabs(pane).next().is_none() {
+                self.split.panes.remove(pane);
+            }
         }
-        if !self.is_split() {
-            self.split.beside = None;
-        }
+        let Split { panes, fronts, scrolls, sizes, .. } = &mut self.split;
+        fronts.retain(|pane, editor| {
+            panes.has(*pane) && self.documents.iter().any(|d| d.pane == *pane && d.editor == *editor)
+        });
+        scrolls.get_mut().retain(|pane, _| panes.has(*pane));
+        let splits = panes.splits();
+        sizes.get_mut().retain(|split, _| splits.contains(split));
     }
 
     /// Has a file's other tab take over what was typed in this one.
@@ -168,23 +232,22 @@ impl Workspace {
 
     // Commands
 
-    /// Opens the active file on the other side too.
-    fn split_to(&mut self, down: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the active file in another pane too, with the cursor where it is here.
+    fn show_in(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get(self.active) else { return };
-        let (path, right) = (document.path.clone(), !document.right);
+        let path = document.path.clone();
         let (at, scroll) = {
             let editor = document.editor.read(cx);
             (editor.cursor_position(), editor.scroll_offset())
         };
-        if let Some(down) = down {
-            self.split.down = down;
-        }
-        let open = self.all_at(&path).into_iter().find(|index| self.side(*index) == right);
-        let index = match open {
+        let index = match self.open_in(&path, pane) {
             Some(index) => index,
-            None => match self.open_view(&path, right, window, cx) {
+            None => match self.open_view(&path, pane, window, cx) {
                 Ok(index) => index,
-                Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
+                Err(error) => {
+                    self.settle();
+                    return self.set_status(format!("{}: {error:#}", path.display()), cx);
+                }
             },
         };
         self.activate(index, window, cx);
@@ -194,66 +257,143 @@ impl Workspace {
         });
     }
 
-    /// Moves the active file to the other side.
-    fn move_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.active;
-        let Some(document) = self.documents.get(index) else { return };
-        let (path, right) = (document.path.clone(), !document.right);
-        if self.neighbour(index).is_none() && !self.is_split() {
-            return self.set_status("There is no other tab to leave behind", cx);
+    /// Moves a tab into a pane, in front of one there or behind them all.
+    fn put(&mut self, index: usize, pane: usize, before: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(index);
+        let from = self.pane(index);
+        let next = self.neighbour(index);
+        if from != pane {
+            self.set_front(from, next);
         }
+        let Some(document) = self.documents.get(index) else {
+            self.split.compared = pane;
+            self.settle();
+            return self.activate(index, window, cx);
+        };
         // It may be there already.
-        if let Some(other) = self.all_at(&path).into_iter().find(|index| self.side(*index) == right) {
+        let path = document.path.clone();
+        if from != pane
+            && let Some(other) = self.open_in(&path, pane)
+        {
             self.turn_to(other);
             return self.remove(index, window, cx);
         }
-        let next = self.neighbour(index).and_then(|next| self.documents.get(next));
-        self.split.beside = next.map(|next| next.editor.clone());
-        self.documents[index].right = right;
+        let mut document = self.documents.remove(index);
+        document.pane = pane;
+        let to = before.map_or(self.documents.len(), |before| before - (before > index) as usize);
+        let to = to.min(self.documents.len());
+        self.documents.insert(to, document);
+        self.active = to;
         self.settle();
-        self.activate(index, window, cx);
+        self.activate(to, window, cx);
+    }
+
+    fn split_active(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active < self.documents.len() {
+            let pane = self.split.divide(self.pane(self.active), down, true);
+            self.show_in(pane, window, cx);
+        }
+    }
+
+    fn split_off(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.neighbour(self.active).is_none() {
+            return self.set_status("There is no other tab to leave behind", cx);
+        }
+        let pane = self.split.divide(self.pane(self.active), down, true);
+        self.put(self.active, pane, None, window, cx);
     }
 
     pub(super) fn split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_to((!self.is_split()).then_some(false), window, cx);
+        self.split_active(false, window, cx);
     }
 
     pub(super) fn split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_to((!self.is_split()).then_some(true), window, cx);
+        self.split_active(true, window, cx);
     }
 
     pub(super) fn split_and_move(&mut self, _: &SplitAndMoveRight, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_split() {
-            self.split.down = false;
-        }
-        self.move_over(window, cx);
+        self.split_off(false, window, cx);
     }
 
-    /// Puts all tabs on one side again.
-    pub(super) fn unsplit(&mut self, _: &Unsplit, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn split_and_move_down(&mut self, _: &SplitAndMoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_off(true, window, cx);
+    }
+
+    pub(super) fn open_opposite(&mut self, _: &OpenInOppositeGroup, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.split.panes.opposite(self.pane(self.active)) {
+            self.show_in(pane, window, cx);
+        }
+    }
+
+    pub(super) fn move_opposite(&mut self, _: &MoveToOppositeGroup, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.split.panes.opposite(self.pane(self.active)) {
+            self.put(self.active, pane, None, window, cx);
+        }
+    }
+
+    pub(super) fn turn_split(&mut self, _: &ChangeSplitterOrientation, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(split) = self.split.panes.turn(self.pane(self.active)) {
+            // Widths say nothing about heights.
+            self.split.sizes.get_mut().remove(&split);
+            cx.notify();
+        }
+    }
+
+    /// Brings the tabs of some panes into the one with the cursor.
+    fn merge(&mut self, gone: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane(self.active);
+        self.documents.iter_mut().filter(|d| gone.contains(&d.pane)).for_each(|document| document.pane = pane);
+        if gone.contains(&self.split.compared) {
+            self.split.compared = pane;
+        }
         while let Some(index) = (0..self.documents.len()).find(|index| {
-            // Of a file on both sides, the tab with the cursor stays.
-            *index != self.active && self.all_at(&self.documents[*index].path).len() > 1
+            // Of a file that is there twice, the tab with the cursor stays.
+            let twice = |other: &usize| other != index && self.pane(*other) == pane;
+            let path = &self.documents[*index].path;
+            *index != self.active && self.pane(*index) == pane && self.all_at(path).iter().any(twice)
         }) {
             self.active = self.leave(index);
             self.documents.remove(index);
         }
-        self.documents.iter_mut().for_each(|document| document.right = false);
         self.settle();
         self.activate(self.active, window, cx);
     }
 
-    pub(super) fn next_splitter(&mut self, _: &NextSplitter, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the pane with the cursor take the place of the split it is in.
+    pub(super) fn unsplit(&mut self, _: &Unsplit, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane(self.active);
+        let gone = self.split.panes.unsplit(pane);
+        self.merge(gone, window, cx);
+    }
+
+    /// Puts all tabs in one pane again.
+    pub(super) fn unsplit_all(&mut self, _: &UnsplitAll, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane(self.active);
+        let mut gone = std::mem::replace(&mut self.split.panes, Panes::One(pane)).all();
+        gone.retain(|other| *other != pane);
+        self.merge(gone, window, cx);
+    }
+
+    fn step_splitter(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.split.panes.step(self.pane(self.active), by);
         if self.is_split()
-            && let Some(index) = self.front(!self.side(self.active))
+            && let Some(index) = self.front(pane)
         {
             self.activate(index, window, cx);
         }
     }
 
+    pub(super) fn next_splitter(&mut self, _: &NextSplitter, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_splitter(1, window, cx);
+    }
+
+    pub(super) fn previous_splitter(&mut self, _: &PreviousSplitter, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_splitter(-1, window, cx);
+    }
+
     pub(super) fn close_others(&mut self, _: &CloseOtherTabs, window: &mut Window, cx: &mut Context<Self>) {
-        let (active, right) = (self.active, self.side(self.active));
-        let others = (0..self.documents.len()).filter(|index| *index != active && self.side(*index) == right);
+        let others = self.tabs(self.pane(self.active));
+        let others = others.filter(|index| *index != self.active && *index < self.documents.len());
         self.close_all(others.collect(), window, cx);
     }
 
@@ -286,19 +426,24 @@ impl Workspace {
     // Drawing
 
     pub(super) fn render_editors(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        if !self.is_split() {
-            return self.render_side(false, cx).into_any_element();
-        }
-        let down = self.split.down;
-        let group = if down { v_resizable("split-down") } else { h_resizable("split-right") };
-        let first = div().size_full().map(|side| match down {
+        self.render_panes(&self.split.panes, cx)
+    }
+
+    fn render_panes(&self, panes: &Panes, cx: &mut Context<Self>) -> AnyElement {
+        let (id, down, [first, second]) = match panes {
+            Panes::One(pane) => return self.render_pane(*pane, cx).into_any_element(),
+            Panes::Two { id, down, parts } => (*id, *down, &**parts),
+        };
+        let group = if down { v_resizable(("split-down", id)) } else { h_resizable(("split-right", id)) };
+        let gap = div().size_full().map(|side| match down {
             true => side.pb(px(frame::GAP)),
             false => side.pr(px(frame::GAP)),
         });
         group
+            .with_state(&self.split.sizes(id, cx))
             .with_handle_appearance(Rc::new(|_, _, _| Some(Empty.into_any_element())))
-            .child(resizable_panel().child(first.child(self.render_side(false, cx))))
-            .child(resizable_panel().child(self.render_side(true, cx)))
+            .child(resizable_panel().child(gap.child(self.render_panes(first, cx))))
+            .child(resizable_panel().child(self.render_panes(second, cx)))
             .into_any_element()
     }
 
@@ -306,7 +451,7 @@ impl Workspace {
         let document = &self.documents[index];
         let this = cx.entity().downgrade();
         let split = self.is_split();
-        let alone = !split && self.neighbour(index).is_none();
+        let alone = self.neighbour(index).is_none();
         let path = document.path.clone();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let item = |label: &'static str, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -332,27 +477,22 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
                 }))
                 .separator();
-            match split {
-                false => menu
-                    .item(item("Split Right", |this, w, cx| this.split_to(Some(false), w, cx)))
-                    .item(item("Split and Move Right", |this, w, cx| {
-                        this.split.down = false;
-                        this.move_over(w, cx);
-                    }).disabled(alone))
-                    .item(item("Split Down", |this, w, cx| this.split_to(Some(true), w, cx)))
-                    .item(item("Split and Move Down", |this, w, cx| {
-                        this.split.down = true;
-                        this.move_over(w, cx);
-                    }).disabled(alone)),
-                true => menu
-                    .item(item("Open in Opposite Group", |this, w, cx| this.split_to(None, w, cx)))
-                    .item(item("Move to Opposite Group", |this, w, cx| this.move_over(w, cx)))
-                    .item(item("Change Splitter Orientation", |this, _, cx| {
-                        this.split.down = !this.split.down;
-                        cx.notify();
-                    }))
-                    .item(item("Unsplit", |this, w, cx| this.unsplit(&Unsplit, w, cx))),
+            let menu = menu
+                .item(item("Split Right", |this, w, cx| this.split_active(false, w, cx)))
+                .item(item("Split and Move Right", |this, w, cx| this.split_off(false, w, cx)).disabled(alone))
+                .item(item("Split Down", |this, w, cx| this.split_active(true, w, cx)))
+                .item(item("Split and Move Down", |this, w, cx| this.split_off(true, w, cx)).disabled(alone));
+            if !split {
+                return menu;
             }
+            menu.separator()
+                .item(item("Open in Opposite Group", |this, w, cx| this.open_opposite(&OpenInOppositeGroup, w, cx)))
+                .item(item("Move to Opposite Group", |this, w, cx| this.move_opposite(&MoveToOppositeGroup, w, cx)))
+                .item(item("Change Splitter Orientation", |this, w, cx| {
+                    this.turn_split(&ChangeSplitterOrientation, w, cx)
+                }))
+                .item(item("Unsplit", |this, w, cx| this.unsplit(&Unsplit, w, cx)))
+                .item(item("Unsplit All", |this, w, cx| this.unsplit_all(&UnsplitAll, w, cx)))
         };
         let typing = self.typing && index == self.active;
         chosen_tab(false)
@@ -393,19 +533,19 @@ impl Workspace {
             .context_menu(menu)
     }
 
-    fn render_side(&self, right: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let front = self.front(right);
-        let tabs = (0..self.documents.len()).filter(|index| self.side(*index) == right);
-        let tabs: Vec<_> = tabs.map(|index| self.render_tab(index, Some(index) == front, cx)).collect();
+    fn render_pane(&self, pane: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let front = self.front(pane);
+        let (tabs, last): (Vec<_>, Vec<_>) = self.tabs(pane).partition(|index| *index < self.documents.len());
+        let tabs: Vec<_> = tabs.into_iter().map(|index| self.render_tab(index, Some(index) == front, cx)).collect();
         let compared = front == Some(self.documents.len());
         let tabs = header()
-            .id(("documents", right as usize))
+            .id(("documents", pane))
             .gap(px(4.))
             .px(px(6.))
             .overflow_x_scroll()
-            .track_scroll(&self.split.scrolls[right as usize])
+            .track_scroll(&self.split.scroll(pane))
             .children(tabs)
-            .children((!right).then(|| self.render_change_tab(compared, cx)).flatten());
+            .children((!last.is_empty()).then(|| self.render_change_tab(compared, cx)).flatten());
         let shown = front.and_then(|index| Some((index, self.documents.get(index)?)));
         card(cx)
             .map(|area| match shown {

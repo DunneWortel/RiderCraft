@@ -344,8 +344,8 @@ impl Workspace {
             let Some(path) = moved(&self.documents[index].path, from, to) else { continue };
             let at = self.documents[index].editor.read(cx).cursor_position();
             self.checked.remove(&self.documents[index].path);
-            let right = self.side(index);
-            if self.open_view(&path, right, window, cx).is_ok() {
+            let pane = self.pane(index);
+            if self.open_view(&path, pane, window, cx).is_ok() {
                 // It takes the place of the old one.
                 let old = self.documents.swap_remove(index);
                 self.split.moved(&old.editor, &self.documents[index].editor);

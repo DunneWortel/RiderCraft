@@ -128,8 +128,8 @@ struct Document {
     stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
-    /// Whether it is on the second side of a split.
-    right: bool,
+    /// Which pane of the editors it is in.
+    pane: usize,
     /// Whether its last change came from the file's other tab.
     echo: bool,
     /// The language server's side of a C# file.
@@ -781,7 +781,7 @@ impl Workspace {
     ) {
         let index = match self.open_at(path) {
             Some(index) => index,
-            None => match self.open_view(path, self.side(self.active), window, cx) {
+            None => match self.open_view(path, self.pane(self.active), window, cx) {
                 Ok(index) => index,
                 Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
             },
@@ -798,7 +798,7 @@ impl Workspace {
     }
 
     /// Opens a tab, which starts as the file's other one if there is one.
-    fn open_view(&mut self, path: &Path, right: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
+    fn open_view(&mut self, path: &Path, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
         let (text, format, stamp, dirty) = match self.open_at(path).map(|index| &self.documents[index]) {
             Some(other) => (other.editor.read(cx).value().to_string(), other.format, other.stamp, other.dirty),
             None => {
@@ -823,7 +823,7 @@ impl Workspace {
                     this.hint = None;
                     cx.notify();
                 }
-                InputEvent::Focus if this.front(this.side(index)) == Some(index) && index != this.active => {
+                InputEvent::Focus if this.front(this.pane(index)) == Some(index) && index != this.active => {
                     this.turn_to(index);
                     cx.notify();
                 }
@@ -863,7 +863,7 @@ impl Workspace {
             stamp,
             editor,
             dirty,
-            right,
+            pane,
             echo: false,
             buffer: None,
             page,
@@ -1752,6 +1752,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
             .on_action(cx.listener(Self::split_and_move))
+            .on_action(cx.listener(Self::split_and_move_down))
+            .on_action(cx.listener(Self::open_opposite))
+            .on_action(cx.listener(Self::move_opposite))
+            .on_action(cx.listener(Self::turn_split))
+            .on_action(cx.listener(Self::unsplit_all))
+            .on_action(cx.listener(Self::previous_splitter))
             .on_action(cx.listener(Self::unsplit))
             .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))

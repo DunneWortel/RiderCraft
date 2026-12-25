@@ -72,6 +72,9 @@ impl Workspace {
             let lines = folded.then_some(AROUND);
             let state = cx.new(|cx| DiffState::new([], cx).with_mode(mode).with_context_lines(lines));
             let _read = gpui_kit::Task::ready(());
+            if self.compare.is_none() {
+                self.compare_here();
+            }
             self.compare = Some(Compare { source, state, sides: None, folded, _read });
             self.reread_change(cx);
         }

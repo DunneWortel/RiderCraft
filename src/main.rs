@@ -13,6 +13,7 @@ mod icons;
 mod look;
 mod lsp;
 mod packages;
+mod panes;
 mod processes;
 mod plugins;
 mod profiler;
