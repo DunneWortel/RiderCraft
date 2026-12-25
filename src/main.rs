@@ -7,6 +7,7 @@ mod csharp;
 mod database;
 mod debug;
 mod document;
+mod docker;
 mod dotnet;
 mod editing;
 mod files;

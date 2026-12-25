@@ -3,7 +3,7 @@
 use gpui_kit::component::input::TextDecoration;
 
 use super::*;
-use crate::{database, http, paint::{Ink, Inks}};
+use crate::{database, docker, http, paint::{Ink, Inks}};
 
 fn color(ink: Ink) -> Hsla {
     let shade = match ink {
@@ -29,6 +29,9 @@ impl Workspace {
     fn inks(&self, path: &Path, text: &str) -> Option<Inks> {
         if database::is_file(path) {
             return Some(database::inks(text, self.databases.used(path).map(|source| source.kind)));
+        }
+        if docker::is_dockerfile(path) {
+            return Some(docker::inks(text));
         }
         http::is_file(path).then(|| http::inks(text))
     }

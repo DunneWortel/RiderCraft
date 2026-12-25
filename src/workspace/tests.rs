@@ -24,6 +24,7 @@ mod analysis;
 mod configurations;
 mod coverage;
 mod database;
+mod docker;
 mod editing;
 mod files;
 mod git;

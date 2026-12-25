@@ -201,6 +201,15 @@ JSON.
 Passwords are kept in Windows Credential Manager, or only until RiderCraft closes, and never written to
 a file.
 
+### Docker
+
+The Docker panel lists the containers, compose projects, images, volumes and networks of the engine on
+this computer, through the `docker` command, which has to be installed. Right-click a row, or choose it
+and use the buttons, to start, stop, restart or remove it, to follow its logs, or to open a shell in a
+Linux container. Compose files in the solution's and its projects' folders are listed too. In the
+explorer, right-click a Dockerfile to build its image, or a compose file to run it; the output is in the
+terminal.
+
 ### Files
 
 Saving takes the spaces off the ends of the lines you changed. It can also reformat the file or clean it

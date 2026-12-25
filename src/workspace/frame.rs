@@ -199,6 +199,7 @@ impl Workspace {
                         .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
                         .menu("HTTP client", Box::new(ShowHttp))
                         .menu("Database", Box::new(ShowDatabase))
+                        .menu("Docker", Box::new(ShowDocker))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings));
@@ -372,6 +373,7 @@ impl Workspace {
             .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests".into(), Panel::Tests, cx))
             .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files".into(), Panel::Find, cx))
             .child(self.toggle("toggle-database", icons::DATABASE_WINDOW, "Database".into(), Panel::Database, cx))
+            .child(self.toggle("toggle-docker", icons::DOCKER_WINDOW, "Docker".into(), Panel::Docker, cx))
     }
 
     fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -424,6 +426,9 @@ impl Workspace {
         let button = button
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.panel = if shown { None } else { Some(panel) };
+                if this.panel == Some(Panel::Docker) {
+                    this.show_docker(&ShowDocker, window, cx);
+                }
                 if this.panel == Some(Panel::Terminal) {
                     this.show_terminal(&ShowTerminal, window, cx);
                 }

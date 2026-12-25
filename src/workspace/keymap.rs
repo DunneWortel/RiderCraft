@@ -174,6 +174,7 @@ fn commands() -> Vec<Command> {
         row(Anywhere, ShowHttp, &[]),
         row(Anywhere, ShowDatabase, &[]),
         row(Anywhere, NewConsole, &[]),
+        row(Anywhere, ShowDocker, &[]),
         row(Anywhere, RunAllRequests, &[]),
         row(Editor, ExecuteHere, &["ctrl-enter"]),
         row(Anywhere, ShowSettings, &["secondary-alt-s"]),

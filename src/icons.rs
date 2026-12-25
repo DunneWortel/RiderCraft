@@ -51,6 +51,8 @@ glyphs! {
     HTTP_WINDOW = 20. "own/http",
     DATABASE_WINDOW = 20. "own/databaseWindow",
     DATABASE = 16. "own/database",
+    DOCKER_WINDOW = 20. "own/dockerWindow",
+    DOCKER = 16. "own/docker",
     KEY = 16. "own/key",
     INDEX = 16. "own/index",
     VIEW = 16. "own/view",
@@ -251,6 +253,9 @@ pub fn file(path: &std::path::Path) -> Glyph {
     // `.gitignore` is all name to the system.
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or_default();
+    if crate::docker::is_dockerfile(path) {
+        return DOCKER;
+    }
     match extension {
         "cs" | "csx" => CSHARP,
         "json" => JSON,

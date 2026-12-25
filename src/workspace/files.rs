@@ -9,7 +9,10 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::files::{self, Kind, Template};
+use crate::{
+    docker,
+    files::{self, Kind, Template},
+};
 
 actions!([OpenFile, DeleteFile, RenameFile, NewSolution]);
 
@@ -179,11 +182,18 @@ impl Workspace {
             }
             Row::Folder(path) | Row::File(path) => {
                 let fixed = self.holds_solution(&path);
-                let mut items = vec![
+                let mut items = Vec::new();
+                if docker::is_dockerfile(&path) {
+                    items.extend([Some(act("Build Image…", &path, Self::ask_image)), None]);
+                }
+                if docker::is_compose(&path) {
+                    items.extend([Some(act("Compose Up", &path, Self::compose_up)), None]);
+                }
+                items.extend([
                     Some(act("Rename…", &path, Self::ask_rename).disabled(fixed)),
                     Some(act("Delete…", &path, Self::ask_delete).disabled(fixed)),
                     None,
-                ];
+                ]);
                 items.extend(about(path));
                 items
             }

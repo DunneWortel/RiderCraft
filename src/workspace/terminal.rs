@@ -1,8 +1,8 @@
 //! The panels with terminals: shells, and the program that was run.
 
 use std::{
-    ffi::OsString,
-    path::PathBuf,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -50,6 +50,8 @@ pub(super) struct Shell {
     name: SharedString,
     pub view: Entity<Terminal>,
     since: Instant,
+    /// Whether what it wrote is wanted when it is done.
+    stays: bool,
     _events: Subscription,
 }
 
@@ -178,6 +180,29 @@ impl Workspace {
         }
     }
 
+    /// Runs a command in a terminal of its own, which `stays` when it is done or goes.
+    pub(super) fn run_in_terminal(
+        &mut self,
+        name: &str,
+        program: &OsStr,
+        args: &[String],
+        dir: Option<&Path>,
+        stays: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let taken: Vec<_> = self.shells.list.iter().map(|shell| shell.name.clone()).collect();
+        let start = Start { program, args, dir, env: &[], size: Size::default(), held: false };
+        match Terminal::start(&start, cx) {
+            Ok(view) => {
+                self.show_panel(Panel::Terminal, cx);
+                self.add_shell(next_name(name, &taken), view, window, cx);
+                self.shells.list.last_mut().expect("it was just added").stays = stays;
+            }
+            Err(error) => self.failed(&format!("{} did not start", program.to_string_lossy()), &error, cx),
+        }
+    }
+
     fn add_shell(
         &mut self,
         name: SharedString,
@@ -194,11 +219,15 @@ impl Workspace {
                     let note = format!("The shell ended with exit code {code}.");
                     view.update(cx, |view, cx| view.finish(&note, cx));
                 }
+                Event::Ended(code) if this.shells.list[at].stays => {
+                    let note = if *code == 0 { "Done.".into() } else { format!("It ended with exit code {code}.") };
+                    view.update(cx, |view, cx| view.finish(&note, cx));
+                }
                 Event::Ended(_) => this.close_shell(at, window, cx),
             }
         });
         view.focus_handle(cx).focus(window, cx);
-        self.shells.list.push(Shell { name, view, since: Instant::now(), _events: events });
+        self.shells.list.push(Shell { name, view, since: Instant::now(), stays: false, _events: events });
         self.shells.shown = self.shells.list.len() - 1;
         cx.notify();
     }
