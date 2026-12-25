@@ -40,6 +40,8 @@ glyphs! {
     VERSIONS_WINDOW = 20. "expui/general/history",
     RUN_CONFIG = 16. "own/runConfig",
     RUN_CONFIG_LIVE = 16. "own/runConfigLive",
+    COMPOUND = 16. "own/compound",
+    BUILD_STEP = 16. "expui/toolwindows/build@20x20",
     SOLUTION_WINDOW = 20. "expui/toolwindows/project@20x20",
     STRUCTURE = 20. "expui/toolwindows/structure@20x20",
     DEBUG_WINDOW = 20. "expui/toolwindows/debug@20x20",

@@ -17,6 +17,7 @@ anyhow = "1"
 dirs = "6"
 debugger = { package = "ridercraft-debugger", path = "debugger" }
 lsp-types = "0.97"
+flate2 = "1"
 miniz_oxide = "0.9"
 regex = "1"
 roxmltree = "0.21"
@@ -27,6 +28,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 similar = "2.7"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip", "cookies"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 uuid = { version = "1", features = ["v4"] }

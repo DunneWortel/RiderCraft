@@ -96,9 +96,15 @@ fn a_scratch_of_csharp_runs(cx: &mut TestAppContext) {
     this.update_in(cx, |this, window, cx| this.new_scratch("cs", window, cx));
     cx.simulate_input("System.Console.WriteLine(6 * 7);");
     cx.dispatch_action(RunScratch);
-    let view = this.read_with(cx, |this, _| this.running.as_ref().unwrap().view.clone());
+    let view = this.read_with(cx, |this, _| this.runs.list[0].view.clone());
     // What was typed is saved first.
-    until(cx, |cx| !this.read_with(cx, |this, _| this.busy()));
+    until(cx, |cx| !this.read_with(cx, |this, _| this.runs.list[0].live));
     let shown = screen(&view, cx);
     assert!(shown.contains("42") && shown.contains("exit code 0"), "{shown}");
+    // Its tab runs it again, not the configuration that is chosen.
+    this.update_in(cx, |this, window, cx| this.run_again(window, cx));
+    until(cx, |cx| !this.read_with(cx, |this, _| this.runs.list[0].live));
+    let again = this.read_with(cx, |this, _| this.runs.list[0].view.clone());
+    assert!(again != view && screen(&again, cx).contains("42"));
+    assert_eq!(this.read_with(cx, |this, _| this.runs.list.len()), 1);
 }

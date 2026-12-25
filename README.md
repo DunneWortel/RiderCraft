@@ -115,13 +115,29 @@ main menu.
 The list beside the run button has a configuration for each profile in `launchSettings.json`, or for
 each project that has none. **Edit Configurations…** in it changes their arguments, working directory,
 environment and framework, or makes your own. The program runs in a terminal, where it can ask you for
-input.
+input. Several can run beside each other: each has a tab in the Run panel, and Stop asks which one to
+end. Only one is debugged at a time.
+
+**Before launch** in the same dialog lists what is done first, in order: build the project or the whole
+solution, run another configuration and wait for it, or run any program. If one fails, nothing starts.
+A **compound** (in the menu of the + button) starts several configurations together.
+
+**Build**, **Rebuild** and **Clean** are in the menu of the solution and of each project in the explorer;
+Shift+F6 builds the project of the file you are in. The Output panel shows each project, and each
+framework of it, with its errors, warnings and time, and beside it the text that `dotnet` printed, in
+which a click on a place opens it.
 
 ### Packages
 
 The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with
 their newer versions and known vulnerabilities. Search in it to install another, in one project or in
-all of them. It uses the package sources that `dotnet` is set up with.
+all of them, and choose there which source to look in.
+
+**Settings | Tools | NuGet Sources and Caches** lists the package sources of the solution's
+`nuget.config`, the user's and the computer's, and adds, changes, turns off and removes those of the
+first two. On Windows a password is locked up in the file, so that only the same user can read it;
+elsewhere, name an environment variable as `%NAME%`. The same page shows how large NuGet's caches are
+and clears them.
 
 ### Debugging
 
@@ -172,7 +188,9 @@ that were open last. Type the name of a live template, such as `foreach` or `pro
 fill it in; Tab goes on to its next place. The settings have the list of templates, where you can
 change them and add your own.
 
-The settings also have a light theme, and the Keymap page, where every command can get other keys.
+The settings also have a light theme, and the Keymap page. Choose there between the keys of Visual
+Studio, IntelliJ IDEA, ReSharper and Visual Studio Code, and give any command keys of your own, which
+stay when you choose another keymap. Keys that two commands have are marked.
 
 ### Languages
 
@@ -241,6 +259,10 @@ A plugin is a folder with a `plugin.json` and, mostly, a program in any language
 live templates and lists of places, and change text. **Settings | Plugins** installs one from a folder.
 It does nothing until you turn it on there: its program can do on your computer whatever you can.
 
+The page also has a marketplace: give it the address of a list of plugins, and search, install, update
+and remove them there. There is no public list yet; anyone can put one on a server. A plugin is checked
+against its checksum in the list, and a question says what it may do before it is installed.
+
 [docs/plugins.md](docs/plugins.md) says how to write one, and
 [examples/plugins/todo](examples/plugins/todo) lists the TODO comments of a solution. Plugins made for
 Rider do not work.
@@ -248,7 +270,7 @@ Rider do not work.
 ## Shortcuts
 
 <details>
-<summary><b>As they come; the settings can change them</b></summary>
+<summary><b>With the keymap of Visual Studio; the settings have others and can change each</b></summary>
 <br>
 
 | Shortcut | |
@@ -258,6 +280,8 @@ Rider do not work.
 | Ctrl+Alt+Shift+Insert | New scratch file, with the selected text |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
+| Ctrl+Shift+B | Build the solution |
+| Shift+F6 | Build the project of the open or selected file |
 | Alt+F12 | Show the terminal and type there, or hide it |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |

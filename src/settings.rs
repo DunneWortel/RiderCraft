@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{inspections::Strengths, snippets::Snippet};
+use crate::{inspections::Strengths, keymaps::Keymap, snippets::Snippet};
 
 /// What a notification is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -170,8 +170,11 @@ pub struct Settings {
     pub show_problems: bool,
     /// Live templates that are not as they came.
     pub snippets: Vec<Snippet>,
-    /// The keys of commands that do not have those they came with.
+    pub keymap: Keymap,
+    /// The keys of commands that do not have those of the keymap.
     pub keys: BTreeMap<String, Vec<String>>,
+    /// Where the list of plugins to install is; there is no public one.
+    pub plugin_list: String,
     /// The ids of the plugins that are turned on.
     pub plugins: BTreeSet<String>,
     pub balloons: bool,
@@ -249,8 +252,10 @@ impl Default for Settings {
             show_output: true,
             show_problems: true,
             snippets: Vec::new(),
+            keymap: Keymap::default(),
             keys: BTreeMap::new(),
             plugins: BTreeSet::new(),
+            plugin_list: String::new(),
             balloons: true,
             stays: 10,
             appears: BTreeMap::new(),

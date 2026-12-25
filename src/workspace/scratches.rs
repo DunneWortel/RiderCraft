@@ -1,6 +1,9 @@
 //! Scratch files: making, listing and running them.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::component::{
     WindowExt as _,
@@ -10,11 +13,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Task, Workspace, replace_roots, terminal::How};
+use super::{
+    Task, Workspace, replace_roots,
+    runs::{Halt, How, Running},
+};
 use crate::{
     debug::Launch,
     scratches::{self, Entry, LANGUAGES},
     settings::{self, Settings},
+    terminal::Terminal,
 };
 
 actions!([NewScratch, RunScratch]);
@@ -149,9 +156,44 @@ impl Workspace {
             return;
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let launch = Launch { program: "dotnet".into(), args, dir: dir.into(), ..Default::default() };
-        if let Err(error) = self.begin(&name, &launch, How { task: Task::Run, report: None }, window, cx) {
-            self.set_status(format!("{name} did not start: {error:#}"), cx);
+        let of_it = |one: &&Running| one.scratch.as_deref() == Some(path);
+        let live = self.runs.live().find(of_it).map(|one| one.view.clone());
+        if let Some(view) = live {
+            return self.run_scratch_after(view, path.into(), window, cx);
         }
+        let launch = Launch { program: "dotnet".into(), args, dir: dir.into(), ..Default::default() };
+        match self.begin(&name, &launch, How { task: Task::Run, report: None }, window, cx) {
+            // The new one is in front.
+            Ok(()) => self.runs.list[self.runs.shown].scratch = Some(path.into()),
+            Err(error) => self.set_status(format!("{name} did not start: {error:#}"), cx),
+        }
+    }
+
+    /// Ends the last run of a scratch file, then runs it once more.
+    fn run_scratch_after(
+        &mut self,
+        last: Entity<Terminal>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.halt(&Halt::Program(last.clone()), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // A program that does not end within this time is left alone.
+            for _ in 0..300 {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let over = this.update_in(cx, |this, window, cx| {
+                    let over = !this.runs.live().any(|one| one.view == last);
+                    if over {
+                        this.run_scratch_at(&path, window, cx);
+                    }
+                    over
+                });
+                if over.unwrap_or(true) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build;
 mod cleanup;
 mod configuration;
 mod coverage;
@@ -18,11 +19,13 @@ mod hierarchy;
 mod icons;
 mod indent;
 mod inspections;
+mod keymaps;
 mod kinds;
 mod local_history;
 mod look;
 mod lsp;
 mod markup;
+mod market;
 mod mask;
 mod offers;
 mod packages;
@@ -39,6 +42,8 @@ mod search;
 mod settings;
 mod snippets;
 mod solution;
+mod sources;
+mod steps;
 mod symbols;
 mod terminal;
 mod testing;

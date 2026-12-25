@@ -35,7 +35,7 @@ use gpui_kit::*;
 use serde_json::json;
 
 use crate::{
-    configuration::{Configuration, Configurations},
+    configuration::{Configuration, Configurations, Tool},
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
@@ -50,6 +50,7 @@ use crate::{
     search::{Chosen, Search, Sort},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
+    steps,
 };
 
 mod analysis;
@@ -58,6 +59,7 @@ mod cleanup;
 mod blame;
 mod bookmarks;
 mod breakpoints;
+mod build;
 mod changes;
 mod code;
 mod commit;
@@ -88,7 +90,9 @@ mod plugins;
 mod preferences;
 mod profiler;
 mod publish;
+mod runs;
 mod snippets;
+mod sources;
 mod split;
 mod stash;
 mod terminal;
@@ -96,6 +100,7 @@ mod testing;
 mod heap;
 mod hierarchy;
 mod history;
+mod market;
 mod notices;
 mod tables;
 mod vcs;
@@ -110,6 +115,7 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use build::{BuildProject, Builds, CleanSolution, RebuildSolution};
 use scratches::{NewScratch, RunScratch, Scratches};
 use versions::{LocalHistory, PutLabel, Versions};
 use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
@@ -147,8 +153,9 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
+use runs::Runs;
 use stash::{StashChanges, Stashes, Unstash};
-use terminal::{How, Running, Shells, ShowTerminal};
+use terminal::{Shells, ShowTerminal};
 use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
 use vcs::Vcs;
 use views::View;
@@ -256,7 +263,7 @@ enum Panel {
     Git,
     /// NuGet.
     Packages,
-    /// The program that was run.
+    /// The programs that were run.
     Run,
     /// Shells.
     Terminal,
@@ -311,10 +318,29 @@ impl Task {
     }
 }
 
+/// What a job does.
+enum Work {
+    /// Those tests that the filter lets through.
+    Tests(Option<String>),
+    Build(steps::Build),
+    Tool(Tool),
+}
+
+/// What is known of the job that runs, for when it has ended.
+struct Doing {
+    task: Task,
+    label: SharedString,
+    /// If it is a build, the log that MSBuild writes.
+    log: Option<PathBuf>,
+    run: Option<TestRun>,
+    covers: Option<PathBuf>,
+}
+
 pub struct Workspace {
     focus: FocusHandle,
     scan: Option<Scan>,
     configurations: Configurations,
+    builds: Builds,
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
@@ -366,9 +392,7 @@ pub struct Workspace {
     plugins: Plugins,
     debugger: Debugger,
     shells: Shells,
-    running: Option<Running>,
-    /// What a program that is about to run waits for.
-    starting: Option<gpui_kit::Task<()>>,
+    runs: Runs,
     hint: Option<Hint>,
     rest: rest::Rest,
     job: Option<(Task, Job)>,
@@ -418,6 +442,7 @@ impl Workspace {
             focus,
             scan: None,
             configurations: Configurations::default(),
+            builds: Builds::default(),
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
             left: Some(Left::Explorer),
@@ -462,8 +487,7 @@ impl Workspace {
             plugins: Plugins::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
-            running: None,
-            starting: None,
+            runs: Runs::default(),
             hint: None,
             rest: Default::default(),
             job: None,
@@ -1516,23 +1540,57 @@ impl Workspace {
         if self.busy() {
             return self.set_status("A task is already running", cx);
         }
-        let Some(Scan { solution, .. }) = &self.scan else {
+        if matches!(task, Task::Debug | Task::DebugTests) && self.debugger.session.is_some() {
+            return self.set_status("Something is being debugged already", cx);
+        }
+        if self.scan.is_none() {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        if !task.runs() {
+            let solution = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
+            let work = match task {
+                Task::Build => Work::Build(steps::Build { target: solution, ..Default::default() }),
+                _ => Work::Tests(filter),
+            };
+            self.start_job(task, work, window, cx);
+            return;
+        }
+        match self.configurations.chosen().cloned() {
+            Some(starts) => self.start_configuration(starts, task, window, cx),
+            None => self.set_status("No project here can be run", cx),
+        }
+    }
+
+    /// Whether it did.
+    fn start_job(&mut self, task: Task, work: Work, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(Scan { solution, .. }) = &self.scan else { return false };
         let (mut run, mut switches) = (None, Vec::new());
-        let mut covers = None;
-        let (args, target, dir) = match task {
-            Task::Build => {
-                (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
+        let (mut covers, mut other) = (None, None);
+        let mut label: SharedString = task.label().into();
+        let (mut log, mut title) = (None, String::new());
+        let (mut args, target, dir) = match work {
+            Work::Build(build) => {
+                if task == Task::Build {
+                    label = build.verb.name().into();
+                }
+                log = Some(crate::build::place());
+                title = build.title();
+                let dir = build.target.parent().unwrap_or(&build.target).to_path_buf();
+                (build.args(), build.target, dir)
             }
-            Task::Test | Task::DebugTests | Task::CoverTests => {
+            Work::Tool(tool) => {
+                other = Some(steps::command(&tool, &solution.path));
+                label = tool.program.clone().into();
+                (vec![tool.program, tool.args], PathBuf::new(), PathBuf::new())
+            }
+            Work::Tests(filter) => {
                 let some = filter.is_some();
                 let command = crate::testing::command(&solution.path, filter);
                 let mut args = command.args;
                 match task {
                     Task::DebugTests => switches.push(command.wait),
                     Task::CoverTests => {
-                        let Some(tool) = crate::coverage::installed() else { return };
+                        let Some(tool) = crate::coverage::installed() else { return false };
                         let report = crate::coverage::place();
                         args = [crate::coverage::args(&tool, &report), vec!["dotnet".to_string()], args].concat();
                         switches.extend(crate::coverage::SWITCHES);
@@ -1544,38 +1602,43 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug | Task::Cover | Task::Profile => match self.configurations.chosen() {
-                Some(starts) => {
-                    let mut args = vec!["build".to_string()];
-                    if let Some(framework) = &starts.framework {
-                        args.extend(["--framework".to_string(), framework.clone()]);
-                    }
-                    let project = starts.project.clone();
-                    let dir = project.parent().unwrap_or(&project).to_path_buf();
-                    self.debugger.starts = Some(starts.clone());
-                    (args, project, dir)
-                }
-                None => return self.set_status("No project here can be run", cx),
-            },
         };
         if !self.save_dirty(window, cx) {
-            return;
+            return false;
         }
-        if matches!(task, Task::Cover | Task::CoverTests) {
+        if task == Task::CoverTests {
             self.coverage.began = Some(SystemTime::now());
         }
-        if task == Task::Debug {
-            self.debugger.since = Some(std::time::SystemTime::now());
-        }
-        let (job, mut events) = match Job::start(&args, &target, &dir, &switches) {
-            Ok(started) => started,
-            Err(error) => return self.set_status(format!("{error:#}"), cx),
+        let (said, started) = match other {
+            Some(command) => {
+                let started = Job::run(command).map_err(|error| error.context(format!("{label} did not start")));
+                (format!("> {}", args.join(" ")), started)
+            }
+            None => {
+                let said = format!("> dotnet {} {}", args.join(" "), target.display());
+                args.extend(log.as_deref().map(crate::build::switch));
+                (said, Job::start(&args, &target, &dir, &switches))
+            }
         };
-        self.output = Rc::new(vec![format!("> dotnet {} {}", args.join(" "), target.display()).into()]);
-        self.built.clear();
-        self.seen.clear();
-        let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
-        self.checked.retain(|path, _| open.contains(path));
+        let (job, mut events) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+                return false;
+            }
+        };
+        let goes_on = self.runs.goes_on();
+        self.builds.start(log.is_some().then_some(title), goes_on, self.scan.as_ref());
+        if goes_on {
+            // It adds to what the steps before it said.
+            Rc::make_mut(&mut self.output).extend([SharedString::default(), said.into()]);
+        } else {
+            self.output = Rc::new(vec![said.into()]);
+            self.built.clear();
+            self.seen.clear();
+            let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
+            self.checked.retain(|path, _| open.contains(path));
+        }
         self.list_problems();
         if !(matches!(task, Task::Test | Task::CoverTests) && self.panel == Some(Panel::Tests)) {
             if Settings::of(cx).show_output {
@@ -1588,7 +1651,8 @@ impl Workspace {
             self.look_for_hosts(window, cx);
         }
         self.stopped = false;
-        self.set_status(format!("{}…", task.label()), cx);
+        self.set_status(format!("{label}…"), cx);
+        let mut doing = Doing { task, label, log, run, covers };
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Take what else has arrived, so a flood costs one repaint.
@@ -1599,7 +1663,7 @@ impl Workspace {
                     batch.push(event);
                 }
                 let received = this.update_in(cx, |this, window, cx| {
-                    this.receive(task, &mut run, &mut covers, batch, window, cx)
+                    this.receive(&mut doing, batch, window, cx)
                 });
                 if received.is_err() {
                     break;
@@ -1607,22 +1671,20 @@ impl Workspace {
             }
         })
         .detach();
+        true
     }
 
-    fn receive(
-        &mut self,
-        task: Task,
-        run: &mut Option<TestRun>,
-        covers: &mut Option<PathBuf>,
-        batch: Vec<Event>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn receive(&mut self, doing: &mut Doing, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        let Doing { task, label, log, run, covers } = doing;
+        let (task, builds) = (*task, log.is_some());
         let output = Rc::make_mut(&mut self.output);
         let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
             match event {
                 Event::Line(line) => {
+                    if builds {
+                        self.builds.read(&line);
+                    }
                     if let Some(problem) = dotnet::parse_problem(&line) {
                         // MSBuild repeats every diagnostic in its summary.
                         let key = (
@@ -1655,15 +1717,16 @@ impl Workspace {
         if let Some(code) = exited {
             self.job = None;
             let status = match code {
-                _ if self.stopped => format!("{} stopped", task.label()),
-                Some(0) => format!("{} succeeded", task.label()),
-                Some(code) => format!("{} failed (exit code {code})", task.label()),
-                None => format!("{} was ended by a signal", task.label()),
+                _ if self.stopped => format!("{label} stopped"),
+                Some(0) => format!("{label} succeeded"),
+                Some(code) => format!("{label} failed (exit code {code})"),
+                None => format!("{label} was ended by a signal"),
             };
-            if task.label() == Task::Build.label() || run.is_some() {
+            if log.is_some() || run.is_some() {
                 self.put_label(status.clone(), cx);
             }
-            if task.label() == Task::Build.label() {
+            if let Some(log) = log.take() {
+                self.build_ended(log, code == Some(0), cx);
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
@@ -1681,16 +1744,9 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if task.runs() && code == Some(0) && !self.stopped => {
-                    match self.debugger.starts.take() {
-                        Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
-                        Some(starts) if task == Task::Cover => self.run_covered(starts, window, cx),
-                        Some(starts) if task == Task::Profile => self.run_profiled(starts, window, cx),
-                        Some(starts) => self.run_program(starts, How { task, report: None }, |_| {}, window, cx),
-                        None => {}
-                    }
-                }
+                None if task.runs() && code == Some(0) && !self.stopped => self.go_on(window, cx),
                 None => {
+                    self.runs.give_up();
                     if code != Some(0) && !self.stopped {
                         let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
@@ -1712,22 +1768,16 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether something runs that the solution's files are needed for.
+    /// Whether nothing else can be built or started yet. Programs that run do
+    /// not count.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.debugger.session.is_some() || self.runs()
+        self.job.is_some() || self.runs.is_starting()
     }
 
+    /// Stops everything.
     fn stop_job(&mut self, cx: &mut Context<Self>) {
-        // A program that was attached to may be what the job runs.
-        let only_detach = self.debugger.session.as_ref().is_some_and(|session| session.lets_go);
-        self.stop_debugging(cx);
-        self.stop_program(cx);
-        if only_detach {
-            return;
-        }
-        if let Some((_, job)) = &self.job {
-            self.stopped = true;
-            job.stop();
+        for (one, _) in self.stoppable() {
+            self.halt(&one, cx);
         }
     }
 
@@ -1841,10 +1891,6 @@ impl Workspace {
             })))
     }
 
-    fn render_output(&self) -> UniformList {
-        lines("output", self.output.clone()).track_scroll(&self.output_scroll)
-    }
-
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
             chosen_tab(shown == panel)
@@ -1884,7 +1930,7 @@ impl Workspace {
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
             | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins
-            | Panel::Http | Panel::Database | Panel::Docker => self.render_output(),
+            | Panel::Http | Panel::Database | Panel::Docker => self.render_output(cx),
             Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
@@ -1927,7 +1973,7 @@ impl Workspace {
             }
         };
         let list = list.flex_1().min_w_0().h_full().text_sm();
-        let list = if shown == Panel::Output { look::code(list, cx) } else { list };
+
         card(cx)
             .child(
                 header()
@@ -1944,7 +1990,7 @@ impl Workspace {
                         )
                     })
                     .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
-                    .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
+                    .when(shown == Panel::Run, |row| row.child(self.render_run_tabs(cx)))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
                     .when(shown == Panel::Problems, |row| row.child(self.render_kinds(cx)))
@@ -1985,6 +2031,7 @@ impl Workspace {
                         _ if shown == Panel::Http => row.child(self.render_http(cx)),
                         _ if shown == Panel::Database => row.child(self.render_database(cx)),
                         _ if shown == Panel::Docker => row.child(self.render_docker(cx)),
+                        _ if shown == Panel::Output => row.child(self.render_build(look::code(list, cx), cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -2018,6 +2065,9 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::clean_up))
+            .on_action(cx.listener(Self::build_project))
+            .on_action(cx.listener(Self::rebuild_solution))
+            .on_action(cx.listener(Self::clean_solution))
             .on_action(cx.listener(Self::next_error))
             .on_action(cx.listener(Self::previous_error))
             .on_action(cx.listener(Self::open_solution))
@@ -2097,7 +2147,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StepInto, _, cx| this.go("stepIn", cx)))
             .on_action(cx.listener(|this, _: &StepOut, _, cx| this.go("stepOut", cx)))
             .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_job(cx)))
+            .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(|this, _: &Back, w, cx| this.walk(false, w, cx)))
             .on_action(cx.listener(|this, _: &Forward, w, cx| this.walk(true, w, cx)))
             .size_full()
@@ -2353,6 +2403,7 @@ fn keep_expanded(old: &TreeItem, new: &TreeItem) {
 }
 
 /// A list of printed lines.
+
 fn lines(id: &'static str, lines: Rc<Vec<SharedString>>) -> UniformList {
     uniform_list(id, lines.len(), move |range, _, _| {
         range.map(|i| div().px_3().whitespace_nowrap().child(lines[i].clone())).collect()

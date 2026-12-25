@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod analysis;
+mod build;
 mod bookmarks;
 mod configurations;
 mod coverage;
@@ -40,11 +41,15 @@ mod refactor;
 mod search;
 mod settings;
 mod snippets;
+mod sources;
 mod split;
 mod terminal;
 mod testing;
 mod scratches;
 mod versions;
+
+/// What a project targets that is built with the SDK that is there.
+const TARGET: &str = "<TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>";
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
