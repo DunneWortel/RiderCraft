@@ -92,6 +92,7 @@ impl Workspace {
             _ => None,
         };
         let whole = matches!(row, Row::Solution | Row::Group(_));
+        let tidied = row.clone();
 
         let mut adds: Vec<Option<PopupMenuItem>> = Vec::new();
         if whole {
@@ -187,6 +188,16 @@ impl Workspace {
                 items
             }
         };
+        let mut more = more;
+        if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
+            let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
+                this.clean_up_files(this.cleanable(&tidied), window, cx)
+            }));
+            if !more.is_empty() {
+                more.push(None);
+            }
+            more.push(Some(clean));
+        }
         [adds, more]
     }
 

@@ -419,7 +419,7 @@ fn nest(symbol: &mut Value, text: &Rope) {
 }
 
 /// The lines that differ between two texts, as edits to the old one.
-fn line_edits(old: &str, new: &str) -> Vec<TextEdit> {
+pub fn line_edits(old: &str, new: &str) -> Vec<TextEdit> {
     let diff = similar::TextDiff::from_lines(old, new);
     let text = Rope::from_str(old);
     let (before, after) = (diff.old_slices(), diff.new_slices());

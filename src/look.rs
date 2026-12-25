@@ -104,6 +104,7 @@ pub const UNCOVERED: Shade = Shade(0xb3474b, 0xe8686b);
 /// How much of the time a method took.
 pub const HEAT: Shade = Shade(0xc77d55, 0xe08855);
 pub const WARNING: Shade = Shade(0xd9b72b, 0xe0a100);
+pub const SUGGESTION: Shade = Shade(0x4e9d6c, 0x55a76a);
 /// On breakpoints that the debugger found code for.
 pub const CHECK: Shade = Shade(0xdfe1e5, 0xffffff);
 /// Values shown behind the code.

@@ -7,7 +7,10 @@ use gpui_kit::component::{
 };
 
 use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, *};
-use crate::settings::{Appears, Look, Update};
+use crate::{
+    inspections::{RULES, Strength},
+    settings::{Appears, Look, Update},
+};
 
 actions!([ShowSettings]);
 
@@ -27,8 +30,11 @@ enum Kind {
     Update,
     Theme,
     Preview,
+    /// One of the inspections.
+    Inspection(usize),
 }
 
+#[derive(Clone, Copy)]
 struct Row {
     label: &'static str,
     note: &'static str,
@@ -64,7 +70,21 @@ const LOOK: &str = "Appearance & Behavior";
 const EDITOR: &str = "Editor";
 const KEYMAP: usize = 3;
 const TEMPLATES: usize = 7;
-const PLUGINS: usize = 8;
+const PLUGINS: usize = 10;
+
+/// The switch for the whole solution, then each inspection.
+const INSPECTIONS: [Row; RULES.len() + 1] = {
+    let note = "Lists errors and warnings of files that are not open, and finds what is used nowhere.";
+    let first = row("Look for problems in the whole solution", note, Kind::Flag(|s| &mut s.solution_wide));
+    let mut rows = [first; RULES.len() + 1];
+    let mut at = 0;
+    while at < RULES.len() {
+        rows[at + 1] = row(RULES[at].name, "", Kind::Inspection(at));
+        at += 1;
+    }
+    rows
+};
+
 const SECTIONS: &[Section] = &[
     Section {
         under: LOOK,
@@ -134,6 +154,22 @@ const SECTIONS: &[Section] = &[
         ],
     },
     Section { under: EDITOR, name: "Live Templates", rows: &[] },
+    Section { under: EDITOR, name: "Inspection Severity", rows: &INSPECTIONS },
+    Section {
+        under: EDITOR,
+        name: "Code Cleanup",
+        rows: &[
+            row("Remove usings that are not needed", "", Kind::Flag(|s| &mut s.cleanup.usings)),
+            row("Sort usings", "Those of System come first.", Kind::Flag(|s| &mut s.cleanup.sort)),
+            row("Remove redundant code", "What the inspections call redundant or empty.", Kind::Flag(|s| &mut s.cleanup.redundant)),
+            row(
+                "Apply the code style",
+                "Qualifiers, modifiers and names as the .editorconfig wants them.",
+                Kind::Flag(|s| &mut s.cleanup.style),
+            ),
+            row("Reformat code", "", Kind::Flag(|s| &mut s.cleanup.format)),
+        ],
+    },
     Section { under: "", name: "Plugins", rows: &[] },
     Section {
         under: "",
@@ -315,6 +351,23 @@ impl Preferences {
                 let choice = self.choice(at, self.draft.update, choices, cx, |draft, to| draft.update = to);
                 line.child(label(180.)).child(choice)
             }
+            Kind::Inspection(rule) => {
+                let rule = &RULES[rule];
+                let now = self.draft.inspections.get(rule.id).copied().unwrap_or(rule.usual);
+                let choices = [
+                    ("Don't show", Strength::Off),
+                    ("Hint", Strength::Hint),
+                    ("Suggestion", Strength::Suggestion),
+                    ("Warning", Strength::Warning),
+                    ("Error", Strength::Error),
+                ];
+                line.child(label(380.)).child(self.choice(at, now, choices, cx, move |draft, to| {
+                    match to == rule.usual {
+                        true => draft.inspections.remove(rule.id),
+                        false => draft.inspections.insert(rule.id.into(), to),
+                    };
+                }))
+            }
             Kind::Preview => {
                 let draft = &self.draft;
                 let size = draft.code_size.clamp(6., 40.);
@@ -475,6 +528,8 @@ impl Workspace {
     pub(super) fn apply_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let wraps = settings.soft_wrap;
         let before = Settings::of(cx).plugins.clone();
+        let now = Settings::of(cx);
+        let looks = settings.solution_wide != now.solution_wide || settings.inspections != now.inspections;
         settings.set(cx);
         keymap::bind(cx);
         self.turn_plugins(&before, window, cx);
@@ -489,6 +544,11 @@ impl Workspace {
             });
         }
         self.peek = None;
+        if looks {
+            self.analyse(cx);
+            self.look_over(cx);
+            (0..self.documents.len()).for_each(|index| self.check(index, Duration::ZERO, cx));
+        }
         cx.notify();
         window.refresh();
     }

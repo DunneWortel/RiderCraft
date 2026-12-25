@@ -64,12 +64,16 @@ impl Workspace {
             let same = same && !csharp::name_at(&text, cursor).is_empty();
             let places = same.then(|| buffer.same(&text, cursor));
             let fixes = bulb.then(|| buffer.fixes(&text, cursor..cursor));
+            let own = this.update(cx, |this, cx| this.own_fixes(&text, cursor..cursor, cx)).ok().filter(|_| bulb);
             if let Some(places) = places {
                 let places = places.await.unwrap_or_default();
                 this.update(cx, |this, cx| this.mark(places, cx)).ok();
             }
             if let Some(fixes) = fixes {
-                let fixes = fixes.await.unwrap_or_default();
+                let mut fixes = fixes.await.unwrap_or_default();
+                if let Some(own) = own {
+                    fixes.extend(own.await);
+                }
                 this.update(cx, |this, cx| this.light(id, row, &fixes, cx)).ok();
             }
         });

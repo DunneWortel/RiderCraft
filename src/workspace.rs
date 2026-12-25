@@ -52,7 +52,9 @@ use crate::{
     solution::{self, Needs, Node, Project, Scan},
 };
 
+mod analysis;
 mod attach;
+mod cleanup;
 mod blame;
 mod breakpoints;
 mod changes;
@@ -92,7 +94,9 @@ mod views;
 #[cfg(test)]
 mod tests;
 
+use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
+use cleanup::CleanUp;
 use blame::Annotate;
 use changes::Peek;
 use commit::{Committing, ShowCommit};
@@ -305,10 +309,11 @@ pub struct Workspace {
     recent: Recent,
     /// The places of a live template that are still to be filled in.
     filling: Option<(Entity<EditorState>, Filling)>,
-    /// What the panel lists: `checked`, then `built` for the other files.
+    /// What the panel lists, of all that `list_problems` puts together.
     problems: Rc<Vec<Problem>>,
     built: Vec<Problem>,
     checked: BTreeMap<PathBuf, Vec<Problem>>,
+    analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
     find: Find,
@@ -390,6 +395,7 @@ impl Workspace {
             problems: Rc::default(),
             built: Vec::new(),
             checked: BTreeMap::new(),
+            analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
             find: Find::new(window, cx),
@@ -487,6 +493,7 @@ impl Workspace {
         }
         self.scan = Some(scan);
         self.list_tests(cx);
+        self.look_over(cx);
         cx.notify();
     }
 
@@ -636,7 +643,7 @@ impl Workspace {
         (self._server, self._fsharp) = (gpui_kit::Task::ready(()), gpui_kit::Task::ready(()));
         self.fsharp_status = SharedString::default();
         self.checked.clear();
-        self.list_problems();
+        self.forget_analysis();
         for document in &mut self.documents {
             document.buffer = None;
         }
@@ -708,7 +715,12 @@ impl Workspace {
                         }
                         return;
                     }
-                    lsp::Event::Loaded => this.set_server_status(language, format!("{name}: ready"), cx),
+                    lsp::Event::Loaded => {
+                        this.set_server_status(language, format!("{name}: ready"), cx);
+                        if language == Language::CSharp {
+                            this.analyse(cx);
+                        }
+                    }
                     lsp::Event::Refresh => {}
                     lsp::Event::Exited => {
                         this.set_server(language, None);
@@ -819,9 +831,19 @@ impl Workspace {
         }
         let (editor, path) = (document.editor.clone(), document.path.clone());
         let page = document.page.clone();
+        let own = analysis::is_csharp(&path) && !document.generated();
         document._check = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let text = editor.read_with(cx, |editor, _| editor.text().clone());
+            let own = own.then(|| {
+                let about = this.read_with(cx, |this, cx| (Settings::of(cx).inspections.clone(), this.unused_in(&path)));
+                let (path, text) = (path.clone(), text.clone());
+                cx.background_spawn(async move {
+                    let Ok((strengths, unused)) = about else { return Vec::new() };
+                    let found = analysis::inspect(&path, &text.to_string(), &strengths, unused);
+                    found.iter().map(|one| one.diagnostic(&text)).collect()
+                })
+            });
             let found = match &buffer {
                 Some(buffer) => buffer.diagnostics(&text).await,
                 None => Ok(markup::problem(&text.to_string()).into_iter().map(|(at, message)| lsp_types::Diagnostic {
@@ -829,10 +851,13 @@ impl Workspace {
                     ..lsp_types::Diagnostic::new_simple(lsp_types::Range::new(at, at), message)
                 }).collect()),
             };
-            let found = match found {
+            let mut found = match found {
                 Ok(found) => found,
                 Err(error) => return log::warn!("checking {}: {error:#}", path.display()),
             };
+            if let Some(own) = own {
+                found.extend(own.await);
+            }
             this.update(cx, |this, cx| {
                 let problems = found.iter().filter_map(|d| Problem::from_diagnostic(&path, d)).collect();
                 this.checked.insert(path, problems);
@@ -874,10 +899,6 @@ impl Workspace {
         });
     }
 
-    fn list_problems(&mut self) {
-        let elsewhere = self.built.iter().filter(|p| !self.checked.contains_key(&p.path));
-        self.problems = Rc::new(self.checked.values().flatten().chain(elsewhere).cloned().collect());
-    }
 
     // Documents
 
@@ -1145,6 +1166,7 @@ impl Workspace {
         let saved = document.save(cx)?;
         if saved {
             self.saved_at(index, cx);
+            self.look_over(cx);
             if of_solution {
                 self.refresh(window, cx);
             } else {
@@ -1534,11 +1556,11 @@ impl Workspace {
                 None => format!("{} was ended by a signal", task.label()),
             };
             if task.label() == Task::Build.label() {
-                let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
             }
-            if Settings::of(cx).show_problems && self.problems.iter().any(|p| p.severity == Severity::Error) {
+            if Settings::of(cx).show_problems && self.built.iter().any(|p| p.severity == Severity::Error) {
                 self.panel = Some(Panel::Problems);
             }
             // Tests that did not come to run leave nothing.
@@ -1562,7 +1584,7 @@ impl Workspace {
                 }
                 None => {
                     if code != Some(0) && !self.stopped {
-                        let errors = self.problems.iter().filter(|p| p.severity == Severity::Error).count();
+                        let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
                         let notice = match errors {
                             0 => notice.action("Show Output", |this, _, cx| this.show_panel(Panel::Output, cx)),
@@ -1771,10 +1793,7 @@ impl Workspace {
                         .map(|i| {
                             let problem = problems[i].clone();
                             let this = this.clone();
-                            let icon = match problem.severity {
-                                Severity::Error => icons::ERROR,
-                                Severity::Warning => icons::WARNING,
-                            };
+                            let icon = analysis::icon(problem.severity);
                             let file = problem.path.file_name().unwrap_or_default().to_string_lossy();
                             let place = format!("{file}:{}", problem.line);
                             div()
@@ -1791,10 +1810,7 @@ impl Workspace {
                                 .child(format!("{}  {}", problem.code, problem.message))
                                 .child(div().text_color(cx.theme().muted_foreground).child(place))
                                 .on_click(move |_, window, cx| {
-                                    let at = Position::new(
-                                        problem.line.saturating_sub(1),
-                                        problem.column.saturating_sub(1),
-                                    );
+                                    let at = analysis::place(&problem);
                                     this.update(cx, |this, cx| {
                                         this.open_file(&problem.path, Some(at), window, cx)
                                     })
@@ -1825,10 +1841,7 @@ impl Workspace {
                     .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
-                    .when(shown == Panel::Problems && !self.problems.is_empty(), |row| {
-                        let count = self.problems.len().to_string();
-                        row.child(div().text_sm().text_color(cx.theme().muted_foreground).child(count))
-                    })
+                    .when(shown == Panel::Problems, |row| row.child(self.render_kinds(cx)))
                     .child(div().flex_1())
                     .child(
                         frame::tool("hide-panel", icons::HIDE, 24., "Hide", true)
@@ -1890,6 +1903,9 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_plugin_command))
+            .on_action(cx.listener(Self::clean_up))
+            .on_action(cx.listener(Self::next_error))
+            .on_action(cx.listener(Self::previous_error))
             .on_action(cx.listener(Self::open_solution))
             .on_action(cx.listener(Self::new_solution))
             .on_action(cx.listener(Self::open_chosen))

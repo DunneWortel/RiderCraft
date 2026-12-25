@@ -479,6 +479,7 @@ impl Workspace {
             .whitespace_nowrap()
             .children(Settings::of(cx).breadcrumb.then(|| self.render_breadcrumb(cx)))
             .child(div().flex_1().min_w_0().flex().justify_end().child(div().truncate().child(self.status.clone())))
+            .children(self.render_errors(cx))
             .children(ready)
             .children(place)
     }

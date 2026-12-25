@@ -497,7 +497,7 @@ impl Workspace {
 }
 
 impl Report {
-    fn rename(old: String, new: String, preview: Preview) -> Self {
+    pub(super) fn rename(old: String, new: String, preview: Preview) -> Self {
         Self {
             done: format!("Renamed {old} to {new}"),
             failed: "Nothing was renamed",

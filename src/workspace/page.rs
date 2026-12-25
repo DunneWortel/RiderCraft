@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{Document, Task, Workspace, breakpoints, code::Place, frame, testing};
+use super::{Document, Task, Workspace, analysis, breakpoints, code::Place, frame, testing};
 use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
@@ -418,10 +418,11 @@ impl Workspace {
         }
         let at = marks.at.as_ref().filter(|(path, ..)| *path == document.path).map(|(_, row, _)| *row);
         let mut problems: Vec<_> = self.checked.get(&document.path).into_iter().flatten().collect();
-        problems.sort_by_key(|problem| problem.severity == Severity::Error);
+        // The worst are painted last.
+        problems.sort_by_key(|problem| std::cmp::Reverse(problem.severity as u8));
         let problems: Vec<_> = problems
             .iter()
-            .map(|p| (p.line.saturating_sub(1) as usize, if p.severity == Severity::Error { look::ERROR } else { look::WARNING }))
+            .map(|p| (p.line.saturating_sub(1) as usize, analysis::color(p.severity)))
             .collect();
         let settings = Settings::of(cx).clone();
         let line_height = look::code_line(cx);
@@ -610,7 +611,8 @@ impl Workspace {
     pub(super) fn render_tally(&self, document: &Document, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let problems = self.checked.get(&document.path)?;
         let count = |severity| problems.iter().filter(|problem| problem.severity == severity).count();
-        let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
+        let (errors, warnings, suggestions) =
+            (count(Severity::Error), count(Severity::Warning), count(Severity::Suggestion));
         let of = |icon: icons::Glyph, count: usize| {
             (count > 0).then(|| h_flex().gap(px(3.)).child(icon.sized(14.)).child(count.to_string()))
         };
@@ -638,6 +640,7 @@ impl Workspace {
                         .gap(px(5.))
                         .children(of(icons::ERROR, errors))
                         .children(of(icons::WARNING, warnings))
+                        .children(of(icons::SUGGESTION, suggestions))
                         .child(
                             h_flex()
                                 .gap(px(1.))

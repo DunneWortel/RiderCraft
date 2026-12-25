@@ -115,6 +115,7 @@ glyphs! {
     RERUN = 16. "expui/run/rerun",
     ERROR = 16. "expui/status/error",
     WARNING = 16. "own/warning",
+    SUGGESTION = 16. "own/suggestion",
     // Beside questions.
     QUESTION = 24. "own/question",
     CAUTION = 24. "own/caution",

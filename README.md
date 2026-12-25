@@ -236,6 +236,8 @@ Rider do not work.
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |
 | Ctrl+K, Ctrl+D | Format the file |
+| Ctrl+K, Ctrl+E | Clean up the code of the file |
+| Alt+Shift+Page Down / Page Up | Next, previous error in the solution |
 | Ctrl+/, Ctrl+Shift+/ | Make the lines, or what is selected, a comment or code again |
 | Ctrl+D | Repeat the line or the selection |
 | Alt+Up, Alt+Down | Move the lines |

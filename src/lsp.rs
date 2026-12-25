@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc,
     },
     thread,
@@ -136,6 +136,8 @@ struct Inner {
     waiting: Mutex<Option<HashMap<i64, Reply>>>,
     next: AtomicI64,
     capabilities: OnceLock<Value>,
+    /// Looks at all files of the solution, not only at the open ones.
+    whole: AtomicBool,
 }
 
 impl Client {
@@ -275,6 +277,7 @@ impl Client {
             out,
             waiting: Mutex::new(Some(HashMap::new())),
             next: AtomicI64::new(1),
+            whole: AtomicBool::new(false),
             capabilities: OnceLock::new(),
         }))
     }
@@ -307,6 +310,14 @@ impl Client {
 
     pub fn notify(&self, method: &str, params: Value) {
         self.send(json!({ "method": method, "params": params }));
+    }
+
+    /// Has the server look at the whole solution, or only at the open files.
+    pub fn cover_solution(&self, on: bool) {
+        if self.0.whole.swap(on, Ordering::Relaxed) != on {
+            // It then asks for its settings again.
+            self.notify("workspace/didChangeConfiguration", json!({ "settings": null }));
+        }
     }
 
     /// The names behind the numbers in semantic tokens.
@@ -392,7 +403,10 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
         let params = &message["params"];
         let result = match method {
             // Null means "use your default", one per setting asked for.
-            "workspace/configuration" => params["items"].as_array().into_iter().flatten().map(setting).collect(),
+            "workspace/configuration" => {
+                let whole = inner.whole.load(Ordering::Relaxed);
+                params["items"].as_array().into_iter().flatten().map(|item| setting(item, whole)).collect()
+            }
             // The server for Razor leaves its HTML to the editor.
             "textDocument/completion" => {
                 let pages = inner.pages.lock().unwrap();
@@ -418,10 +432,13 @@ const HINTS: [&str; 6] = [
 ];
 
 /// What the server asks about one setting: names beside arguments, and types
-/// beside what is declared with `var`.
-fn setting(item: &Value) -> Value {
+/// beside what is declared with `var`. `whole` has it check all files.
+fn setting(item: &Value, whole: bool) -> Value {
     let name = item["section"].as_str().unwrap_or_default();
     log::debug!("C# server asks for {name}");
+    if whole && name.ends_with("diagnostics_scope") {
+        return "fullSolution".into();
+    }
     match name.split_once("|inlay_hints.") {
         Some((_, name)) => HINTS.contains(&name).into(),
         None => Value::Null,
@@ -467,7 +484,7 @@ pub fn path(uri: &str) -> Option<PathBuf> {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -490,7 +507,7 @@ mod tests {
     }
 
     /// Builds what the servers want to know about a project in a new folder.
-    fn restored(name: &str, project: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    pub(crate) fn restored(name: &str, project: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ridercraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (file, text) in files {

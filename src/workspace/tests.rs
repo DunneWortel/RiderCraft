@@ -20,6 +20,7 @@ use crate::{
     lsp::{self, Client},
 };
 
+mod analysis;
 mod configurations;
 mod coverage;
 mod editing;

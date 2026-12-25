@@ -25,13 +25,16 @@ use ropey::Rope;
 use serde_json::Value;
 
 use super::{
-    Annotate, Panel, Workspace,
+    Annotate, Panel, Workspace, analysis,
+    cleanup::CleanUp,
     debug::{JumpToCursor, RunToCursor},
     refactor::{Preview, Report},
     testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
 };
 use crate::{
     csharp::{self, Buffer, Change},
+    inspections,
+    settings::Settings,
     document,
     find::Match,
     lsp,
@@ -218,9 +221,14 @@ impl Workspace {
             return Task::ready(Ok(Default::default()));
         }
         let answer = place.buffer.fixes(&place.text, range.clone());
+        let own = self.own_fixes(&place.text, range.clone(), cx);
         self.set_status("Looking for fixes…", cx);
         cx.spawn(async move |this, cx| {
-            let found = answer.await;
+            let (found, own) = (answer.await, own.await);
+            let found = match found {
+                Err(_) if !own.is_empty() => Ok(own),
+                found => found.map(|found| found.into_iter().chain(own).collect::<Vec<_>>()),
+            };
             this.update(cx, |this, cx| {
                 let editor = place.editor.read(cx);
                 let moved = *editor.text() != place.text || editor.selected_range() != range;
@@ -236,10 +244,27 @@ impl Workspace {
         })
     }
 
+    /// What the app's own inspections have to offer in the open file.
+    pub(super) fn own_fixes(&self, text: &Rope, range: Range<usize>, cx: &App) -> Task<Vec<Value>> {
+        let path = self.documents.get(self.active).map(|document| document.path.clone());
+        let Some(path) = path.filter(|path| analysis::is_csharp(path)) else { return Task::ready(Vec::new()) };
+        let Ok(uri) = lsp::uri(&path) else { return Task::ready(Vec::new()) };
+        let (own, text) = (Settings::of(cx).inspections.clone(), text.clone());
+        cx.background_spawn(async move {
+            inspections::fixes(&text, &uri, &range, &inspections::for_file(&path, &own))
+        })
+    }
+
     fn apply_fix(&mut self, fix: Value, seen: &Rope, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Place { buffer, text, .. }) = self.place(cx) else { return };
         if text != *seen {
             return self.set_status("Nothing was changed: the file changed in the meantime", cx);
+        }
+        if let (Some(name), Some(at)) = (fix["rename"].as_str(), fix["at"].as_u64()) {
+            let old = csharp::name_at(&text, at as usize).to_string();
+            self.set_status(format!("Renaming {old} to {name}…"), cx);
+            let report = Report::rename(old, name.into(), Preview::Settings);
+            return self.carry_out(buffer.rename(&text, at as usize, name), report, window, cx);
         }
         let title = fix["title"].as_str().unwrap_or_default();
         let report = Report {
@@ -414,6 +439,7 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile))
+        .menu_with_disabled("Code Cleanup", readonly, Box::new(CleanUp))
         .separator()
         .menu_with_disabled("Run Tests", !tested, Box::new(RunTestsHere))
         .menu_with_disabled("Debug Tests", !tested, Box::new(DebugTestsHere))

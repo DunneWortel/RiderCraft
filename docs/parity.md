@@ -32,6 +32,9 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
 | Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
 | Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |
+| Solution-wide analysis | Errors, warnings and suggestions of all files, listed as Roslyn and the inspections find them; next and previous error; the count of errors in the status bar | test |
+| Inspections | 28 of Rider's own beside those of Roslyn, with fixes, strengths in the settings and `ReSharper disable` comments; Rider has over a thousand | test |
+| Code cleanup | Unneeded usings, their order, redundant code, code style and formatting, for a file, folder, project or the solution; what it does is set once, there are no profiles | test, server |
 | Format file | Yes | test, server |
 | Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
 | Find in files | Case, whole words, regular expressions; no file mask | window, test |
