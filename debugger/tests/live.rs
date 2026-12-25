@@ -1016,7 +1016,7 @@ fn what_is_said_about_members_changes() {
 
         // Another text, one that comes, one that goes, a name and values.
         let edit = [
-            ("[System.ComponentModel.Description(\"old\")]", "[System.ComponentModel.Description(\"new\"), Serializable]"),
+            ("[System.ComponentModel.Description(\"old\")]", "[System.ComponentModel.Description(\"new\"), System.ComponentModel.Category(\"kind\")]"),
             ("    [Obsolete(\"gone soon\")]\n", ""),
             ("Say(int times = 2) => $\"{times} ", "Say(int count = 3) => $\"{count} "),
             ("const int Most = 10", "const int Most = 11"),

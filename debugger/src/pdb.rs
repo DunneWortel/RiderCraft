@@ -64,6 +64,8 @@ pub enum Import {
 
 const ASYNC_STEPPING: [u8; 16] =
     [0xC5, 0x2A, 0xFD, 0x54, 0x25, 0xE9, 0x1A, 0x40, 0x9C, 0x2A, 0xF9, 0x4F, 0x17, 0x10, 0x72, 0xF8];
+const TUPLE_NAMES: [u8; 16] =
+    [0x71, 0xDF, 0x9F, 0xED, 0x79, 0x88, 0x47, 0x47, 0x8E, 0xD3, 0xFE, 0x5E, 0xDE, 0x3C, 0xE7, 0x10];
 const HOISTED_SCOPES: [u8; 16] =
     [0x1E, 0xA6, 0xA9, 0x6D, 0xC7, 0xF8, 0x74, 0x48, 0xBE, 0x62, 0x68, 0xBC, 0x56, 0x30, 0xDF, 0x71];
 
@@ -383,6 +385,22 @@ impl Pdb {
         found
     }
 
+    /// What the parts of the tuples in variables are called, by variable.
+    pub fn tuple_names(&self, method: u32, offset: u32) -> Vec<(String, Vec<Option<String>>)> {
+        let pdb = &self.metadata;
+        let mut found = Vec::new();
+        for scope in self.scopes(method, offset) {
+            for row in self.owned(scope, 2, LOCAL_VARIABLE) {
+                let Some(names) = self.info_of(token(LOCAL_VARIABLE, row), TUPLE_NAMES) else { continue };
+                let names = names.strip_suffix(&[0]).unwrap_or(names).split(|byte| *byte == 0);
+                let names = names.map(|name| Some(String::from_utf8_lossy(name).into_owned()));
+                let names = names.map(|name| name.filter(|name| !name.is_empty())).collect();
+                found.push((pdb.string(LOCAL_VARIABLE, row, 2).to_string(), names));
+            }
+        }
+        found
+    }
+
     fn owned(&self, scope: u32, column: usize, table: u8) -> std::ops::Range<u32> {
         let pdb = &self.metadata;
         let start = pdb.cell(LOCAL_SCOPE, scope, column);
@@ -462,10 +480,13 @@ impl Pdb {
     }
 
     fn debug_info(&self, method: u32, kind: [u8; 16]) -> Option<&[u8]> {
+        self.info_of(token(METHOD, self.row(method)), kind)
+    }
+
+    fn info_of(&self, of: u32, kind: [u8; 16]) -> Option<&[u8]> {
         let pdb = &self.metadata;
         let rows = 1..=pdb.rows(CUSTOM_DEBUG);
-        let method = token(METHOD, self.row(method));
-        let mut rows = rows.filter(|row| pdb.coded(CUSTOM_DEBUG, *row, 0) == method);
+        let mut rows = rows.filter(|row| pdb.coded(CUSTOM_DEBUG, *row, 0) == of);
         rows.find(|row| pdb.guid(CUSTOM_DEBUG, *row, 1) == kind).map(|row| pdb.blob(CUSTOM_DEBUG, row, 2))
     }
 

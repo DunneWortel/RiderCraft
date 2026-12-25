@@ -55,28 +55,39 @@ impl Eval<'_> {
 
     fn call_group(&mut self, group: &Group, args: &[Val]) -> Result<Val> {
         let methods = self.engine.all_methods(&group.ty, &group.name);
-        // `Select` also gives the position, which most methods do not take.
-        for count in (1..=args.len()).rev() {
-            let wanted: Vec<Option<&Val>> = args[..count].iter().map(Some).collect();
-            let Some(choice) = self.engine.choose(&methods, &wanted, &group.types) else { continue };
-            let mut ready = self.engine.arrange(&choice, &args[..count])?;
-            if !choice.method.signature.is_static {
-                ready.insert(0, group.this.clone().context("no object to call it on")?);
-            }
-            return self.engine.call(&choice.method, &choice.types, &ready);
+        let wanted: Vec<Option<&Val>> = args.iter().map(Some).collect();
+        let choice = self.engine.choose(&methods, &wanted, &group.types);
+        let choice = choice.with_context(|| {
+            format!("the arguments do not fit {}.{}", self.engine.units.name(&group.ty), group.name)
+        })?;
+        let mut ready = self.engine.arrange(&choice, args)?;
+        if !choice.method.signature.is_static {
+            ready.insert(0, group.this.clone().context("no object to call it on")?);
         }
-        bail!("the arguments do not fit {}.{}", self.engine.units.name(&group.ty), group.name)
+        self.engine.call(&choice.method, &choice.types, &ready)
     }
 
-    fn apply_lambda(&mut self, lambda: Node, args: &[Val]) -> Result<Val> {
-        let names = match lambda.child_by_field_name("parameters") {
+    /// How many parameters a lambda has; others have one as far as is known.
+    pub(super) fn takes(&self, code: &Code) -> usize {
+        match code {
+            Code::Lambda(lambda) => self.parameters(*lambda).len(),
+            _ => 1,
+        }
+    }
+
+    fn parameters(&self, lambda: Node) -> Vec<String> {
+        match lambda.child_by_field_name("parameters") {
             Some(one) if one.kind() != "parameter_list" => vec![self.text(one).to_string()],
             Some(list) => {
                 let list = named(list).into_iter();
                 list.map(|one| self.text(one.child_by_field_name("name").unwrap_or(one)).to_string()).collect()
             }
             None => Vec::new(),
-        };
+        }
+    }
+
+    fn apply_lambda(&mut self, lambda: Node, args: &[Val]) -> Result<Val> {
+        let names = self.parameters(lambda);
         ensure!(names.len() <= args.len(), "the lambda has too many parameters");
         let before = self.vars.len();
         for (name, arg) in names.iter().zip(args) {

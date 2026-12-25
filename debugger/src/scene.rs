@@ -34,6 +34,8 @@ pub struct Scene {
     pub types: Vec<(String, Ty)>,
     pub imports: Vec<Import>,
     pub unit: usize,
+    /// Where the code is, if it is about code.
+    pub spot: Option<Spot>,
 }
 
 impl Engine {
@@ -62,6 +64,7 @@ impl Engine {
             types: scene.types.clone(),
             imports: scene.imports.clone(),
             unit: scene.unit,
+            spot: scene.spot.clone(),
         }
     }
 
@@ -94,7 +97,8 @@ impl Engine {
                 _ => own,
             }
         });
-        Scene { owner: Some(owner), types, imports: imports.unwrap_or_default(), unit: spot.unit, ..Scene::default() }
+        let imports = imports.unwrap_or_default();
+        Scene { owner: Some(owner), types, imports, unit: spot.unit, spot: Some(spot.clone()), ..Scene::default() }
     }
 
     fn running_scene(&self, thread: u32, index: usize) -> Result<Scene> {
