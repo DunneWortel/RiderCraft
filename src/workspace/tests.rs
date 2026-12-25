@@ -750,6 +750,33 @@ fn text_is_found_in_all_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_mask_and_a_scope_narrow_the_search(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/Models/User.cs", "// two\n");
+    sample.write("App/Models/User.g.cs", "// two\n");
+    sample.write("App/Notes.md", "two\n");
+    let (this, cx) = sample.open(cx);
+    cx.simulate_keystrokes("secondary-shift-f");
+    cx.simulate_input("two");
+    wait_for_matches(cx);
+    let files = |cx: &VisualTestContext| {
+        matches(&this, cx).iter().map(|found| found.split(':').next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let all = files(cx);
+    assert!(all.contains(&"Notes.md".to_string()) && all.contains(&"Program.cs".to_string()), "{all:?}");
+
+    this.update_in(cx, |this, window, cx| this.find.set_mask("*.cs, !*.g.cs", window, cx));
+    wait_for_matches(cx);
+    assert_eq!(files(cx), ["User.cs", "Program.cs"]);
+    this.update_in(cx, |this, window, cx| this.find_in(crate::workspace::find::Scope::Folder(sample.path("App/Models")), window, cx));
+    wait_for_matches(cx);
+    assert_eq!(files(cx), ["User.cs"]);
+    this.update_in(cx, |this, window, cx| this.find_in(crate::workspace::find::Scope::Project(sample.path("App/App.csproj")), window, cx));
+    wait_for_matches(cx);
+    assert_eq!(files(cx), ["User.cs", "Program.cs"]);
+}
+
+#[gpui_kit::test]
 fn matches_are_replaced_in_all_files(cx: &mut TestAppContext) {
     let sample = Sample::new();
     sample.write("App/Models/User.cs", "class User;\r\n// 😀 two of two\r\n");

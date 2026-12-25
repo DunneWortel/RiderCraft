@@ -106,7 +106,7 @@ use compare::{Compare, NextChange, PreviousChange};
 use configurations::{ConfigurationEditor, EditConfigurations};
 use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
 use find::{
-    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
+    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, Scope, match_list,
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
@@ -468,6 +468,7 @@ impl Workspace {
                     this.configurations = Configurations::load(&scan);
                     this.usages = None;
                     this.find.clear();
+                    this.find.scope = Scope::Solution;
                     this.packages.clear();
                     this.tests = Tests::default();
                     this.clear_coverage(cx);

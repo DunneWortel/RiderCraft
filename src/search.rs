@@ -465,16 +465,30 @@ fn item((hit, ranges): &Listed, quiet: Hsla, marked: Hsla) -> CommandItem {
     })
 }
 
-/// Every file of a solution, once.
-pub fn paths(scan: &Scan) -> Vec<PathBuf> {
-    fn collect(nodes: &[Node], into: &mut Vec<PathBuf>) {
-        for node in nodes {
-            match node {
-                Node::Dir { children, .. } => collect(children, into),
-                Node::File(path) => into.push(path.clone()),
-            }
+fn collect(nodes: &[Node], into: &mut Vec<PathBuf>) {
+    for node in nodes {
+        match node {
+            Node::Dir { children, .. } => collect(children, into),
+            Node::File(path) => into.push(path.clone()),
         }
     }
+}
+
+/// Every file of the project at `path`.
+pub fn paths_of(scan: &Scan, path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![path.to_path_buf()];
+    for (project, nodes) in scan.solution.projects.iter().zip(&scan.files) {
+        if project.path == path {
+            collect(nodes, &mut paths);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Every file of a solution, once.
+pub fn paths(scan: &Scan) -> Vec<PathBuf> {
     let mut paths = vec![scan.solution.path.clone()];
     paths.extend(scan.solution.projects.iter().map(|project| project.path.clone()));
     scan.files.iter().for_each(|nodes| collect(nodes, &mut paths));

@@ -189,6 +189,16 @@ impl Workspace {
             }
         };
         let mut more = more;
+        let scope = match &tidied {
+            Row::Solution => Some(Scope::Solution),
+            Row::Project(path) => Some(Scope::Project(path.clone())),
+            Row::Folder(path) => Some(Scope::Folder(path.clone())),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            let find = item("Find in Files…", Rc::new(move |this, window, cx| this.find_in(scope.clone(), window, cx)));
+            more.splice(0..0, [Some(find), None]);
+        }
         if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
             let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
                 this.clean_up_files(this.cleanable(&tidied), window, cx)

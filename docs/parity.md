@@ -37,7 +37,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Code cleanup | Unneeded usings, their order, redundant code, code style and formatting, for a file, folder, project or the solution; what it does is set once, there are no profiles | test, server |
 | Format file | Yes | test, server |
 | Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
-| Find in files | Case, whole words, regular expressions; no file mask | window, test |
+| Find in files | Case, whole words, regular expressions, a file mask, and the whole solution, a project or a folder; only files that belong to the solution | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |
