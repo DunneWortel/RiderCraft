@@ -173,6 +173,8 @@ pub struct Settings {
     pub keymap: Keymap,
     /// The keys of commands that do not have those of the keymap.
     pub keys: BTreeMap<String, Vec<String>>,
+    /// Where the list of plugins to install is; there is no public one.
+    pub plugin_list: String,
     /// The ids of the plugins that are turned on.
     pub plugins: BTreeSet<String>,
     pub balloons: bool,
@@ -253,6 +255,7 @@ impl Default for Settings {
             keymap: Keymap::default(),
             keys: BTreeMap::new(),
             plugins: BTreeSet::new(),
+            plugin_list: String::new(),
             balloons: true,
             stays: 10,
             appears: BTreeMap::new(),

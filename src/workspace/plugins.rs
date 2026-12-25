@@ -9,7 +9,7 @@ use lsp_types::TextEdit;
 use ropey::Rope;
 use serde_json::{Value, json};
 
-use super::{refactor::Report, *};
+use super::{market::Market, refactor::Report, *};
 use crate::{
     csharp::Edits,
     plugins::{self, API, Change, Event, Installed, Line, Plugin, Program, Reply, Request, Row, Topic},
@@ -468,18 +468,25 @@ Turn on only those you trust. Changes count after OK.";
 
 /// The page of the settings with the plugins.
 pub(super) struct PluginEditor {
-    on: BTreeSet<String>,
-    shown: Option<String>,
-    said: Option<SharedString>,
-    workspace: WeakEntity<Workspace>,
+    pub(super) on: BTreeSet<String>,
+    pub(super) shown: Option<String>,
+    pub(super) said: Option<SharedString>,
+    pub(super) workspace: WeakEntity<Workspace>,
+    pub(super) market: Market,
 }
 
 impl PluginEditor {
-    pub fn new(on: &BTreeSet<String>, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        settings: &Settings,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Someone may have put one there by hand.
         cx.update_global(|installed: &mut Installed, _| installed.look());
         let shown = Installed::of(cx).list.first().map(|plugin| plugin.id.clone());
-        Self { on: on.clone(), shown, said: None, workspace }
+        let market = Market::new(&settings.plugin_list, window, cx);
+        Self { on: settings.plugins.clone(), shown, said: None, workspace, market }
     }
 
     /// Those that are on, for the settings.
@@ -489,7 +496,8 @@ impl PluginEditor {
 
     pub fn finds(&self, query: &str, cx: &App) -> bool {
         let has = |text: &str| text.to_lowercase().contains(query);
-        Installed::of(cx).list.iter().any(|plugin| has(&plugin.name) || has(&plugin.description))
+        "marketplace".contains(query)
+            || Installed::of(cx).list.iter().any(|plugin| has(&plugin.name) || has(&plugin.description))
     }
 
     pub fn turn(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
@@ -510,6 +518,7 @@ impl PluginEditor {
         });
         self.said = Some(match result {
             Ok(plugin) => {
+                self.market.open = false;
                 self.shown = Some(plugin.id);
                 format!("{} is installed. It does nothing until it is turned on.", plugin.name).into()
             }
@@ -550,7 +559,7 @@ impl PluginEditor {
         .detach();
     }
 
-    fn ask_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plugin) = self.shown.as_ref().and_then(|id| Installed::of(cx).get(id)) else { return };
         let (id, question, this) = (plugin.id.clone(), format!("Remove {}?\nIts folder goes to the recycle bin.", plugin.name), cx.entity());
         self.workspace
@@ -565,18 +574,13 @@ impl PluginEditor {
 
     fn render_details(&self, plugin: &Plugin, cx: &App) -> impl IntoElement + use<> {
         let quiet = cx.theme().muted_foreground;
-        let events = plugin.events.iter().map(|topic| match topic {
-            Topic::Solution => "a solution is opened",
-            Topic::Opened => "a file is opened",
-            Topic::Saved => "a file is saved",
-            Topic::Built => "a build ends",
-        });
+
         let list = |parts: Vec<&str>| parts.join(", ");
         let facts = [
             ("Made by:", plugin.author.clone()),
             ("Program:", plugin.run.as_ref().map(|run| run.join(" ")).unwrap_or_default()),
             ("Commands:", list(plugin.commands.iter().map(|command| command.title.as_str()).collect())),
-            ("Hears when:", list(events.collect())),
+            ("Hears when:", list(plugin.heard())),
             ("Templates:", list(plugin.snippets.iter().map(|snippet| snippet.name.as_str()).collect())),
         ];
         let facts = facts.into_iter().filter(|(_, fact)| !fact.is_empty()).map(|(label, fact)| {
@@ -592,6 +596,10 @@ impl PluginEditor {
 
 impl Render for PluginEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.market.open {
+            return self.render_market(cx);
+        }
+        let tabs = self.render_tabs(cx);
         let quiet = cx.theme().muted_foreground;
         let installed = Installed::of(cx);
         let rows = installed.list.iter().enumerate().map(|(at, plugin)| {
@@ -639,6 +647,7 @@ impl Render for PluginEditor {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .child(tabs)
             .child(
                 div()
                     .id("plugins")
@@ -682,5 +691,6 @@ impl Render for PluginEditor {
             .children(details)
             .children(self.said.clone().map(|said| div().flex_none().child(said)))
             .child(div().flex_none().text_xs().text_color(quiet).child(NOTE))
+            .into_any_element()
     }
 }

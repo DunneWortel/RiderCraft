@@ -5,7 +5,7 @@ use std::{
     cmp::Ordering,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    time::Duration,
+    process::Stdio,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -13,10 +13,14 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::plugins::{API, Plugin};
+use crate::{
+    debug::tool,
+    dotnet,
+    plugins::{API, Plugin},
+};
 
-/// How long an answer may take in all.
-const PATIENCE: Duration = Duration::from_secs(120);
+/// How many seconds an answer may take in all.
+const PATIENCE: &str = "120";
 /// How long a list, a package and what is in one may be.
 const LIST: u64 = 8 << 20;
 const PACKAGE: u64 = 128 << 20;
@@ -130,17 +134,36 @@ pub fn list(from: &str) -> Result<(Vec<Offer>, usize)> {
 }
 
 fn get(from: &Url, limit: u64) -> Result<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(PATIENCE))
-        .https_only(from.scheme() == "https")
-        // Plain ones are only for this machine, and must not lead elsewhere.
-        .max_redirects(if from.scheme() == "https" { 5 } else { 0 })
-        .max_redirects_will_error(true)
-        .build()
-        .into();
-    let mut answer = agent.get(from.as_str()).call().with_context(|| format!("fetching {from}"))?;
-    ensure!(answer.status().is_success(), "fetching {from}: the answer is {}", answer.status());
-    answer.body_mut().with_config().limit(limit).read_to_vec().with_context(|| format!("fetching {from}"))
+    let mut curl = tool("curl");
+    // First of all, without the user's own options.
+    curl.args(["-q", "-fsSLg", "--max-time", PATIENCE, "--connect-timeout", "20"]);
+    // Plain ones are only for this machine, and must not lead elsewhere.
+    curl.args(match from.scheme() {
+        "https" => ["--proto", "=https", "--max-redirs", "5"],
+        _ => ["--noproxy", "*", "--max-redirs", "0"],
+    });
+    curl.args(["--max-filesize", &limit.to_string(), "--url", from.as_str()]);
+    curl.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = dotnet::hidden(&mut curl).spawn().context("starting curl")?;
+    let mut data = Vec::new();
+    // Older ones do not mind the limit if nobody says how long the answer is.
+    let output = child.stdout.take().context("no output")?;
+    let read = output.take(limit + 1).read_to_end(&mut data);
+    let done = child.wait_with_output()?;
+    ensure!(data.len() as u64 <= limit, "fetching {from}: it is too large");
+    ensure!(done.status.success(), "fetching {from}: {}", String::from_utf8_lossy(&done.stderr).trim());
+    read?;
+    Ok(data)
+}
+
+/// A folder that goes away with this.
+#[derive(Debug)]
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A plugin that was fetched, checked and unpacked, but not installed. Its
@@ -148,7 +171,7 @@ fn get(from: &Url, limit: u64) -> Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct Fetched {
     pub plugin: Plugin,
-    folder: PathBuf,
+    _folder: Folder,
 }
 
 impl Fetched {
@@ -157,25 +180,19 @@ impl Fetched {
     }
 }
 
-impl Drop for Fetched {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
 
 /// Fetches a plugin, and lets it through only if it is what the list says.
 pub fn fetch(offer: &Offer) -> Result<Fetched> {
     let package = get(&address(&offer.download)?, PACKAGE)?;
     check(&package, &offer.sha256)?;
-    let folder = fresh()?;
-    // From here on they are deleted, whatever happens.
-    let mut fetched = Fetched { plugin: Plugin::blank(&folder), folder };
-    unpack(&package, &fetched.folder)?;
-    fetched.plugin = Plugin::read(&root(&fetched.folder))?;
-    let Plugin { id, version, .. } = &fetched.plugin;
+    // From here on it is deleted, whatever happens.
+    let folder = Folder(fresh()?);
+    unpack(&package, &folder.0)?;
+    let plugin = Plugin::read(&root(&folder.0))?;
+    let Plugin { id, version, .. } = &plugin;
     ensure!(*id == offer.id, "the list calls it {}, but it is {id}", offer.id);
     ensure!(*version == offer.version, "the list says version {}, but it is {version}", offer.version);
-    Ok(fetched)
+    Ok(Fetched { plugin, _folder: folder })
 }
 
 fn check(package: &[u8], wanted: &str) -> Result<()> {

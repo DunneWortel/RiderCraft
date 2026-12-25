@@ -223,6 +223,10 @@ A plugin is a folder with a `plugin.json` and, mostly, a program in any language
 live templates and lists of places, and change text. **Settings | Plugins** installs one from a folder.
 It does nothing until you turn it on there: its program can do on your computer whatever you can.
 
+The page also has a marketplace: give it the address of a list of plugins, and search, install, update
+and remove them there. There is no public list yet; anyone can put one on a server. A plugin is checked
+against its checksum in the list, and a question says what it may do before it is installed.
+
 [docs/plugins.md](docs/plugins.md) says how to write one, and
 [examples/plugins/todo](examples/plugins/todo) lists the TODO comments of a solution. Plugins made for
 Rider do not work.

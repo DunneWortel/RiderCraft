@@ -93,6 +93,7 @@ mod terminal;
 mod testing;
 mod heap;
 mod history;
+mod market;
 mod notices;
 mod tables;
 mod vcs;

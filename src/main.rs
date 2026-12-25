@@ -20,6 +20,7 @@ mod kinds;
 mod look;
 mod lsp;
 mod markup;
+mod market;
 mod mask;
 mod offers;
 mod packages;

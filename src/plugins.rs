@@ -138,6 +138,45 @@ impl Plugin {
         Ok(Self { folder, id, name, version, description, author, run, commands, events, snippets })
     }
 
+    /// What it can do once it is turned on, for the one who decides on it.
+    pub fn may(&self) -> Vec<String> {
+        // Its words must not look like some of ours.
+        let short = |text: &str| {
+            let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            if text.chars().count() > 80 { text.chars().take(79).chain(['…']).collect() } else { text }
+        };
+        let list = |parts: Vec<&str>| short(&parts.join(", "));
+        let mut may = Vec::new();
+        match &self.run {
+            Some(run) => may.push(format!(
+                "Run a program as you, which can read and change all your files and use the network: {}",
+                short(&run.join(" "))
+            )),
+            None => may.push("It has no program.".into()),
+        }
+        if !self.events.is_empty() {
+            may.push(format!("Start with RiderCraft, and hear when {}", self.heard().join(", ")));
+        }
+        if !self.commands.is_empty() {
+            may.push(format!("Add commands: {}", list(self.commands.iter().map(|one| one.title.as_str()).collect())));
+        }
+        if !self.snippets.is_empty() {
+            may.push(format!("Add live templates: {}", list(self.snippets.iter().map(|one| one.name.as_str()).collect())));
+        }
+        may
+    }
+
+    /// What it hears of, in words.
+    pub fn heard(&self) -> Vec<&'static str> {
+        let words = self.events.iter().map(|topic| match topic {
+            Topic::Solution => "a solution is opened",
+            Topic::Opened => "a file is opened",
+            Topic::Saved => "a file is saved",
+            Topic::Built => "a build ends",
+        });
+        words.collect()
+    }
+
     pub fn hears(&self, topic: Topic) -> bool {
         self.events.contains(&topic)
     }
