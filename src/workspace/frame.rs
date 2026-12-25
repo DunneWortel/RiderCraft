@@ -596,8 +596,9 @@ fn controls(window: &Window, cx: &mut Context<Workspace>) -> Option<impl IntoEle
         ("maximize", middle, WindowControlArea::Max),
         ("close", icons::CLOSE_WINDOW, WindowControlArea::Close),
     ];
-    // What they are in is only as high as its other buttons.
-    Some(div().flex_none().h(px(BAR)).flex().children(buttons.map(|(id, icon, area)| {
+    // What they are in is only as high as its other buttons. It also moves the
+    // window, which would come before these if they did not cover it.
+    Some(div().occlude().flex_none().h(px(BAR)).flex().children(buttons.map(|(id, icon, area)| {
         let hover = if id == "close" { rgb(0xc42b1c) } else { Shade(0xffffff18, 0x00000012).rgba() };
         div()
             .id(id)
