@@ -35,6 +35,7 @@ mod symbols;
 mod terminal;
 mod testing;
 mod tools;
+mod usages;
 mod workspace;
 
 use std::path::PathBuf;

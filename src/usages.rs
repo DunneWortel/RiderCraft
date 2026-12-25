@@ -1,13 +1,12 @@
 //! What the usages of a symbol do with it, and the tree they are listed in.
 
 use std::{
-    cell::RefCell,
     collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
 };
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 /// What a place does with the symbol, in the order of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,16 +60,6 @@ impl Kind {
     }
 }
 
-pub fn parse(source: &str) -> Option<Tree> {
-    thread_local! {
-        static PARSER: RefCell<Parser> = RefCell::new({
-            let mut parser = Parser::new();
-            parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).expect("the grammar fits the library");
-            parser
-        });
-    }
-    PARSER.with_borrow_mut(|parser| parser.parse(source, None))
-}
 
 fn has(node: Node, field: &str, child: Node) -> bool {
     node.child_by_field_name(field) == Some(child)
@@ -138,6 +127,9 @@ pub fn kind(tree: &Tree, source: &str, at: Range<usize>) -> Kind {
     let Some(parent) = node.parent() else { return Kind::Other };
     match parent.kind() {
         "invocation_expression" if has(parent, "function", node) => Kind::Invocation,
+        // For a constructor, the server points at `new`, `this` and `base`.
+        "constructor_initializer" => Kind::Invocation,
+        "implicit_object_creation_expression" => Kind::New,
         "attribute" => Kind::Attribute,
         "base_list" | "primary_constructor_base_type" => Kind::Base,
         "object_creation_expression" if has(parent, "type", node) => Kind::New,
@@ -272,7 +264,8 @@ fn add(
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Group, Kind, Levels, Row, Usage, kind, parse, rows, settle};
+    use super::{Group, Kind, Levels, Row, Usage, kind, rows, settle};
+    use crate::inspections::parse;
 
     /// What each `X` in a piece of code is used for.
     fn kinds(source: &str) -> Vec<Kind> {

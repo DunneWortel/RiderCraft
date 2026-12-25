@@ -413,6 +413,51 @@ fn usages_are_listed_with_their_lines(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn usages_are_grouped_by_what_they_do(cx: &mut TestAppContext) {
+    use crate::usages::Row;
+    let sample = Sample::new();
+    sample.write("App/Program.cs", "class A\n{\n    int one;\n    int M() => one;\n    void N() => one = 2;\n    int O() => one;\n}\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+    this.update_in(cx, |this, window, cx| {
+        this.open_file(&sample.path("App/Program.cs"), Some(gpui_kit::component::input::Position::new(2, 9)), window, cx);
+    });
+    cx.simulate_keystrokes("shift-f12");
+    let uri = lsp::uri(&sample.path("App/Program.cs")).unwrap();
+    let places = [(3, 15), (4, 16), (5, 15)].map(|(line, at)| json!({ "uri": uri, "range": range(line, at, at + 3) }));
+    server.answer("textDocument/references", json!(places), cx);
+    let shown = |cx: &VisualTestContext| {
+        let show = |row: &Row| match row {
+            Row::Group { path, count, .. } => format!("{} {count}", path.last().unwrap().title()),
+            Row::Usage { index, .. } => index.to_string(),
+        };
+        this.read_with(cx, |this, _| this.usages.as_ref().unwrap().rows.iter().map(show).collect::<Vec<_>>())
+    };
+    let whole = [
+        "Write accesses 1", "App 1", "Program.cs 1", "1", "Read accesses 2", "App 2", "Program.cs 2", "0", "2",
+    ];
+    assert_eq!(shown(cx), whole);
+
+    let mut click = |what: &'static str| {
+        let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}")).center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+    };
+    click("by-project");
+    click("usages-Write accesses");
+    assert_eq!(shown(cx), ["Write accesses 1", "Read accesses 2", "Program.cs 2", "0", "2"]);
+    let mut click = |what: &'static str| {
+        let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}")).center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+    };
+    click("by-kind");
+    click("by-file");
+    assert_eq!(shown(cx), ["0", "1", "2"]);
+}
+
+#[gpui_kit::test]
 fn implementations_open_or_are_listed(cx: &mut TestAppContext) {
     const ASK: &str = "textDocument/implementation";
     let sample = Sample::new();

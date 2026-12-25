@@ -92,6 +92,7 @@ mod history;
 mod notices;
 mod tables;
 mod vcs;
+mod usages;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -104,7 +105,8 @@ use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
 use configurations::{ConfigurationEditor, EditConfigurations};
-use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
+use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename};
+use usages::Usages;
 use find::{
     Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, Scope, match_list,
 };
@@ -320,7 +322,9 @@ pub struct Workspace {
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
-    usages: Option<Rc<Usages>>,
+    usages: Option<Usages>,
+    /// What the usages are grouped by.
+    levels: crate::usages::Levels,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -409,6 +413,7 @@ impl Workspace {
             analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
+            levels: Default::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -1808,16 +1813,7 @@ impl Workspace {
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
             | Panel::Profiler | Panel::Plugins => self.render_output(),
-            Panel::Usages => {
-                let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
-                let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
-                    let found = this.usages.as_ref().and_then(|found| found.list.get(i).cloned());
-                    if let Some(found) = found {
-                        this.open_file(&found.path, Some(found.at), window, cx);
-                    }
-                };
-                match_list("usages", list, None, open, cx)
-            }
+            Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
                 match_list("matches", list, selected, Self::open_match, cx)
@@ -1891,6 +1887,7 @@ impl Workspace {
                     ),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
+            .when(shown == Panel::Usages, |card| card.child(self.render_usage_bar(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))

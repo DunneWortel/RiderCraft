@@ -28,7 +28,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Framework code | Decompiled by the language server, read-only | window |
 | Errors while typing, problems list | Yes | window |
 | Search everywhere | Types, members, files, actions with their keys, and settings, with tabs; text and Git are not searched, and there is no choice of scope | window, test, server |
-| Find usages | Yes; not grouped by kind of use | window, test, server |
+| Find usages | In a tree by kind (invocation, read, write, type, `new`, attribute, `nameof` and more), project and file; places outside C# files have no kind, and there is no preview beside the list | test, server |
 | Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
 | Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
 | Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |

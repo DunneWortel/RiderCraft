@@ -62,7 +62,7 @@ impl Workspace {
     }
 
     /// The project that a folder belongs to.
-    fn project_of(&self, dir: &Path) -> Option<&Project> {
+    pub(super) fn project_of(&self, dir: &Path) -> Option<&Project> {
         let projects = self.scan.as_ref()?.solution.projects.iter();
         projects.filter(|project| dir.starts_with(project.dir())).max_by_key(|project| project.dir().as_os_str().len())
     }
