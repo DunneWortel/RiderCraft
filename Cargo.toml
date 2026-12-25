@@ -81,3 +81,4 @@ debug = false
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui-base = { path = "vendor/gpui-base" }
+gpui-component = { path = "vendor/gpui-component" }

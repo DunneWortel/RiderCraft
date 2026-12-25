@@ -38,7 +38,7 @@ impl Workspace {
                     }),
                     Row::Folder(dir) => path.starts_with(dir),
                     Row::File(file) => path == file,
-                    Row::Need { .. } => false,
+                    Row::Need { .. } | Row::Scratches => false,
                 }
         });
         paths

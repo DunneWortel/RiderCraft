@@ -141,7 +141,7 @@ impl Finding {
     }
 }
 
-fn parse(text: &str) -> Option<tree_sitter::Tree> {
+pub fn parse(text: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).ok()?;
     parser.parse(text, None)

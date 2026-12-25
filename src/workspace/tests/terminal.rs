@@ -13,7 +13,7 @@ fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
     typed.map(|ask| ask["arguments"]["text"].as_str().unwrap().to_string()).collect()
 }
 
-fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
+pub(super) fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
     console.read_with(cx, |console, _| console.text())
 }
 
@@ -92,7 +92,7 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
 }
 
 /// Waits for programs outside of the test.
-fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+pub(super) fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     let start = Instant::now();
     loop {
         cx.run_until_parked();

@@ -11,7 +11,8 @@ use gpui_kit::component::{
 use super::*;
 use crate::{
     docker,
-    files::{self, Kind, Template},
+    files::{self, Kind, Template, moved},
+    scratches::LANGUAGES,
 };
 
 actions!([OpenFile, DeleteFile, RenameFile, NewSolution]);
@@ -27,6 +28,8 @@ pub(super) enum Row {
     Need { kind: String, project: PathBuf, name: Option<String> },
     Folder(PathBuf),
     File(PathBuf),
+    /// Above the scratch files.
+    Scratches,
 }
 
 /// `dotnet` with one list of arguments.
@@ -41,6 +44,9 @@ impl Workspace {
         let scan = self.scan.as_ref()?;
         if id == "solution" {
             return Some(Row::Solution);
+        }
+        if id == "scratches" {
+            return Some(Row::Scratches);
         }
         if let Some((kind, rest)) = id.split_once(':').filter(|(kind, _)| kind.len() > 1) {
             if kind == "folder" {
@@ -65,7 +71,7 @@ impl Workspace {
     }
 
     /// The project that a folder belongs to.
-    fn project_of(&self, dir: &Path) -> Option<&Project> {
+    pub(super) fn project_of(&self, dir: &Path) -> Option<&Project> {
         let projects = self.scan.as_ref()?.solution.projects.iter();
         projects.filter(|project| dir.starts_with(project.dir())).max_by_key(|project| project.dir().as_os_str().len())
     }
@@ -80,7 +86,7 @@ impl Workspace {
             Row::Solution => self.scan.as_ref().map(|scan| scan.solution.dir().to_path_buf()),
             Row::Project(path) | Row::File(path) => path.parent().map(Path::to_path_buf),
             Row::Folder(path) => Some(path.clone()),
-            Row::Group(_) | Row::Need { .. } => None,
+            Row::Group(_) | Row::Need { .. } | Row::Scratches => None,
         };
         let sharp = place.as_ref().and_then(|dir| self.project_of(dir));
         let sharp = sharp.is_some_and(|project| project.path.extension().is_some_and(|kind| kind == "csproj"));
@@ -122,6 +128,11 @@ impl Workspace {
                 })));
             }
         }
+        if row == Row::Scratches {
+            adds.extend(LANGUAGES.iter().map(|(name, extension)| {
+                Some(item(name, Rc::new(|this, window, cx| this.new_scratch(extension, window, cx))))
+            }));
+        }
         if let Some(project) = project.clone() {
             let packages_of = project.clone();
             if !adds.is_empty() {
@@ -161,6 +172,7 @@ impl Workspace {
                 std::iter::once(manage).chain(remove).map(Some).collect()
             }
             Row::Group(_) | Row::Need { .. } => Vec::new(),
+            Row::Scratches => about(self.scratches.root.clone().unwrap_or_default()),
             Row::Project(path) => {
                 let startup = self.configurations.all().iter().position(|one| one.project == path);
                 let starts = self.configurations.chosen().is_some_and(|one| one.project == path);
@@ -183,7 +195,8 @@ impl Workspace {
             }
             Row::Folder(path) | Row::File(path) => {
                 let fixed = self.holds_solution(&path);
-                let mut items = Vec::new();
+                let run = self.is_scratch_to_run(&path).then(|| act("Run", &path, |this, path, w, cx| this.run_scratch_at(&path, w, cx)));
+                let mut items: Vec<_> = run.into_iter().flat_map(|run| [Some(run), None]).collect();
                 if docker::is_dockerfile(&path) {
                     items.extend([Some(act("Build Image…", &path, Self::ask_image)), None]);
                 }
@@ -200,6 +213,25 @@ impl Workspace {
             }
         };
         let mut more = more;
+        let place = match &tidied {
+            Row::Folder(path) | Row::File(path) | Row::Project(path) => Some(path.clone()),
+            Row::Solution => place,
+            _ => None,
+        };
+        if let Some(place) = place {
+            let show = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.show_versions(place.clone(), cx);
+            more.extend([None, Some(item("Local History", Rc::new(show)))]);
+        }
+        let scope = match &tidied {
+            Row::Solution => Some(Scope::Solution),
+            Row::Project(path) => Some(Scope::Project(path.clone())),
+            Row::Folder(path) => Some(Scope::Folder(path.clone())),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            let find = item("Find in Files…", Rc::new(move |this, window, cx| this.find_in(scope.clone(), window, cx)));
+            more.splice(0..0, [Some(find), None]);
+        }
         if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
             let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
                 this.clean_up_files(this.cleanable(&tidied), window, cx)
@@ -351,6 +383,8 @@ impl Workspace {
             }
         }
         files::relocate(from, to, &solution)?;
+        let (old, new, at) = (from.to_path_buf(), to.to_path_buf(), crate::local_history::now());
+        self.keep(cx, move |store| store.moved(&old, &new, at));
         self.moved(from, to, window, cx);
         self.configurations.moved(|path| moved(path, from, to));
         Ok(true)
@@ -363,6 +397,8 @@ impl Workspace {
         }
         self.debugger.marks.borrow_mut().files.retain(|file, _| !file.starts_with(path));
         self.save_breakpoints();
+        self.bookmarks.forget(path);
+        self.save_bookmarks();
     }
 
     /// Has tabs, breakpoints and the way back follow a file or folder.
@@ -379,6 +415,8 @@ impl Workspace {
         }
         drop(marks);
         self.save_breakpoints();
+        self.bookmarks.moved(|path| moved(path, from, to));
+        self.save_bookmarks();
         for (path, _) in self.trail.before.iter_mut().chain(&mut self.trail.after) {
             if let Some(new) = moved(path, from, to) {
                 *path = new;
@@ -389,8 +427,8 @@ impl Workspace {
             let Some(path) = moved(&self.documents[index].path, from, to) else { continue };
             let at = self.documents[index].editor.read(cx).cursor_position();
             self.checked.remove(&self.documents[index].path);
-            let right = self.side(index);
-            if self.open_view(&path, right, window, cx).is_ok() {
+            let pane = self.pane(index);
+            if self.open_view(&path, pane, window, cx).is_ok() {
                 // It takes the place of the old one.
                 let old = self.documents.swap_remove(index);
                 self.split.moved(&old.editor, &self.documents[index].editor);
@@ -404,7 +442,7 @@ impl Workspace {
         self.activate(active, window, cx);
     }
 
-    fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (title, kind) = match path.is_dir() {
             true => ("Delete Folder", "The folder and everything in it"),
@@ -426,8 +464,13 @@ impl Workspace {
             steps.clear();
         }
         self.dotnet("Deleting", "Nothing was deleted", steps, window, cx, move |this, window, cx| {
-            let deleted = path.clone();
-            let work = cx.background_spawn(async move { files::delete(&deleted) });
+            let (deleted, store) = (path.clone(), this.versions.store.clone());
+            let work = cx.background_spawn(async move {
+                if let Some(Err(error)) = store.map(|store| store.keep_deleted(&deleted)) {
+                    log::warn!("local history: {error:#}");
+                }
+                files::delete(&deleted)
+            });
             cx.spawn_in(window, async move |this, cx| {
                 let result = work.await;
                 this.update_in(cx, |this, window, cx| {
@@ -436,6 +479,7 @@ impl Workspace {
                     }
                     this.forget(&path, window, cx);
                     this.refresh(window, cx);
+                    this.keep(cx, |_| Ok(())); // Lists what was kept.
                 })
                 .ok();
             })
@@ -865,7 +909,3 @@ fn kind_icon(kind: Kind) -> icons::Glyph {
     }
 }
 
-fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    let rest = path.strip_prefix(from).ok()?;
-    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
-}

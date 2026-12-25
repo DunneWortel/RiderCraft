@@ -5,7 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use gpui_kit::component::{kbd::Kbd, scroll::ScrollableElement as _};
 
 use super::{plugins::RunPluginCommand, *};
-use crate::question::{NextAnswer, PreviousAnswer};
+use crate::{
+    offers::{Goal, Offer},
+    question::{NextAnswer, PreviousAnswer},
+    search::{NextSort, PreviousSort},
+};
 
 /// Where the keys of a command work.
 #[derive(Clone, Copy, PartialEq)]
@@ -113,10 +117,16 @@ fn commands() -> Vec<Command> {
         let keys = keys.iter().map(|keys| keys.to_string()).collect();
         Command { place, action: Box::new(action), keys, brought: None }
     }
-    vec![
+    let mut commands = vec![
         row(Anywhere, NewSolution, &[]),
+        row(Anywhere, NewScratch, &["secondary-alt-shift-insert"]),
+        row(Anywhere, RunScratch, &[]),
         row(Anywhere, OpenSolution, &["secondary-shift-o"]),
         row(Anywhere, SearchEverywhere, &["secondary-t"]),
+        row(Anywhere, GoToType, &[]),
+        row(Anywhere, GoToFile, &[]),
+        row(Anywhere, GoToSymbol, &["alt-shift-t"]),
+        row(Anywhere, FindAction, &["secondary-shift-a"]),
         row(Anywhere, RecentFiles, &["secondary-e"]),
         row(Anywhere, FindInFiles, &["secondary-shift-f"]),
         row(Anywhere, ReplaceInFiles, &["secondary-shift-h"]),
@@ -130,8 +140,14 @@ fn commands() -> Vec<Command> {
         row(Anywhere, split::SplitRight, &[]),
         row(Anywhere, split::SplitDown, &[]),
         row(Anywhere, split::SplitAndMoveRight, &[]),
+        row(Anywhere, split::SplitAndMoveDown, &[]),
+        row(Anywhere, split::OpenInOppositeGroup, &[]),
+        row(Anywhere, split::MoveToOppositeGroup, &[]),
+        row(Anywhere, split::ChangeSplitterOrientation, &[]),
         row(Anywhere, split::Unsplit, &[]),
+        row(Anywhere, split::UnsplitAll, &[]),
         row(Anywhere, split::NextSplitter, &[]),
+        row(Anywhere, split::PreviousSplitter, &[]),
         row(Anywhere, Build, &["secondary-shift-b"]),
         row(Anywhere, Run, &["secondary-f5"]),
         row(Anywhere, Debug, &["f5"]),
@@ -179,10 +195,19 @@ fn commands() -> Vec<Command> {
         row(Anywhere, RunAllRequests, &[]),
         row(Editor, ExecuteHere, &["ctrl-enter"]),
         row(Anywhere, ShowSettings, &["secondary-alt-s"]),
+        row(Anywhere, ToggleBookmark, &["ctrl-k ctrl-k"]),
+        row(Anywhere, NextBookmark, &["ctrl-k ctrl-n"]),
+        row(Anywhere, PreviousBookmark, &["ctrl-k ctrl-p"]),
+        row(Anywhere, DescribeBookmark, &[]),
+        row(Anywhere, ShowBookmarks, &[]),
+        row(Anywhere, LocalHistory, &[]),
+        row(Anywhere, PutLabel, &[]),
         row(Anywhere, ParameterInfo, &["secondary-p", "ctrl-shift-space"]),
         row(Editor, GoToDefinition, &["f12"]),
         row(Editor, GoToImplementation, &["ctrl-f12"]),
         row(Editor, FindUsages, &["shift-f12"]),
+        row(Editor, CallHierarchy, &["ctrl-k ctrl-t"]),
+        row(Editor, TypeHierarchy, &[]),
         row(Editor, FileMembers, &["alt-\\"]),
         row(Editor, ToggleCodeActions, &["alt-enter"]),
         row(Editor, Rename, &["f2", "ctrl-r ctrl-r"]),
@@ -208,11 +233,16 @@ fn commands() -> Vec<Command> {
         row(Explorer, OpenFile, &["enter"]),
         row(Explorer, DeleteFile, &["delete"]),
         row(Explorer, RenameFile, &["f2"]),
-    ]
+    ];
+    commands.extend(bookmarks::numbered().into_iter().map(|(action, keys)| {
+        Command { place: Editor, action, keys: vec![keys.to_string()], brought: None }
+    }));
+    commands
 }
 
 /// Keys that move within something open, which are always the same.
-fn fixed() -> [KeyBinding; 13] {
+fn fixed() -> [KeyBinding; 15] {
+    let everywhere = Some("Everywhere > Input");
     let find = Some("Find > Input");
     let hint = Some("Hint > Input");
     let template = Some("Template > Input && mode == editor");
@@ -232,6 +262,8 @@ fn fixed() -> [KeyBinding; 13] {
         KeyBinding::new("shift-escape", LeaveFind, find),
         KeyBinding::new("tab", NextAnswer, question),
         KeyBinding::new("shift-tab", PreviousAnswer, question),
+        KeyBinding::new("tab", NextSort, everywhere),
+        KeyBinding::new("shift-tab", PreviousSort, everywhere),
     ]
 }
 
@@ -292,6 +324,19 @@ pub(super) fn keys_of(action: &dyn Action, cx: &App) -> Option<SharedString> {
     cx.try_global::<Bound>()?.shown.get(&id(action)).cloned()
 }
 
+/// Every command, to be searched for. One that nothing would take where the
+/// focus is does not work.
+pub(super) fn offers(window: &Window, cx: &App) -> Vec<Offer> {
+    let offer = |command: Command| Offer {
+        name: command.name().into(),
+        note: command.from(),
+        keys: keys_of(&*command.action, cx),
+        works: window.is_action_available(&*command.action, cx),
+        goal: Goal::Run(command.action),
+    };
+    all(cx).into_iter().map(offer).collect()
+}
+
 /// A name with the keys that do the same, for a tooltip.
 pub(super) fn tip(name: &str, action: &dyn Action, cx: &App) -> SharedString {
     match keys_of(action, cx) {
@@ -304,7 +349,7 @@ pub(super) fn tip(name: &str, action: &dyn Action, cx: &App) -> SharedString {
 fn words(name: &str) -> String {
     let mut words = String::new();
     for c in name.chars() {
-        if c.is_uppercase() && !words.is_empty() {
+        if (c.is_uppercase() || c.is_ascii_digit()) && !words.is_empty() {
             words.push(' ');
             words.extend(c.to_lowercase());
         } else {

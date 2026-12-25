@@ -21,7 +21,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{App, Task, Window, px};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, Diagnostic, DocumentHighlight, DocumentHighlightKind, Documentation, Hover, InlayHint, InlayHintKind, InlayHintLabel, Location, LocationLink, ParameterLabel,
     Position, SemanticTokenType, SemanticTokens, SemanticTokensLegend, SignatureHelp,
     SignatureInformation, TextEdit,
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::{
     indent::Indent,
+    kinds,
     lsp::{self, Client, Language, RAZOR},
     settings::Settings,
     snippets::{self, Expansion},
@@ -367,6 +368,16 @@ impl Buffer {
             }),
         );
         self.sent.replace(text.clone());
+    }
+
+    /// What stands at a place in a hierarchy, by the method that starts one.
+    pub fn hierarchy(
+        &self,
+        method: &str,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Value>> + use<> {
+        self.ask_at(method, text, offset)
     }
 
     fn ask(
@@ -711,6 +722,14 @@ impl CompletionProvider for Buffer {
                 }
                 Some(one)
             }));
+            if found.items.iter().any(|item| item.kind == Some(CompletionItemKind::VARIABLE)) {
+                let parameters = kinds::parameters(&text.to_string(), offset);
+                for item in &mut found.items {
+                    if item.kind == Some(CompletionItemKind::VARIABLE) && parameters.contains(&item.name) {
+                        item.kind = kinds::parameter();
+                    }
+                }
+            }
             offered.replace(expansions);
             let edits = unfinished.into_iter().take(MAX_COMPLETIONS).map(|mut item| {
                 if item["data"].is_null() {
@@ -728,6 +747,7 @@ impl CompletionProvider for Buffer {
                 start: Some(start),
                 from: None,
                 detail: Some(one.about),
+                kind: Some(CompletionItemKind::SNIPPET),
                 template: true,
             }));
             let menu = found.menu(&text, offset);
@@ -765,6 +785,7 @@ struct Completion {
     /// Where the typed part starts that it is matched against, likewise.
     from: Option<usize>,
     detail: Option<String>,
+    kind: Option<CompletionItemKind>,
     /// A live template, which is only offered for the start of its name.
     template: bool,
 }
@@ -795,6 +816,7 @@ impl Completions {
             .map(|(_, item)| CompletionItem {
                 label: item.label.clone(),
                 detail: item.detail.clone(),
+                kind: item.kind,
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range: lsp_types::Range {
                         start: text.offset_to_position(item.start.unwrap_or(self.edit_start)),
@@ -820,6 +842,7 @@ impl Completion {
                 .unwrap_or_else(|| label.clone()),
             start: None,
             from: None,
+            kind: kinds::read(item),
             template: false,
             detail: string(&item["labelDetails"]["description"]).or_else(|| string(&item["detail"])),
             label,

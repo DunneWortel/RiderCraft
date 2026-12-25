@@ -47,7 +47,7 @@ use crate::{
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
-    search::{Chosen, Search},
+    search::{Chosen, Search, Sort},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
 };
@@ -56,6 +56,7 @@ mod analysis;
 mod attach;
 mod cleanup;
 mod blame;
+mod bookmarks;
 mod breakpoints;
 mod changes;
 mod code;
@@ -67,6 +68,7 @@ mod database;
 mod debug;
 mod docker;
 mod disk;
+mod drag;
 mod editing;
 mod files;
 mod find;
@@ -92,10 +94,14 @@ mod stash;
 mod terminal;
 mod testing;
 mod heap;
+mod hierarchy;
 mod history;
 mod notices;
 mod tables;
 mod vcs;
+mod scratches;
+mod versions;
+mod usages;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -104,13 +110,17 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use scratches::{NewScratch, RunScratch, Scratches};
+use versions::{LocalHistory, PutLabel, Versions};
+use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
 use configurations::{ConfigurationEditor, EditConfigurations};
-use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
+use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename};
+use usages::Usages;
 use find::{
-    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
+    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, Scope, match_list,
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
@@ -123,6 +133,7 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
+use hierarchy::{CallHierarchy, TypeHierarchy};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use database::{Databases, NewConsole, ShowDatabase};
 use docker::{Docker, ShowDocker};
@@ -143,6 +154,7 @@ use vcs::Vcs;
 use views::View;
 
 actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
+actions!([GoToType, GoToFile, GoToSymbol, FindAction]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
@@ -155,8 +167,8 @@ struct Document {
     stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
-    /// Whether it is on the second side of a split.
-    right: bool,
+    /// Which pane of the editors it is in.
+    pane: usize,
     /// Whether its last change came from the file's other tab.
     echo: bool,
     /// The language server's side of a file that has one.
@@ -250,6 +262,11 @@ enum Panel {
     Terminal,
     Coverage,
     Profiler,
+    /// Who calls what.
+    Hierarchy,
+    Bookmarks,
+    /// Local history.
+    Versions,
     Plugins,
     /// Answers to the requests of `.http` files.
     Http,
@@ -335,7 +352,13 @@ pub struct Workspace {
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
-    usages: Option<Rc<Usages>>,
+    usages: Option<Usages>,
+    /// What the usages are grouped by.
+    levels: crate::usages::Levels,
+    hierarchy: Option<hierarchy::Shown>,
+    bookmarks: Bookmarks,
+    versions: Versions,
+    scratches: Scratches,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -352,6 +375,8 @@ pub struct Workspace {
     notices: Notices,
     /// The settings, while they are open.
     preferences: WeakEntity<preferences::Preferences>,
+    #[cfg(test)]
+    searching: WeakEntity<Search>,
     editing_configurations: WeakEntity<ConfigurationEditor>,
     /// How many questions are open.
     asking: usize,
@@ -425,6 +450,11 @@ impl Workspace {
             analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
+            hierarchy: None,
+            bookmarks: Bookmarks::default(),
+            versions: Versions::default(),
+            scratches: Scratches::default(),
+            levels: Default::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -439,6 +469,8 @@ impl Workspace {
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
+            #[cfg(test)]
+            searching: WeakEntity::new_invalid(),
             editing_configurations: WeakEntity::new_invalid(),
             asking: 0,
             stopped: false,
@@ -481,7 +513,9 @@ impl Workspace {
                 Ok(scan) => {
                     this.configurations = Configurations::load(&scan);
                     this.usages = None;
+                    this.hierarchy = None;
                     this.find.clear();
+                    this.find.scope = Scope::Solution;
                     this.packages.clear();
                     this.http.clear();
                     this.tests = Tests::default();
@@ -489,11 +523,14 @@ impl Workspace {
                     this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
+                    this.load_bookmarks(&scan.solution.path);
+                    this.load_versions(&scan.solution.path, cx);
                     this.names.clear();
                     this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
+                    this.list_scratches(cx);
                     this.tell_solution(cx);
                     this.set_status("", cx);
                 }
@@ -516,7 +553,8 @@ impl Workspace {
             .children(project_items(projects, "folder:", &needs, &mut notes));
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
-        self.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
+        let roots = std::iter::once(root).chain(self.scratches.item()).collect();
+        self.tree.update(cx, |tree, cx| replace_roots(tree, roots, cx));
         if let Some(folder) = solution.path.parent() {
             self.show_folder(folder, cx);
             self.show_git(folder, cx);
@@ -530,6 +568,7 @@ impl Workspace {
     /// Takes over what other programs did to the files in the meantime.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reread_files(cx);
+        self.list_scratches(cx);
         self.reread_git(cx);
         let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
         let open: Vec<(PathBuf, Stamp)> =
@@ -596,12 +635,14 @@ impl Workspace {
         .detach();
     }
 
-    fn search(&mut self, _: &SearchEverywhere, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else {
+    fn search(&mut self, sort: Sort, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_none() && sort != Sort::Actions {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        let mut offers = keymap::offers(window, cx);
+        offers.extend(preferences::offers());
         let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
-        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
+        let search = cx.new(|cx| Search::new(sort, self.scan.as_ref(), offers, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -628,9 +669,20 @@ impl Workspace {
         if let Some(document) = self.documents.get(self.active) {
             document.editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
         }
-        cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
+        #[cfg(test)]
+        {
+            self.searching = search.downgrade();
+        }
+        cx.subscribe_in(&search, window, |this, _, chosen, window, cx| {
+            // This gives the focus back, so a command runs where it was.
             window.close_dialog(cx);
-            this.open_file(&hit.path, hit.at, window, cx);
+            match chosen {
+                Chosen::Place(hit) => {
+                    this.open_file(&hit.path, hit.at, window, cx);
+                }
+                Chosen::Run(action) => window.dispatch_action(action.boxed_clone(), cx),
+                Chosen::Settings(page) => this.show_settings_page(*page, window, cx),
+            }
         })
         .detach();
         let opening = Cell::new(true);
@@ -969,7 +1021,7 @@ impl Workspace {
     ) {
         let index = match self.open_at(path) {
             Some(index) => index,
-            None => match self.open_view(path, self.side(self.active), window, cx) {
+            None => match self.open_view(path, self.pane(self.active), window, cx) {
                 Ok(index) => index,
                 Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
             },
@@ -986,7 +1038,7 @@ impl Workspace {
     }
 
     /// Opens a tab, which starts as the file's other one if there is one.
-    fn open_view(&mut self, path: &Path, right: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
+    fn open_view(&mut self, path: &Path, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
         let (text, format, stamp, dirty) = match self.open_at(path).map(|index| &self.documents[index]) {
             Some(other) => (other.editor.read(cx).value().to_string(), other.format, other.stamp, other.dirty),
             None => {
@@ -1011,7 +1063,7 @@ impl Workspace {
                     this.hint = None;
                     cx.notify();
                 }
-                InputEvent::Focus if this.front(this.side(index)) == Some(index) && index != this.active => {
+                InputEvent::Focus if this.front(this.pane(index)) == Some(index) && index != this.active => {
                     this.turn_to(index);
                     cx.notify();
                 }
@@ -1049,6 +1101,7 @@ impl Workspace {
                 followed.follow(edit, text);
             }
             this.fill(&editor, event, cx);
+            this.follow_bookmarks(&editor, event);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
         events.push(cx.subscribe_in(&editor, window, |this, editor, event: &InputEditsEvent, window, cx| {
@@ -1064,6 +1117,9 @@ impl Workspace {
                 self.read_names(path, cx);
             }
         }
+        if self.open_at(path).is_none() {
+            self.bookmarks.settle(path, editor.read(cx).text());
+        }
         // The compared change comes after the documents.
         let comparing = self.comparing();
         self.documents.push(Document {
@@ -1072,7 +1128,7 @@ impl Workspace {
             stamp,
             editor,
             dirty,
-            right,
+            pane,
             echo: false,
             buffer: None,
             markup,
@@ -1124,6 +1180,10 @@ impl Workspace {
 
     /// Replaces an open file's text with what is on disk.
     fn reload(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &self.documents[index];
+        let old = document::encode(&document.editor.read(cx).value(), document.format).into_bytes();
+        let why = ["Before another program changed it", "Changed by another program"];
+        self.keep_change(&document.path.clone(), [Some(old), Some(bytes.clone())], why, cx);
         for index in self.all_at(&self.documents[index].path.clone()) {
             self.reload_view(index, bytes.clone(), window, cx);
         }
@@ -1139,6 +1199,7 @@ impl Workspace {
         };
         (document.format, document.stamp, document.dirty) = (format, stamp, false);
         let focused = window.focused(cx);
+
         document.editor.update(cx, |editor, cx| {
             let at = editor.cursor_position();
             editor.set_value(text, window, cx);
@@ -1149,8 +1210,9 @@ impl Workspace {
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
-        let lines = document.editor.read(cx).text().lines_len();
-        self.debugger.marks.borrow_mut().clip(&document.path, lines);
+        let text = document.editor.read(cx).text();
+        self.debugger.marks.borrow_mut().clip(&document.path, text.lines_len());
+        self.bookmarks.settle(&document.path, text);
         self.show_stops(&self.documents[index], cx);
         self.paint(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
@@ -1598,6 +1660,9 @@ impl Workspace {
                 Some(code) => format!("{} failed (exit code {code})", task.label()),
                 None => format!("{} was ended by a signal", task.label()),
             };
+            if task.label() == Task::Build.label() || run.is_some() {
+                self.put_label(status.clone(), cx);
+            }
             if task.label() == Task::Build.label() {
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
@@ -1711,7 +1776,7 @@ impl Workspace {
                     let kind = item.id.split(':').next().unwrap_or_default();
                     let need = ["framework", "package", "project"].contains(&kind);
                     let icon = match kind {
-                        _ if entry.depth() == 0 && !files => icons::SOLUTION,
+                        "solution" => icons::SOLUTION,
                         "needs" => icons::DEPENDENCIES,
                         "project" if is_file => icons::PROJECT,
                         _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
@@ -1806,6 +1871,9 @@ impl Workspace {
             Panel::Terminal => "Terminal",
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
+            Panel::Hierarchy => "Hierarchy",
+            Panel::Bookmarks => "Bookmarks",
+            Panel::Versions => "Local History",
             Panel::Plugins => "Plugins",
             Panel::Http => "HTTP Client",
             Panel::Database => "Database",
@@ -1815,17 +1883,9 @@ impl Workspace {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins | Panel::Http | Panel::Database | Panel::Docker => self.render_output(),
-            Panel::Usages => {
-                let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
-                let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
-                    let found = this.usages.as_ref().and_then(|found| found.list.get(i).cloned());
-                    if let Some(found) = found {
-                        this.open_file(&found.path, Some(found.at), window, cx);
-                    }
-                };
-                match_list("usages", list, None, open, cx)
-            }
+            | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins
+            | Panel::Http | Panel::Database | Panel::Docker => self.render_output(),
+            Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
                 match_list("matches", list, selected, Self::open_match, cx)
@@ -1899,9 +1959,11 @@ impl Workspace {
                     ),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
+            .when(shown == Panel::Usages, |card| card.child(self.render_usage_bar(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))
+            .when(shown == Panel::Hierarchy, |card| card.child(self.render_hierarchy_bar(cx)))
             .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
@@ -1914,6 +1976,9 @@ impl Workspace {
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
+                        _ if shown == Panel::Hierarchy => row.child(self.render_hierarchy(cx)),
+                        _ if shown == Panel::Bookmarks => row.child(self.render_bookmarks(cx)),
+                        _ if shown == Panel::Versions => row.child(self.render_versions(cx)),
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
@@ -1960,7 +2025,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_chosen))
             .on_action(cx.listener(Self::delete_chosen))
             .on_action(cx.listener(Self::rename_chosen))
-            .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search(Sort::All, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToType, window, cx| this.search(Sort::Classes, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| this.search(Sort::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| this.search(Sort::Symbols, window, cx)))
+            .on_action(cx.listener(|this, _: &FindAction, window, cx| this.search(Sort::Actions, window, cx)))
             .on_action(cx.listener(Self::show_recent))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))
@@ -1969,6 +2038,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_match))
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::call_hierarchy))
+            .on_action(cx.listener(Self::type_hierarchy))
+            .on_action(cx.listener(Self::toggle_bookmark))
+            .on_action(cx.listener(Self::next_bookmark))
+            .on_action(cx.listener(Self::previous_bookmark))
+            .on_action(cx.listener(Self::describe_bookmark))
+            .on_action(cx.listener(Self::show_bookmarks))
+            .on_action(cx.listener(Self::local_history))
+            .on_action(cx.listener(Self::ask_label))
+            .on_action(cx.listener(Self::ask_scratch))
+            .on_action(cx.listener(Self::run_scratch))
+            .map(|root| bookmarks::listen(root, cx))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))
@@ -1995,6 +2076,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
             .on_action(cx.listener(Self::split_and_move))
+            .on_action(cx.listener(Self::split_and_move_down))
+            .on_action(cx.listener(Self::open_opposite))
+            .on_action(cx.listener(Self::move_opposite))
+            .on_action(cx.listener(Self::turn_split))
+            .on_action(cx.listener(Self::unsplit_all))
+            .on_action(cx.listener(Self::previous_splitter))
             .on_action(cx.listener(Self::unsplit))
             .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
@@ -2235,12 +2322,14 @@ fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
 }
 
 /// Shows a new version of a tree, with the same rows open and selected.
-fn replace_root(tree: &mut TreeState, root: TreeItem, cx: &mut Context<TreeState>) {
-    if let Some(old) = tree.entry(0).filter(|old| old.item().id == root.id) {
-        keep_expanded(old.item(), &root);
+fn replace_roots(tree: &mut TreeState, roots: Vec<TreeItem>, cx: &mut Context<TreeState>) {
+    for old in (0..).map_while(|i| tree.entry(i)).filter(|entry| entry.depth() == 0) {
+        if let Some(root) = roots.iter().find(|root| root.id == old.item().id) {
+            keep_expanded(old.item(), root);
+        }
     }
     let selected = tree.selected_item().map(|item| item.id.clone());
-    tree.set_items(vec![root], cx);
+    tree.set_items(roots, cx);
     let selected = selected.and_then(|id| tree.index_of(&id));
     tree.set_selected_index(selected, cx);
 }

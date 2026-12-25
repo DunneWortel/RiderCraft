@@ -172,6 +172,7 @@ impl Workspace {
             this.committing.amended = None;
             this.committing.message.update(cx, |message, cx| message.set_value("", window, cx));
             let subject = message.lines().next().unwrap_or_default().to_string();
+            this.put_label(format!("Committed: {subject}"), cx);
             this.told(format!("{} committed", count(files, "file")), subject, cx);
             if push {
                 this.push(&vcs::Push, window, cx);
@@ -191,7 +192,14 @@ impl Workspace {
         };
         let question = format!("Roll back {what}?\nWhat was changed since the last commit is lost.");
         self.confirm(PromptLevel::Warning, "Rollback", &question, "Rollback", window, cx, move |this, window, cx| {
-            let work = move |repo: &git::Repo| repo.rollback(&changes).map(|()| changes.len());
+            let store = this.versions.store.clone();
+            let work = move |repo: &git::Repo| {
+                let paths: Vec<_> = changes.iter().map(|change| change.path.clone()).collect();
+                if let Some(Err(error)) = store.map(|store| store.keep_files(&paths, "Before the rollback")) {
+                    log::warn!("local history: {error:#}");
+                }
+                repo.rollback(&changes).map(|()| changes.len())
+            };
             this.git_files(("Rolling back", "Rollback failed"), window, cx, work, |this, files, _, cx| {
                 this.told(format!("Rolled back {}", count(files, "file")), "", cx);
             });

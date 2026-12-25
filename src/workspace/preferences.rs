@@ -9,6 +9,7 @@ use gpui_kit::component::{
 use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, terminal::kinds, *};
 use crate::{
     inspections::{RULES, Strength},
+    offers::{Goal, Offer},
     settings::{Appears, Endings, Look, Strip, Update},
 };
 
@@ -612,13 +613,37 @@ impl Render for Preferences {
     }
 }
 
+/// The pages and what is on them, to be searched for.
+pub(super) fn offers() -> impl Iterator<Item = Offer> {
+    SECTIONS.iter().enumerate().flat_map(|(at, section)| {
+        let page = match section.under {
+            "" => section.name.to_string(),
+            under => format!("{under} | {}", section.name),
+        };
+        let offer = move |name: &'static str, note: String| Offer {
+            name: name.trim_end_matches(':').into(),
+            note: note.into(),
+            keys: None,
+            works: true,
+            goal: Goal::Settings(at),
+        };
+        let rows = section.rows.iter().filter(|row| !row.label.is_empty());
+        let rows = rows.map(move |row| offer(row.label, format!("Settings | {page}")));
+        std::iter::once(offer(section.name, "Settings".into())).chain(rows)
+    })
+}
+
 impl Workspace {
     pub(super) fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_page(0, window, cx);
+    }
+
+    pub(super) fn show_settings_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
         let this = cx.entity().downgrade();
-        let shown = cx.new(|cx| Preferences::new(this, window, cx));
+        let shown = cx.new(|cx| Preferences { shown: page, ..Preferences::new(this, window, cx) });
         self.preferences = shown.downgrade();
         let opening = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {

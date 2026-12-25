@@ -255,6 +255,7 @@ Rider do not work.
 | --- | --- |
 | F5 | Debug the chosen configuration, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
+| Ctrl+Alt+Shift+Insert | New scratch file, with the selected text |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
 | Alt+F12 | Show the terminal and type there, or hide it |
@@ -263,7 +264,8 @@ Rider do not work.
 | Ctrl+F10 | Run to the cursor |
 | Ctrl+Shift+F10 | Go on from the cursor, without running what is between |
 | Alt+F10 | Apply code changes to the running program |
-| Ctrl+T | Search everywhere: types, members and files |
+| Ctrl+T | Search everywhere: types, members, files, actions and settings; Tab goes to the next tab |
+| Ctrl+Shift+A, Alt+Shift+T | The same, on the tab of actions or symbols |
 | Ctrl+E | Files that were open last |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |
@@ -272,6 +274,10 @@ Rider do not work.
 | F12 | Go to definition |
 | Ctrl+F12 | Go to implementation |
 | Shift+F12 | Find usages |
+| Ctrl+K, Ctrl+T | Call hierarchy: who calls the member at the cursor, and what it calls |
+| Ctrl+K, Ctrl+K | Set or remove a bookmark |
+| Ctrl+K, Ctrl+N / Ctrl+K, Ctrl+P | Next, previous bookmark |
+| Ctrl+Shift+0 … 9, Ctrl+0 … 9 | Set or remove a bookmark with a number, and go to it |
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |

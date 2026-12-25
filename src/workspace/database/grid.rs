@@ -662,7 +662,7 @@ impl Workspace {
         });
     }
 
-    fn revert(&mut self, grid: u64, cx: &mut Context<Self>) {
+    fn revert_rows(&mut self, grid: u64, cx: &mut Context<Self>) {
         self.rows_of(grid, cx, |rows| {
             (rows.draft, rows.editing, rows.failed) = (Draft::default(), None, None);
         });
@@ -762,7 +762,7 @@ impl Workspace {
             .when(fixed.is_none(), |bar| {
                 bar.child(act("grid-add", icons::ADD, "Add Row", true, Self::add_row))
                     .child(act("grid-delete", icons::DELETE, "Delete Row", true, |this, id, _, cx| this.delete_row(id, cx)))
-                    .child(act("grid-revert", icons::REVERT, "Revert Changes", open, |this, id, _, cx| this.revert(id, cx)))
+                    .child(act("grid-revert", icons::REVERT, "Revert Changes", open, |this, id, _, cx| this.revert_rows(id, cx)))
                     .child(act("grid-preview", icons::TEXT, "Show What Submit Runs", open, Self::preview))
                     .child(act("grid-submit", icons::COMMIT, "Submit Changes", open, Self::submit_grid))
             })
