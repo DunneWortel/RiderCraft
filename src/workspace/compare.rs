@@ -85,6 +85,9 @@ impl Workspace {
             let lines = folded.then_some(AROUND);
             let state = cx.new(|cx| DiffState::new([], cx).with_mode(mode).with_context_lines(lines));
             let _read = gpui_kit::Task::ready(());
+            if self.compare.is_none() {
+                self.compare_here();
+            }
             self.drop_plan(cx);
             let _chosen = cx.observe(&state, |_, _, cx| cx.notify());
             self.compare = Some(Compare { source, state, sides: None, folded, plan: None, _read, _chosen });
@@ -106,6 +109,9 @@ impl Workspace {
         let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode).with_context_lines(Some(AROUND)));
         let (_read, _chosen) = (gpui_kit::Task::ready(()), cx.observe(&state, |_, _, cx| cx.notify()));
         let (source, plan) = (Source::Planned(title), Some(plan));
+        if self.compare.is_none() {
+            self.compare_here();
+        }
         self.compare = Some(Compare { source, state, sides: None, folded: true, plan, _read, _chosen });
         self.activate(self.documents.len(), window, cx);
     }
@@ -297,9 +303,10 @@ impl Workspace {
 
     pub(super) fn render_change_tab(&self, shown: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let compare = self.compare.as_ref()?;
+        let tab = chosen_tab(false).id("change");
         Some(
-            chosen_tab(false)
-                .id("change")
+            self.draggable(tab, self.documents.len(), compare.title(), cx)
+                .debug_selector(|| "tab-change".into())
                 .gap(px(5.))
                 .pl(px(7.))
                 .pr(px(2.))

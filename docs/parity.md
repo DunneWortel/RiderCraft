@@ -18,17 +18,17 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | XAML | For WPF and for Avalonia: completion of elements, properties, events, enum values and names from the project's assemblies, errors in the XML, go to the class; no check of names and bindings, no designer, not for WinUI; read from the real assemblies of WPF only, not yet from those of Avalonia | test |
 | XML and project files | Colours, errors in the XML, completion of tags in use and of what MSBuild knows | test |
 | Visual Basic | Colours only; its projects load, build and run; breakpoints can be set, but were not tried in a running program | test |
-| Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
+| Split editor | Any number of sides, inside each other, right or down, each resizable; tabs are dragged to another place, another side, or an edge that makes a new side; not out of the window | test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
 | Look | Rider's dark and light colours, its fonts and text sizes; own icons | window |
-| Completion | Yes; no icons for kinds | window, test |
+| Completion | Yes, with icons for kinds, in all languages | window, test, server |
 | Completion of `override` | Yes | window, test |
 | Hover, go to definition | Yes | window |
 | Framework code | Decompiled by the language server, read-only | window |
 | Errors while typing, problems list | Yes | window |
-| Search everywhere | Types, members and files; no actions or settings | window, test, server |
-| Find usages | Yes; not grouped by kind of use | window, test, server |
+| Search everywhere | Types, members, files, actions with their keys, and settings, with tabs; text and Git are not searched, and there is no choice of scope | window, test, server |
+| Find usages | In a tree by kind (invocation, read, write, type, `new`, attribute, `nameof` and more), project and file; places outside C# files have no kind, and there is no preview beside the list | test, server |
 | Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
 | Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
 | Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |
@@ -37,7 +37,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Code cleanup | Unneeded usings, their order, redundant code, code style and formatting, for a file, folder, project or the solution; what it does is set once, there are no profiles | test, server |
 | Format file | Yes | test, server |
 | Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
-| Find in files | Case, whole words, regular expressions; no file mask | window, test |
+| Find in files | Case, whole words, regular expressions, a file mask, and the whole solution, a project or a folder; only files that belong to the solution | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |
@@ -61,7 +61,8 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
 | NuGet | Search, install, update and remove, for a project or all; vulnerable and deprecated ones are marked; no settings for package sources, no cache view | window, test |
-| Settings | A dialog with search for appearance, notifications, editor, font, hints, version control and builds; far fewer than Rider's | window, test |
+| Settings | A dialog with search for appearance, notifications, editor, font, indents, completion, hints, inspections, code cleanup, version control, builds, what happens on save, and the terminal; still fewer than Rider's, and code style has no more than indents and line separators: the rest comes from `.editorconfig` | window, test (inspections, code cleanup, code style, completion, saving and the terminal only test) |
+| Saving | Takes trailing spaces off changed lines, and if wanted ends the file with a line break, reformats it or cleans it up; also by itself after some seconds; `.editorconfig` decides over the settings | test |
 | Questions and unsaved files | Rider's look, inside the window; closing a tab or the window saves without asking, and asks only if a file cannot be saved; no “Don't ask again” | window, test |
 | Themes, key maps | Dark, light or as the system; every command's keys can be changed, but there are no ready-made key maps to choose from | window, test |
 | Code coverage | Of a run or of tests, by project, type and method, with marks beside the code; measured with Microsoft's `dotnet-coverage`, downloaded after asking; no merging of runs, no filters | window, test |

@@ -1,6 +1,6 @@
 # Vendored crates
 
-Patched copies of three crates.io packages, so that gpui renders through Vulkan
+Patched copies of four crates.io packages, so that gpui renders through Vulkan
 on Windows and Linux and the editor can look like Rider's. All are Apache-2.0; the originals are by their
 authors.
 `Cargo.toml` selects them with `[patch.crates-io]`.
@@ -47,6 +47,11 @@ Mostly the code editor under `src/input` differs:
 - `InputBaseState::set_scrollbar_insets` keeps the scrollbars off parts of the editor.
 - `InputBaseState::set_unnecessary_color` colours code a diagnostic calls unnecessary.
 - A resizable panel that starts hidden opens at its initial size, not the smallest one.
+
+## gpui-component 1.1.0
+
+`CompletionIcon` in `src/input/popovers/completion_menu.rs`: a global with what is drawn before the label of
+a completion item. The tests and their dependencies are left out of `Cargo.toml`.
 
 ## Updating
 

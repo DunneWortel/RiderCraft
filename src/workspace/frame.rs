@@ -187,6 +187,7 @@ impl Workspace {
                     let menu = menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
+                        .menu("Find action…", Box::new(FindAction))
                         .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
                         .menu_with_disabled("Find in files", Box::new(FindInFiles), !loaded)
                         .menu("Save all", Box::new(SaveAll))
@@ -313,7 +314,7 @@ impl Workspace {
                 tool("search", icons::SEARCH_LARGE, 30., keymap::tip("Search everywhere", &SearchEverywhere, cx), loaded)
                     .ml(px(if running { 24. } else { 58. }))
                     .mr(px(10.))
-                    .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.search(Sort::All, w, cx))),
             )
             .child(
                 tool("settings", icons::SETTINGS, 30., keymap::tip("Settings", &ShowSettings, cx), true)

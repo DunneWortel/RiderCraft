@@ -193,6 +193,10 @@ Basic only has colours.
 
 ### Files
 
+Saving takes the spaces off the ends of the lines you changed. It can also reformat the file or clean it
+up: **Settings | Tools | Actions on Save**. How deep code is indented comes from `.editorconfig`, then
+from the file itself, then from the settings.
+
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
 
@@ -235,7 +239,8 @@ Rider do not work.
 | Ctrl+F10 | Run to the cursor |
 | Ctrl+Shift+F10 | Go on from the cursor, without running what is between |
 | Alt+F10 | Apply code changes to the running program |
-| Ctrl+T | Search everywhere: types, members and files |
+| Ctrl+T | Search everywhere: types, members, files, actions and settings; Tab goes to the next tab |
+| Ctrl+Shift+A, Alt+Shift+T | The same, on the tab of actions or symbols |
 | Ctrl+E | Files that were open last |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |

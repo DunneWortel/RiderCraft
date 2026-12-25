@@ -483,7 +483,7 @@ impl Workspace {
         for document in &self.documents {
             self.show_stops(document, cx);
         }
-        for index in [false, true].into_iter().filter_map(|right| self.front(right)) {
+        for index in self.fronts() {
             if let Some(document) = self.documents.get(index) {
                 document.editor.update(cx, |_, cx| cx.notify());
             }

@@ -197,6 +197,16 @@ impl Workspace {
             }
         };
         let mut more = more;
+        let scope = match &tidied {
+            Row::Solution => Some(Scope::Solution),
+            Row::Project(path) => Some(Scope::Project(path.clone())),
+            Row::Folder(path) => Some(Scope::Folder(path.clone())),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            let find = item("Find in Files…", Rc::new(move |this, window, cx| this.find_in(scope.clone(), window, cx)));
+            more.splice(0..0, [Some(find), None]);
+        }
         if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
             let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
                 this.clean_up_files(this.cleanable(&tidied), window, cx)
@@ -288,7 +298,7 @@ impl Workspace {
     }
 
     pub(super) fn create(&mut self, kind: Kind, name: &str, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        match files::create(kind, name, dir, self.project_of(dir)) {
+        match files::create(kind, name, dir, self.project_of(dir), Settings::of(cx).endings) {
             Ok(path) => {
                 if kind != Kind::Folder {
                     // Inside the braces, where there are any.
@@ -386,8 +396,8 @@ impl Workspace {
             let Some(path) = moved(&self.documents[index].path, from, to) else { continue };
             let at = self.documents[index].editor.read(cx).cursor_position();
             self.checked.remove(&self.documents[index].path);
-            let right = self.side(index);
-            if self.open_view(&path, right, window, cx).is_ok() {
+            let pane = self.pane(index);
+            if self.open_view(&path, pane, window, cx).is_ok() {
                 // It takes the place of the old one.
                 let old = self.documents.swap_remove(index);
                 self.split.moved(&old.editor, &self.documents[index].editor);

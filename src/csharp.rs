@@ -21,7 +21,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{App, Task, Window, px};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, Diagnostic, DocumentHighlight, DocumentHighlightKind, Documentation, Hover, InlayHint, InlayHintKind, InlayHintLabel, Location, LocationLink, ParameterLabel,
     Position, SemanticTokenType, SemanticTokens, SemanticTokensLegend, SignatureHelp,
     SignatureInformation, TextEdit,
@@ -30,6 +30,8 @@ use ropey::Rope;
 use serde_json::{Value, json};
 
 use crate::{
+    indent::Indent,
+    kinds,
     lsp::{self, Client, Language, RAZOR},
     settings::Settings,
     snippets::{self, Expansion},
@@ -57,6 +59,8 @@ pub struct Buffer {
     paused: RefCell<Paused>,
     /// What was offered with places to fill in.
     offered: Rc<RefCell<Vec<Expansion>>>,
+    /// How formatting indents it.
+    pub indent: Cell<Indent>,
 }
 
 impl Buffer {
@@ -96,6 +100,7 @@ impl Buffer {
             completing: RefCell::default(),
             paused: RefCell::default(),
             offered: Rc::default(),
+            indent: Cell::default(),
         })
     }
 
@@ -334,7 +339,8 @@ impl Buffer {
 
     pub fn format(&self, text: &Rope) -> impl Future<Output = Result<Vec<TextEdit>>> + use<> {
         // An .editorconfig wins over these.
-        let options = json!({ "options": { "tabSize": 4, "insertSpaces": true } });
+        let Indent { size, tabs } = self.indent.get();
+        let options = json!({ "options": { "tabSize": size, "insertSpaces": !tabs } });
         let answer = self.ask("textDocument/formatting", text, options);
         let old = self.is_fsharp().then(|| text.to_string());
         async move {
@@ -706,6 +712,14 @@ impl CompletionProvider for Buffer {
                 }
                 Some(one)
             }));
+            if found.items.iter().any(|item| item.kind == Some(CompletionItemKind::VARIABLE)) {
+                let parameters = kinds::parameters(&text.to_string(), offset);
+                for item in &mut found.items {
+                    if item.kind == Some(CompletionItemKind::VARIABLE) && parameters.contains(&item.name) {
+                        item.kind = kinds::parameter();
+                    }
+                }
+            }
             offered.replace(expansions);
             let edits = unfinished.into_iter().take(MAX_COMPLETIONS).map(|mut item| {
                 if item["data"].is_null() {
@@ -723,6 +737,7 @@ impl CompletionProvider for Buffer {
                 start: Some(start),
                 from: None,
                 detail: Some(one.about),
+                kind: Some(CompletionItemKind::SNIPPET),
                 template: true,
             }));
             let menu = found.menu(&text, offset);
@@ -731,7 +746,10 @@ impl CompletionProvider for Buffer {
         })
     }
 
-    fn is_completion_trigger(&self, _: usize, typed: &str, _: &mut App) -> bool {
+    fn is_completion_trigger(&self, _: usize, typed: &str, cx: &mut App) -> bool {
+        if !Settings::of(cx).complete {
+            return false;
+        }
         let mut typed = typed.chars();
         let more = if self.kind == RAZOR { "<@:/ \"" } else { "" };
         matches!((typed.next(), typed.next()), (Some(c), None) if c == '.' || is_word(c) || more.contains(c))
@@ -757,6 +775,7 @@ struct Completion {
     /// Where the typed part starts that it is matched against, likewise.
     from: Option<usize>,
     detail: Option<String>,
+    kind: Option<CompletionItemKind>,
     /// A live template, which is only offered for the start of its name.
     template: bool,
 }
@@ -787,6 +806,7 @@ impl Completions {
             .map(|(_, item)| CompletionItem {
                 label: item.label.clone(),
                 detail: item.detail.clone(),
+                kind: item.kind,
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range: lsp_types::Range {
                         start: text.offset_to_position(item.start.unwrap_or(self.edit_start)),
@@ -812,6 +832,7 @@ impl Completion {
                 .unwrap_or_else(|| label.clone()),
             start: None,
             from: None,
+            kind: kinds::read(item),
             template: false,
             detail: string(&item["labelDetails"]["description"]).or_else(|| string(&item["detail"])),
             label,
@@ -866,8 +887,13 @@ fn joined(parts: &[Value]) -> String {
 
 impl HoverProvider for Buffer {
     fn hover(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Option<Hover>>> {
-        let answer = self.ask_at("textDocument/hover", text, offset);
         let paused = self.paused.borrow().borrow().clone();
+        // Values of a program that stands still show without it too.
+        let docs = Settings::of(cx).docs;
+        if !docs && paused.is_none() {
+            return Task::ready(Ok(None));
+        }
+        let answer = docs.then(|| self.ask_at("textDocument/hover", text, offset));
         let expression = expression_at(text, offset);
         let text = text.clone();
         window.spawn(cx, async move |cx| {
@@ -876,7 +902,10 @@ impl HoverProvider for Buffer {
             if let (Some((client, frame)), Some(expression)) = (paused, expression) {
                 value = client.evaluate(frame, &expression).await.ok();
             }
-            let mut answer = answer.await?;
+            let mut answer = match answer {
+                Some(answer) => answer.await?,
+                None => Value::Null,
+            };
             // The popup would be drawn over a dialog opened since.
             if cx.update(|window, cx| window.has_active_dialog(cx))? {
                 return Ok(None);
@@ -935,7 +964,9 @@ impl InlayHintProvider for Buffer {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<InlayHint>>> {
-        if !Settings::of(cx).hints {
+        let settings = Settings::of(cx);
+        let (names, types) = (settings.hints, settings.type_hints);
+        if !names && !types {
             return Task::ready(Ok(Vec::new()));
         }
         let params = json!({
@@ -946,6 +977,7 @@ impl InlayHintProvider for Buffer {
         cx.spawn(async move |_| {
             let found = serde_json::from_value::<Option<Vec<InlayHint>>>(answer.await?)?;
             let mut found = found.unwrap_or_default();
+            found.retain(|hint| if hint.kind == Some(InlayHintKind::TYPE) { types } else { names });
             for hint in &mut found {
                 hint.position = from_utf16(&text, hint.position);
             }
