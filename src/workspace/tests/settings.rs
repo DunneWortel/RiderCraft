@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{
+    keymaps::Keymap,
     settings::{Appears, Endings, Group, Settings, Strip},
     workspace::{
         Position, Save,
@@ -295,6 +296,51 @@ fn keys_that_a_field_has_can_be_chosen(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert_eq!(this.read_with(cx, |this, _| this.documents.len()), 0, "{keys}");
     }
+}
+
+#[gpui_kit::test]
+fn another_keymap_lies_under_the_own_keys(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| {
+        settings.keys.insert("Save".into(), vec!["ctrl-shift-r".into()]);
+        settings.keys.insert("CloseTab".into(), vec!["ctrl-f4".into()]);
+    });
+    cx.dispatch_action(ShowSettings);
+    cx.run_until_parked();
+    let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+    let keys = shown.read_with(cx, |shown, _| shown.keys.clone());
+    keys.update(cx, |keys, cx| {
+        assert_eq!(keys.clashes(cx), []);
+        keys.choose(Keymap::IntelliJ, cx);
+        // Both commands have it, and the page says so.
+        let names: Vec<_> = keys.clashes(cx).into_iter().map(|(.., name)| name).collect();
+        assert_eq!(names, ["Save", "Replace in files"].map(String::from));
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let settings = Settings::of(cx);
+        assert_eq!(settings.keymap, Keymap::IntelliJ);
+        // The one that the keymap has by itself is no change any more.
+        assert_eq!(settings.keys.keys().collect::<Vec<_>>(), ["Save"]);
+    });
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+
+    let tabs = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents.len());
+    let file = sample.path("App/Program.cs");
+    open_file(&this, file.clone(), cx);
+    // The old keys do nothing, the new and the own ones do.
+    cx.simulate_keystrokes("x ctrl-w");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 1);
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text(&this, cx), "saved, not replaced in files");
+    cx.simulate_keystrokes("ctrl-f4");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 0);
 }
 
 #[gpui_kit::test]

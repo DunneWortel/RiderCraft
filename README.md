@@ -188,7 +188,9 @@ that were open last. Type the name of a live template, such as `foreach` or `pro
 fill it in; Tab goes on to its next place. The settings have the list of templates, where you can
 change them and add your own.
 
-The settings also have a light theme, and the Keymap page, where every command can get other keys.
+The settings also have a light theme, and the Keymap page. Choose there between the keys of Visual
+Studio, IntelliJ IDEA, ReSharper and Visual Studio Code, and give any command keys of your own, which
+stay when you choose another keymap. Keys that two commands have are marked.
 
 ### Languages
 
@@ -228,7 +230,7 @@ Rider do not work.
 ## Shortcuts
 
 <details>
-<summary><b>As they come; the settings can change them</b></summary>
+<summary><b>With the keymap of Visual Studio; the settings have others and can change each</b></summary>
 <br>
 
 | Shortcut | |

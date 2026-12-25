@@ -15,6 +15,7 @@ mod git;
 mod icons;
 mod indent;
 mod inspections;
+mod keymaps;
 mod kinds;
 mod look;
 mod lsp;

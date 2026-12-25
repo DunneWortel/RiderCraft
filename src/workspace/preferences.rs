@@ -293,7 +293,7 @@ impl Preferences {
             }));
         }
         let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
-        let keys = cx.new(|cx| KeymapEditor::new(&draft.keys, cx));
+        let keys = cx.new(|cx| KeymapEditor::new(draft.keymap, &draft.keys, cx));
         let plugins = cx.new(|cx| PluginEditor::new(&draft.plugins, workspace.clone(), cx));
         let sources = cx.new(|cx| SourceEditor::new(workspace.clone(), dir, window, cx));
         Self { draft, shown: 0, search, numbers, keys, templates, plugins, sources, workspace, _typing: typing }
@@ -338,7 +338,7 @@ impl Preferences {
     fn save(&self, window: &mut Window, cx: &mut App) {
         let mut draft = self.draft.clone();
         draft.snippets = self.templates.read(cx).own();
-        draft.keys = self.keys.read(cx).own();
+        (draft.keymap, draft.keys) = (self.keys.read(cx).map, self.keys.read(cx).own());
         draft.plugins = self.plugins.read(cx).on();
         self.workspace.update(cx, |this, cx| this.apply_settings(draft, window, cx)).ok();
     }

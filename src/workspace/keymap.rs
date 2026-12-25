@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gpui_kit::component::{kbd::Kbd, scroll::ScrollableElement as _};
+use gpui_kit::component::{checkbox::Checkbox, kbd::Kbd, scroll::ScrollableElement as _};
 
 use super::{plugins::RunPluginCommand, *};
 use crate::{
+    keymaps::{Keymap, clash},
     offers::{Goal, Offer},
     question::{NextAnswer, PreviousAnswer},
     search::{NextSort, PreviousSort},
@@ -52,6 +53,8 @@ struct Command {
     action: Box<dyn Action>,
     /// As it comes. `secondary` is Cmd on macOS and Ctrl elsewhere.
     keys: Vec<String>,
+    /// The chosen keymap has keys for it that are not Visual Studio's.
+    changed: bool,
     /// How a plugin calls it, and the name of that plugin.
     brought: Option<(String, String)>,
 }
@@ -93,10 +96,32 @@ fn id(action: &dyn Action) -> String {
     name.rsplit("::").next().unwrap_or(name).to_string()
 }
 
-/// Every command, those of plugins last.
-fn all(cx: &App) -> Vec<Command> {
+/// The commands with the keys of a ready-made keymap. Where that gives keys to
+/// one command, another does not keep them from Visual Studio's.
+fn mapped(map: Keymap, cx: &App) -> Vec<Command> {
     let mut all = commands();
-    let own = &Settings::of(cx).keys;
+    let mut changes = map.changes(cx.platform_info().os == gpui_kit::OperatingSystem::Mac);
+    let mut given = Vec::new();
+    for command in &mut all {
+        if let Some(keys) = changes.remove(command.id().as_str()) {
+            (command.keys, command.changed) = (keys, true);
+            given.extend(command.came(cx).into_iter().map(|keys| (command.place, keys)));
+        }
+    }
+    for command in all.iter_mut().filter(|command| !command.changed) {
+        let place = command.place;
+        let kept = |keys: &String| {
+            let Some(keys) = normal(keys, cx) else { return false };
+            !given.iter().any(|(other, theirs)| other.meets(place) && clash(theirs, &keys))
+        };
+        command.keys.retain(kept);
+    }
+    all
+}
+
+/// Every command, those of plugins last.
+fn all(map: Keymap, own: &Own, cx: &App) -> Vec<Command> {
+    let mut all = mapped(map, cx);
     let mut taken: HashSet<_> = all.iter().flat_map(|command| command.keys(own, cx)).collect();
     for (plugin, command) in plugins::on(cx).flat_map(|p| p.commands.iter().map(move |c| (p, c))) {
         // A plugin takes no keys away from another command.
@@ -105,6 +130,7 @@ fn all(cx: &App) -> Vec<Command> {
             place: Place::Anywhere,
             action: Box::new(RunPluginCommand { plugin: plugin.id.clone(), command: command.id.clone() }),
             keys: command.keys.iter().filter(free).cloned().collect(),
+            changed: false,
             brought: Some((command.title.clone(), plugin.name.clone())),
         });
     }
@@ -115,7 +141,7 @@ fn commands() -> Vec<Command> {
     use Place::*;
     fn row<A: Action>(place: Place, action: A, keys: &'static [&'static str]) -> Command {
         let keys = keys.iter().map(|keys| keys.to_string()).collect();
-        Command { place, action: Box::new(action), keys, brought: None }
+        Command { place, action: Box::new(action), keys, changed: false, brought: None }
     }
     vec![
         row(Anywhere, NewSolution, &[]),
@@ -276,15 +302,19 @@ pub fn bind(cx: &mut App) {
         true => cx.remove_global::<Bound>().others,
         false => cx.key_bindings().borrow().bindings().cloned().collect(),
     };
-    let own = Settings::of(cx).keys.clone();
+    let Settings { keymap, keys: own, .. } = Settings::of(cx).clone();
     let (mut bindings, mut first) = (Vec::new(), HashMap::new());
-    for command in all(cx) {
+    let mut all = all(keymap, &own, cx);
+    // The last one wins: those that were chosen.
+    all.sort_by_key(|command| own.contains_key(&command.id()));
+    for command in all {
         let keys = command.keys(&own, cx);
         if let Some(keys) = keys.first() {
             first.insert(command.id(), shown(keys, cx).into());
         }
         // Chosen keys also count where a field would use them for itself.
-        let fields = command.place == Place::Anywhere && own.contains_key(&command.id());
+        let chosen = command.changed || own.contains_key(&command.id());
+        let fields = command.place == Place::Anywhere && chosen;
         let places = [command.place.context()].into_iter().chain(fields.then_some(Some("Input")));
         for place in places {
             let place = place.map(|place| Rc::new(KeyBindingContextPredicate::parse(place).expect("valid context")));
@@ -315,7 +345,8 @@ pub(super) fn offers(window: &Window, cx: &App) -> Vec<Offer> {
         works: window.is_action_available(&*command.action, cx),
         goal: Goal::Run(command.action),
     };
-    all(cx).into_iter().map(offer).collect()
+    let settings = Settings::of(cx);
+    all(settings.keymap, &settings.keys, cx).into_iter().map(offer).collect()
 }
 
 /// A name with the keys that do the same, for a tooltip.
@@ -349,7 +380,10 @@ struct Recording {
 
 /// The page that lists the commands and changes their keys.
 pub(super) struct KeymapEditor {
+    pub map: Keymap,
     commands: Vec<Command>,
+    /// Lists only the commands whose keys another one has too.
+    pub clashing: bool,
     own: Own,
     query: String,
     recording: Option<Recording>,
@@ -358,8 +392,43 @@ pub(super) struct KeymapEditor {
 }
 
 impl KeymapEditor {
-    pub fn new(own: &Own, cx: &App) -> Self {
-        Self { commands: all(cx), own: own.clone(), query: String::new(), recording: None, note: None }
+    pub fn new(map: Keymap, own: &Own, cx: &App) -> Self {
+        let commands = all(map, own, cx);
+        let (query, own) = (String::new(), own.clone());
+        Self { map, commands, clashing: false, own, query, recording: None, note: None }
+    }
+
+    /// Takes another ready-made keymap, under what was changed.
+    pub fn choose(&mut self, map: Keymap, cx: &mut Context<Self>) {
+        self.map = map;
+        self.commands = all(map, &self.own, cx);
+        // What the keymap has by itself is no change.
+        let same = |command: &&Command| self.own.get(&command.id()).is_some_and(|keys| *keys == command.came(cx));
+        let same: Vec<_> = self.commands.iter().filter(same).map(Command::id).collect();
+        self.own.retain(|id, _| !same.contains(id));
+        self.leave(cx);
+    }
+
+    /// The keys that more than one command has, with the numbers of both and
+    /// the name of the other.
+    pub fn clashes(&self, cx: &App) -> Vec<(usize, String, String)> {
+        let each = self.commands.iter().enumerate();
+        let keys: Vec<_> =
+            each.flat_map(|(at, one)| one.keys(&self.own, cx).into_iter().map(move |keys| (at, one.place, keys))).collect();
+        // Only what starts with the same stroke can clash.
+        let mut starts: HashMap<&str, Vec<&(usize, Place, String)>> = HashMap::new();
+        for one in &keys {
+            starts.entry(one.2.split(' ').next().unwrap_or_default()).or_default().push(one);
+        }
+        let mut found = Vec::new();
+        for (at, place, pressed) in &keys {
+            for (other, there, theirs) in &starts[pressed.split(' ').next().unwrap_or_default()] {
+                if at != other && place.meets(*there) && clash(pressed, theirs) {
+                    found.push((*at, pressed.clone(), self.commands[*other].name()));
+                }
+            }
+        }
+        found
     }
 
     pub fn own(&self) -> Own {
@@ -497,7 +566,12 @@ impl KeymapEditor {
         self.note.as_deref()
     }
 
-    fn render_command(&self, at: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_command(
+        &self,
+        at: usize,
+        clashes: &[(usize, String, String)],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let command = &self.commands[at];
         let quiet = cx.theme().muted_foreground;
         let line = div().flex().items_center().gap(px(6.)).min_h(px(26.));
@@ -527,6 +601,15 @@ impl KeymapEditor {
         }
         let keys = command.keys(&self.own, cx).into_iter().enumerate().map(|(nth, keys)| {
             let text = SharedString::from(shown(&keys, cx));
+            let others = clashes.iter().filter(|(one, pressed, _)| *one == at && *pressed == keys);
+            let others: Vec<_> = others.map(|(.., name)| name.as_str()).collect();
+            let clash = (!others.is_empty()).then(|| {
+                let tip = SharedString::from(format!("Also “{}”", others.join("” and “")));
+                div()
+                    .id(("clash", at * 10 + nth))
+                    .child(icons::WARNING)
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            });
             let remove = frame::tool(("remove-keys", at * 10 + nth), icons::CLOSE, 14., "Remove", true)
                 .on_click(cx.listener(move |this, _, _, cx| this.remove(at, &keys, cx)));
             div()
@@ -538,6 +621,7 @@ impl KeymapEditor {
                 .items_center()
                 .rounded(px(4.))
                 .bg(look::CHIP.rgb())
+                .children(clash)
                 .child(text)
                 .child(remove)
         });
@@ -558,19 +642,72 @@ impl KeymapEditor {
 impl Render for KeymapEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let whole = "keymap".contains(&self.query);
-        let found = |at: &usize| whole || self.matches(&self.commands[*at], &self.query, cx);
+        let clashes = self.clashes(cx);
+        // The clashes are listed as long as there are some.
+        let only = self.clashing && !clashes.is_empty();
+        let found = |at: &usize| {
+            (whole || self.matches(&self.commands[*at], &self.query, cx))
+                && (!only || clashes.iter().any(|(one, ..)| one == at))
+        };
         let found: Vec<usize> = (0..self.commands.len()).filter(found).collect();
-        let rows = found.into_iter().map(|at| self.render_command(at, cx)).collect::<Vec<_>>();
+        let rows = found.into_iter().map(|at| self.render_command(at, &clashes, cx)).collect::<Vec<_>>();
+        let (this, now) = (cx.entity(), self.map);
+        let maps = Button::new("keymap").outline().small().label(now.name()).dropdown_caret(true);
+        let maps = maps.dropdown_menu(move |menu, _, _| {
+            Keymap::ALL.into_iter().fold(menu, |menu, map| {
+                let this = this.clone();
+                let item = PopupMenuItem::new(map.name()).checked(map == now);
+                menu.item(item.on_click(move |_, _, cx| this.update(cx, |this, cx| this.choose(map, cx))))
+            })
+        });
+        let mut clashing: Vec<_> = clashes.iter().map(|(at, ..)| *at).collect();
+        clashing.dedup();
+        let label = format!("Only the {} commands whose keys clash", clashing.len());
+        let clashing = (!clashing.is_empty()).then(|| {
+            Checkbox::new("clashing").label(label).checked(only).on_click(cx.listener(|this, on: &bool, _, cx| {
+                this.clashing = *on;
+                cx.notify();
+            }))
+        });
+        let head = div().flex().flex_none().items_center().gap(px(12.)).child(maps).children(clashing);
         let note = self.note.clone().unwrap_or_else(|| "One or two strokes for each. Changes count after OK.".into());
         let note = div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(note);
         let list = div().id("commands").flex_1().min_h_0().flex().flex_col().children(rows).overflow_y_scrollbar();
-        div().size_full().flex().flex_col().gap(px(8.)).child(list).child(note)
+        div().size_full().flex().flex_col().gap(px(8.)).child(head).child(list).child(note)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{commands, words};
+    use gpui_kit::TestAppContext;
+
+    use super::{KeymapEditor, Own, commands, mapped, normal, words};
+    use crate::keymaps::Keymap;
+
+    #[gpui_kit::test]
+    fn ready_made_keymaps_fit_the_commands(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let names: Vec<_> = commands().iter().map(|command| command.id()).collect();
+            for map in Keymap::ALL {
+                for mac in [false, true] {
+                    for (name, keys) in map.changes(mac) {
+                        assert!(names.iter().any(|one| one == name), "{map:?} has no command {name}");
+                        assert!(keys.iter().all(|keys| normal(keys, cx).is_some()), "{map:?} {name} {keys:?}");
+                    }
+                }
+                let clashes = KeymapEditor {
+                    map,
+                    commands: mapped(map, cx),
+                    clashing: false,
+                    own: Own::new(),
+                    query: String::new(),
+                    recording: None,
+                    note: None,
+                };
+                assert_eq!(clashes.clashes(cx), [], "{map:?}");
+            }
+        });
+    }
 
     #[test]
     fn names_of_actions_are_words() {
