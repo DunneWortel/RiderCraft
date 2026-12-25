@@ -271,6 +271,9 @@ impl Workspace {
                     }
                 }))
         };
+        // C++ has neither.
+        let native = self.debugger.session.as_ref().is_some_and(|session| session.native);
+        let tabs = tabs.into_iter().filter(|(_, _, view)| !native || !matches!(view, View::Memory | View::Tasks));
         div().flex_none().flex().gap(px(8.)).children(tabs.map(tab))
     }
 

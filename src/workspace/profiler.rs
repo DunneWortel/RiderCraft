@@ -180,7 +180,7 @@ impl Workspace {
         if self.profiler.live.is_some() {
             return self.set_status("A program is being profiled already", cx);
         }
-        self.choose_process("Profile a running .NET program", window, cx, |this, process: Process, _, cx| {
+        self.choose_process("Profile a running .NET program", false, window, cx, |this, process: Process, _, cx| {
             this.measure(process.name.into(), process.id, false, cx);
             this.show_panel(Panel::Profiler, cx);
         });

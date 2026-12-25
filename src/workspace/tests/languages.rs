@@ -5,9 +5,13 @@ use crate::lsp::Language;
 
 /// Connects a server for F# that is answered by hand.
 fn connect_fsharp(this: &Entity<Workspace>, cx: &mut VisualTestContext) -> Server {
-    let (client, sent) = Client::fake_for(Language::FSharp);
+    connect(Language::FSharp, this, cx)
+}
+
+fn connect(language: Language, this: &Entity<Workspace>, cx: &mut VisualTestContext) -> Server {
+    let (client, sent) = Client::fake_for(language);
     this.update(cx, |this, cx| {
-        this.fsharp = Some(client.clone());
+        this.set_server(language, Some(client.clone()));
         (0..this.documents.len()).for_each(|index| this.connect(index, cx));
     });
     Server(client, sent)
@@ -65,6 +69,52 @@ fn fsharp_is_fixed_with_what_it_told(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(text(&this, cx), "module Sum\nlet one = 1\n");
+}
+
+#[gpui_kit::test]
+fn cpp_is_completed_renamed_and_fixed(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/A.cpp", "a->\nint one;\n");
+    let (this, cx) = sample.open(cx);
+    let path = sample.path("App/A.cpp");
+    open_file(&this, path.clone(), cx);
+    let server = connect(Language::Cpp, &this, cx);
+    cx.simulate_keystrokes("end backspace");
+    cx.simulate_input(">");
+    let asked = server.answer("textDocument/completion", json!({ "isIncomplete": true, "items": [
+        { "label": " Bar", "filterText": "Bar", "kind": 2, "textEdit": { "range": range(0, 3, 3), "newText": "Bar" } },
+    ] }), cx);
+    assert_eq!(asked["context"], json!({ "triggerKind": 2, "triggerCharacter": ">" }));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(text(&this, cx), "a->Bar\nint one;\n");
+
+    // A fix that is a command changes what the server asks for meanwhile.
+    cx.simulate_keystrokes("alt-enter");
+    let command = json!({ "command": "clangd.applyTweak", "arguments": [1] });
+    server.answer("textDocument/codeAction", json!([{ "title": "Tweak", "command": command }]), cx);
+    cx.simulate_keystrokes("enter");
+    let uri = lsp::uri(&path).unwrap();
+    server.0.tell(json!({ "id": 9, "method": "workspace/applyEdit",
+        "params": { "edit": { "changes": { uri: [{ "range": range(0, 3, 6), "newText": "Baz" }] } } } }));
+    assert_eq!(server.answer("workspace/executeCommand", "done".into(), cx), command);
+    assert_eq!(text(&this, cx), "a->Baz\nint one;\n");
+
+    // Nor is a rename done while files are missing.
+    let progress = |kind: &str| json!({ "method": "$/progress",
+        "params": { "token": "backgroundIndexProgress", "value": { "kind": kind } } });
+    server.0.tell(progress("begin"));
+    let buffer = this.read_with(cx, |this, _| this.documents[0].buffer.clone().unwrap());
+    for (kind, works) in [("begin", false), ("end", true)] {
+        server.0.tell(progress(kind));
+        let answer = buffer.rename(&ropey::Rope::from_str("a->Baz\nint one;\n"), 11, "two");
+        let made = sample.path("App/Intermediate/A.gen.cpp");
+        let edit = json!({ "documentChanges": [edits(&path, range(1, 4, 7), "two"), edits(&made, range(1, 4, 7), "two")] });
+        server.answer("textDocument/rename", edit, cx);
+        let done = futures::executor::block_on(answer);
+        assert_eq!(done.is_ok(), works);
+        assert!(!works || done.unwrap().unwrap().files.len() == 1);
+    }
 }
 
 #[gpui_kit::test]

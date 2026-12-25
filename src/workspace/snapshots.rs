@@ -258,7 +258,7 @@ impl Workspace {
     }
 
     fn choose_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose_process("Look at the memory of a running .NET program", window, cx, |this, process: Process, _, cx| {
+        self.choose_process("Look at the memory of a running .NET program", false, window, cx, |this, process: Process, _, cx| {
             this.snapshot_of(process.name.into(), process.id, cx)
         });
     }

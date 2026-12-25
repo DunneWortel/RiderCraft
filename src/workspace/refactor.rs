@@ -168,6 +168,8 @@ impl Workspace {
         self._code = cx.spawn_in(window, async move |this, cx| {
             let work = async {
                 let Some(Edits { files, new, moves, gone }) = answer.await? else { return Ok(None) };
+                let fixed = files.iter().find(|(path, _)| crate::unreal::is_installed(path));
+                anyhow::ensure!(fixed.is_none(), "it would change files of the engine");
                 let (here, elsewhere): (Vec<_>, Vec<_>) =
                     files.into_iter().partition(|(path, _)| open.contains(path));
                 // All of it is worked out before anything is written.

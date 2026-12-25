@@ -1,4 +1,4 @@
-//! C#, Razor and F# in the editor: completion, hover, definitions, colors and
+//! C#, Razor, F# and C++ in the editor: completion, hover, definitions, colors and
 //! diagnostics, answered by the languages' servers.
 //!
 //! The server counts columns in UTF-16 units and the editor in characters, so
@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -35,6 +35,7 @@ use crate::{
     lsp::{self, Client, Language, RAZOR},
     settings::Settings,
     snippets::{self, Expansion},
+    unreal,
     workspace::Paused,
 };
 
@@ -71,6 +72,15 @@ impl Buffer {
 
     fn is_fsharp(&self) -> bool {
         self.client.language() == Language::FSharp
+    }
+
+    fn is_cpp(&self) -> bool {
+        self.client.language() == Language::Cpp
+    }
+
+    /// Whether the server says what is wrong without being asked.
+    fn tells(&self) -> bool {
+        self.client.language() != Language::CSharp
     }
 
     /// Has hovering show values too.
@@ -150,8 +160,7 @@ impl Buffer {
 
     pub fn diagnostics(&self, text: &Rope) -> impl Future<Output = Result<Vec<Diagnostic>>> + use<> {
         self.sync(text);
-        // Some servers tell without being asked.
-        let told = self.is_fsharp().then(|| self.client.found(&self.path));
+        let told = self.tells().then(|| self.client.found(&self.path));
         let answer = told.is_none().then(|| self.ask("textDocument/diagnostic", text, json!({})));
         let text = text.clone();
         async move {
@@ -178,11 +187,15 @@ impl Buffer {
         let answer = self.ask("textDocument/references", text, params);
         // Not every server leaves it out.
         let declared = (self.kind != "csharp").then(|| self.ask_at("textDocument/definition", text, offset));
+        let cpp = self.is_cpp();
         async move {
             let mut found = serde_json::from_value::<Option<Vec<Location>>>(answer.await?)?.unwrap_or_default();
             if let Some(declared) = declared {
                 let declared = locations(declared.await.unwrap_or_default())?;
                 found.retain(|one| !declared.iter().any(|at| at.uri == one.uri && at.range.start == one.range.start));
+            }
+            if cpp {
+                found.retain(|one| !lsp::path(one.uri.as_str()).is_some_and(|path| unreal::is_made(&path)));
             }
             Ok(found)
         }
@@ -195,9 +208,21 @@ impl Buffer {
         offset: usize,
     ) -> impl Future<Output = Result<Option<Range<usize>>>> + use<> {
         let answer = self.ask_at("textDocument/prepareRename", text, offset);
+        // clangd would rename what the engine declares, but only here.
+        let declared = self.is_cpp().then(|| self.ask_at("textDocument/definition", text, offset));
         let text = text.clone();
         async move {
-            let range: Option<lsp_types::Range> = serde_json::from_value(answer.await?)?;
+            let mut answer = answer.await?;
+            if let Some(declared) = declared {
+                let mut declared = locations(declared.await?)?.into_iter();
+                if declared.any(|at| lsp::path(at.uri.as_str()).is_some_and(|path| unreal::of_engine(&path))) {
+                    return Ok(None);
+                }
+            }
+            if !answer["range"].is_null() {
+                answer = answer["range"].take();
+            }
+            let range: Option<lsp_types::Range> = serde_json::from_value(answer)?;
             range.map(|range| to_bytes(&text, range)).transpose()
         }
     }
@@ -211,8 +236,16 @@ impl Buffer {
     ) -> impl Future<Output = Result<Option<Edits>>> + use<> {
         let params = json!({ "position": to_utf16(text, offset), "newName": name });
         let answer = self.ask("textDocument/rename", text, params);
+        let cpp = self.is_cpp().then(|| self.client.clone());
         async move {
-            Edits::read(&answer.await?)
+            let mut edits = Edits::read(&answer.await?)?;
+            if let Some(client) = cpp {
+                // It answers all the same, without the files it has not read.
+                ensure!(!client.indexing(), "the project is still being indexed, try again when that is done");
+                // The next build makes these again.
+                edits.iter_mut().for_each(|edits| edits.files.retain(|(path, _)| !unreal::is_made(path)));
+            }
+            Ok(edits)
         }
     }
 
@@ -221,7 +254,7 @@ impl Buffer {
     pub fn fixes(&self, text: &Rope, range: Range<usize>) -> impl Future<Output = Result<Vec<Value>>> + use<> {
         let range = lsp_types::Range::new(to_utf16(text, range.start), to_utf16(text, range.end));
         // The server for C# finds the diagnostics itself.
-        let mut known = if self.is_fsharp() { self.client.found(&self.path) } else { json!([]) };
+        let mut known = if self.tells() { self.client.found(&self.path) } else { json!([]) };
         if let Some(known) = known.as_array_mut() {
             known.retain(|one| {
                 let at = serde_json::from_value::<lsp_types::Range>(one["range"].clone());
@@ -242,11 +275,22 @@ impl Buffer {
     pub fn fix(&self, text: &Rope, fix: Value) -> impl Future<Output = Result<Option<Edits>>> + use<> {
         self.sync(text);
         // Not part of LSP: Roslyn's own way to fix in more places at once.
-        let method = if fix["scope"].is_null() { "codeAction/resolve" } else { "codeAction/resolveFixAll" };
+        let mut method = if fix["scope"].is_null() { "codeAction/resolve" } else { "codeAction/resolveFixAll" };
         let edit = Some(fix["edit"].clone()).filter(|edit| !edit.is_null());
-        let answer = edit.is_none().then(|| self.client.request(method, fix));
+        // clangd has commands, and asks for the change while it does one.
+        let cpp = self.is_cpp().then(|| self.client.clone());
+        let mut params = fix;
+        if cpp.is_some() {
+            method = "workspace/executeCommand";
+            params = json!({ "command": params["command"]["command"], "arguments": params["command"]["arguments"] });
+        }
+        let answer = edit.is_none().then(|| self.client.request(method, params));
         async move {
             match answer {
+                Some(answer) if let Some(client) = cpp => {
+                    answer.await?;
+                    Edits::read(&client.take_edit())
+                }
                 Some(answer) => Edits::read(&answer.await?["edit"]),
                 None => Edits::read(&edit.unwrap_or_default()),
             }
@@ -267,8 +311,8 @@ impl Buffer {
     pub fn locals(&self, text: &Rope) -> impl Future<Output = Result<Vec<Range<usize>>>> + use<> {
         let names = self.client.token_types();
         let range = json!({ "start": to_utf16(text, 0), "end": to_utf16(text, text.len()) });
-        // F# says itself what can change.
-        let answer = (!self.is_fsharp())
+        // F# says itself what can change, and in C++ most things do.
+        let answer = (!self.tells())
             .then(|| self.ask("textDocument/semanticTokens/range", text, json!({ "range": range })));
         let text = text.clone();
         async move {
@@ -343,7 +387,10 @@ impl Buffer {
         let options = json!({ "options": { "tabSize": size, "insertSpaces": !tabs } });
         let answer = self.ask("textDocument/formatting", text, options);
         let old = self.is_fsharp().then(|| text.to_string());
+        let styled = |folder: &Path| [".clang-format", "_clang-format"].iter().any(|name| folder.join(name).is_file());
+        let plain = self.is_cpp() && !self.path.ancestors().skip(1).any(styled);
         async move {
+            ensure!(!plain, "there is no .clang-format that says how");
             let found: Vec<TextEdit> = serde_json::from_value::<Option<_>>(answer.await?)?.unwrap_or_default();
             Ok(match (old, found.as_slice()) {
                 // The whole file as one edit would lose the cursor's place.
@@ -403,6 +450,14 @@ impl Buffer {
     ) -> impl Future<Output = Result<Value>> + use<> {
         self.ask(method, text, json!({ "position": to_utf16(text, offset) }))
     }
+}
+
+/// A name in a menu as it is written: clangd leaves room for a mark before it.
+fn unmarked(mut item: Value) -> Value {
+    if let Some(label) = item["label"].as_str().map(|label| label.trim_start().to_string()) {
+        item["label"] = label.into();
+    }
+    item
 }
 
 /// Reads one place or a list of them.
@@ -507,8 +562,14 @@ impl Signature {
         let mut parameters = Vec::new();
         let mut end = label.len();
         for parameter in signature.parameters.unwrap_or_default().into_iter().rev() {
-            let ParameterLabel::Simple(name) = &parameter.label else { continue };
-            let range = find_name(&label[..end], name, &label[end..]).unwrap_or(0..0);
+            let range = match &parameter.label {
+                ParameterLabel::Simple(name) => find_name(&label[..end], name, &label[end..]).unwrap_or(0..0),
+                ParameterLabel::LabelOffsets([start, end]) => {
+                    let text = Rope::from_str(&label);
+                    let byte = |at: u32| text.utf16_to_byte_idx((at as usize).min(text.len_utf16()));
+                    byte(*start)..byte(*end)
+                }
+            };
             if !range.is_empty() {
                 end = range.start;
             }
@@ -566,7 +627,12 @@ impl Edits {
             let uri = uri.as_str().context("a change without a file")?;
             lsp::path(uri).with_context(|| format!("{uri} is not a file"))
         };
-        for change in edit["documentChanges"].as_array().context("an answer without changes")? {
+        // The older form has a list for each file.
+        let older = |all: &serde_json::Map<String, Value>| {
+            all.iter().map(|(uri, edits)| json!({ "textDocument": { "uri": uri }, "edits": edits })).collect()
+        };
+        let changes = edit["documentChanges"].as_array().cloned().or_else(|| edit["changes"].as_object().map(older));
+        for change in &changes.context("an answer without changes")? {
             // What comes after a move calls the file by its new name.
             let first = |path: PathBuf, moves: &[(PathBuf, PathBuf)]| {
                 moves.iter().find(|(_, to)| *to == path).map(|(from, _)| from.clone()).unwrap_or(path)
@@ -668,6 +734,10 @@ impl CompletionProvider for Buffer {
         }
         let context = match text.slice(..start).chars_at(start).reversed().next() {
             Some('.') if typed.is_empty() && !asked => json!({ "triggerKind": 2, "triggerCharacter": "." }),
+            // clangd looks itself whether it is `->` or `::`.
+            Some(c @ ('>' | ':')) if typed.is_empty() && !asked && self.is_cpp() => {
+                json!({ "triggerKind": 2, "triggerCharacter": c.to_string() })
+            }
             Some(c) if typed.is_empty() && !asked && self.kind == RAZOR => {
                 json!({ "triggerKind": 2, "triggerCharacter": c.to_string() })
             }
@@ -699,10 +769,11 @@ impl CompletionProvider for Buffer {
             };
             let data = &list["itemDefaults"]["data"];
             let items = list["items"].as_array().or(list.as_array()).cloned().unwrap_or_default();
+            let items = items.into_iter().map(unmarked);
             // An item that changes nothing has an edit that must be asked for,
             // as with `override`. Those lists are short.
             let now = text.slice(found.edit_start.min(offset)..offset).to_string();
-            let (unfinished, ready): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+            let (unfinished, ready): (Vec<_>, Vec<_>) = items.partition(|item| {
                 let text = &item["textEditText"];
                 *text == "" || *text == *now && item["label"] != *now
             });
@@ -761,7 +832,11 @@ impl CompletionProvider for Buffer {
             return false;
         }
         let mut typed = typed.chars();
-        let more = if self.kind == RAZOR { "<@:/ \"" } else { "" };
+        let more = match self.kind {
+            RAZOR => "<@:/ \"",
+            _ if self.is_cpp() => ">:",
+            _ => "",
+        };
         matches!((typed.next(), typed.next()), (Some(c), None) if c == '.' || is_word(c) || more.contains(c))
     }
 }
@@ -905,7 +980,7 @@ impl HoverProvider for Buffer {
         }
         let answer = docs.then(|| self.ask_at("textDocument/hover", text, offset));
         let expression = expression_at(text, offset);
-        let text = text.clone();
+        let (text, cpp) = (text.clone(), self.is_cpp());
         window.spawn(cx, async move |cx| {
             // Not everything that looks like a variable has a value.
             let mut value = None;
@@ -928,7 +1003,7 @@ impl HoverProvider for Buffer {
             }
             if let Some(found) = value {
                 let known = answer["contents"]["value"].as_str().unwrap_or_default();
-                let shown = format!("```csharp\n{} = {}\n```\n\n{known}", found.name, found.value);
+                let shown = format!("```{}\n{} = {}\n```\n\n{known}", if cpp { "cpp" } else { "csharp" }, found.name, found.value);
                 answer["contents"] = json!({ "kind": "markdown", "value": shown });
             }
             if answer["contents"]["value"].as_str().is_some_and(says_nothing) {
@@ -1018,7 +1093,11 @@ impl DocumentRangeSemanticTokensProvider for Buffer {
         cx: &mut App,
     ) -> Task<Result<SemanticTokens>> {
         let range = json!({ "start": to_utf16(text, range.start), "end": to_utf16(text, range.end) });
-        let answer = self.ask("textDocument/semanticTokens/range", text, json!({ "range": range }));
+        // clangd only tells about a whole file.
+        let answer = match self.is_cpp() {
+            true => self.ask("textDocument/semanticTokens/full", text, json!({})),
+            false => self.ask("textDocument/semanticTokens/range", text, json!({ "range": range })),
+        };
         cx.spawn(async move |_| Ok(serde_json::from_value(answer.await?)?))
     }
 }
@@ -1065,12 +1144,12 @@ fn tells(text: &Rope, hint: &mut InlayHint) -> bool {
 fn style(token: &str) -> &'static str {
     match token {
         "class" | "struct" | "interface" | "enum" | "delegate" | "recordClass" | "recordStruct"
-        | "typeParameter" | "type" => "type",
+        | "typeParameter" | "type" | "concept" => "type",
         "method" | "function" | "extensionMethod" => "function",
         "field" | "property" | "event" => "property",
         "keyword" | "controlKeyword" | "cexpr" => "keyword",
         "member" => "function",
-        "constant" => "constant",
+        "constant" | "macro" => "constant",
         // A name that the theme has for bold ones.
         "enumMember" => "primary",
         "parameter" | "variable" | "namespace" => "variable",

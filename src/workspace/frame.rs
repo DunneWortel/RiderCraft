@@ -410,6 +410,9 @@ impl Workspace {
             .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files".into(), Panel::Find, cx))
             .child(self.toggle("toggle-database", icons::DATABASE_WINDOW, "Database".into(), Panel::Database, cx))
             .child(self.toggle("toggle-docker", icons::DOCKER_WINDOW, "Docker".into(), Panel::Docker, cx))
+            .children((self.panel == Some(Panel::Unreal) || self.is_game()).then(|| {
+                self.toggle("toggle-unreal", icons::UNREAL_WINDOW, "Unreal".into(), Panel::Unreal, cx)
+            }))
     }
 
     fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -453,6 +456,7 @@ impl Workspace {
         let live = match panel {
             Panel::Debug => self.debugger.session.is_some(),
             Panel::Run => self.runs.live().next().is_some(),
+            Panel::Unreal => self.unreal.link.is_some(),
             _ => false,
         };
         let button = match shown {
@@ -464,6 +468,9 @@ impl Workspace {
                 this.panel = if shown { None } else { Some(panel) };
                 if this.panel == Some(Panel::Docker) {
                     this.show_docker(&ShowDocker, window, cx);
+                }
+                if this.panel == Some(Panel::Unreal) {
+                    this.show_unreal(&ShowUnreal, window, cx);
                 }
                 if this.panel == Some(Panel::Terminal) {
                     this.show_terminal(&ShowTerminal, window, cx);
@@ -499,7 +506,8 @@ impl Workspace {
                 .child(div().flex().items_center().gap(px(4.)).child(icons::INDENT).child("4 spaces"))
                 .child(lock)
         });
-        let statuses = [&self.server_status, &self.fsharp_status].into_iter().filter(|status| !status.is_empty());
+        let statuses = [&self.server_status, &self.fsharp_status, &self.cpp_status];
+        let statuses = statuses.into_iter().filter(|status| !status.is_empty());
         let statuses = statuses.map(|status| status.as_ref()).collect::<Vec<_>>().join("\n");
         let ready = (!statuses.is_empty()).then(|| {
             div()
@@ -565,6 +573,7 @@ impl Workspace {
                     let inside = document.path.strip_prefix(project.dir()).unwrap_or(&document.path);
                     parts.extend(inside.iter().map(|part| part.to_string_lossy().into_owned()));
                 }
+                None if let Some(inside) = self.engine.parts(&document.path) => parts.extend(inside),
                 None if document.generated() => parts = vec![format!("{} (read-only)", document.name())],
                 None => parts = vec![document.path.display().to_string()],
             }

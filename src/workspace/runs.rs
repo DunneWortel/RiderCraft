@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Level, Notice, Panel, Task, Work, Workspace, chosen_tab, frame, keymap, lit};
+use super::{Level, Notice, Panel, Task, Work, Workspace, chosen_tab, editor, frame, keymap, lit};
 use crate::{
     configuration::Configuration,
     debug::{self, Launch},
@@ -224,6 +224,7 @@ impl Workspace {
         let name = starts.name.clone();
         self.set_status(format!("Starting {name}…"), cx);
         let find = cx.background_spawn(async move { debug::target(&starts) });
+        let listener = self.unreal.listener.clone();
         let starting = cx.spawn_in(window, {
             let name = name.clone();
             async move |this, cx| {
@@ -232,6 +233,7 @@ impl Workspace {
                     let task = this.runs.starting.take();
                     let started = found.and_then(|mut launch| {
                         change(&mut launch);
+                        editor::invite(listener.as_deref(), &mut launch);
                         this.begin(&name, &launch, how, window, cx)
                     });
                     match started {

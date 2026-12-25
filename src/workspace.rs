@@ -70,9 +70,11 @@ mod coverage;
 mod database;
 mod debug;
 mod docker;
+mod editor;
 mod disk;
 mod drag;
 mod editing;
+mod engine;
 mod files;
 mod find;
 mod frame;
@@ -138,6 +140,7 @@ use editing::{
     CommentBlock, CommentLines, DuplicateLines, ExtendSelection, MoveLinesDown, MoveLinesUp, SelectAllOccurrences,
     SelectNextOccurrence, ShrinkSelection,
 };
+use engine::Engine;
 use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
@@ -146,6 +149,7 @@ use hierarchy::{CallHierarchy, TypeHierarchy};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use database::{Databases, NewConsole, ShowDatabase};
 use docker::{Docker, ShowDocker};
+use editor::{CompileLive, OpenBlueprint, PauseGame, PlayGame, ShowUnreal, UnrealEditor};
 use publish::PublishProject;
 use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
 use coverage::{
@@ -209,7 +213,8 @@ impl Document {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    /// Framework code that the language server decompiled into a temporary file.
+    /// Whether it is only there to read: framework code that the language
+    /// server decompiled into a temporary file, or a file of an engine.
     fn generated(&self) -> bool {
         generated(&self.path)
     }
@@ -287,6 +292,8 @@ enum Panel {
     /// Data sources and SQL.
     Database,
     Docker,
+    /// The Unreal editor and its log.
+    Unreal,
 }
 
 /// What stands left of the code.
@@ -352,6 +359,7 @@ pub struct Workspace {
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
     left: Option<Left>,
+    engine: Engine,
     disk: Disk,
     documents: Vec<Document>,
     /// The tab in front. The one of `compare` comes after the documents.
@@ -368,6 +376,7 @@ pub struct Workspace {
     http: Http,
     databases: Databases,
     docker: Docker,
+    unreal: UnrealEditor,
     peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
@@ -421,6 +430,10 @@ pub struct Workspace {
     fsharp: Option<Client>,
     fsharp_status: SharedString,
     _fsharp: gpui_kit::Task<()>,
+    /// The same for C++, in Unreal projects with code.
+    cpp: Option<Client>,
+    cpp_status: SharedString,
+    _cpp: gpui_kit::Task<()>,
     /// What XAML can use, by project.
     names: HashMap<PathBuf, Arc<markup::Names>>,
     _refresh: gpui_kit::Task<()>,
@@ -446,12 +459,14 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true)
         });
+        let tree = cx.new(|cx| TreeState::new(cx));
         let mut this = Self {
             focus,
             scan: None,
             configurations: Configurations::default(),
             builds: Builds::default(),
-            tree: cx.new(|cx| TreeState::new(cx)),
+            engine: Engine::new(&tree, cx),
+            tree,
             notes: Rc::default(),
             left: Some(Left::Explorer),
             disk: Disk::new(cx),
@@ -468,6 +483,7 @@ impl Workspace {
             http: Http::new(window, cx),
             databases: Databases::new(),
             docker: Docker::new(),
+            unreal: UnrealEditor::new(window, cx),
             peek: None,
             trail: Trail::default(),
             panel: None,
@@ -514,6 +530,9 @@ impl Workspace {
             fsharp: None,
             fsharp_status: SharedString::default(),
             _fsharp: gpui_kit::Task::ready(()),
+            cpp: None,
+            cpp_status: SharedString::default(),
+            _cpp: gpui_kit::Task::ready(()),
             names: HashMap::new(),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
@@ -576,6 +595,20 @@ impl Workspace {
 
     /// Fills the explorer, leaving open what was open.
     fn show(&mut self, scan: Scan, cx: &mut Context<Self>) {
+        self.engine.turn_to(scan.engine.clone());
+        self.watch_editor(&scan, cx);
+        if let Some(folder) = scan.solution.path.parent() {
+            self.show_folder(folder, cx);
+            self.show_git(folder, cx);
+        }
+        self.scan = Some(scan);
+        self.fill_explorer(cx);
+        self.list_tests(cx);
+        self.look_over(cx);
+    }
+
+    fn fill_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = &self.scan else { return };
         let mut notes = HashMap::new();
         let solution = &scan.solution;
         let projects = solution.projects.iter().zip(scan.files.iter().cloned()).collect();
@@ -583,18 +616,13 @@ impl Workspace {
         let root = TreeItem::new("solution", solution.name.clone())
             .folder(true)
             .expanded(true)
+            .children(self.engine.item())
             .children(project_items(projects, "folder:", &needs, &mut notes));
+        notes.extend(self.engine.note());
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
         let roots = std::iter::once(root).chain(self.scratches.item()).collect();
         self.tree.update(cx, |tree, cx| replace_roots(tree, roots, cx));
-        if let Some(folder) = solution.path.parent() {
-            self.show_folder(folder, cx);
-            self.show_git(folder, cx);
-        }
-        self.scan = Some(scan);
-        self.list_tests(cx);
-        self.look_over(cx);
         cx.notify();
     }
 
@@ -674,7 +702,7 @@ impl Workspace {
         }
         let mut offers = keymap::offers(window, cx);
         offers.extend(preferences::offers());
-        let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
+        let clients = self.server.iter().chain(&self.fsharp).chain(&self.cpp).cloned().collect();
         let search = cx.new(|cx| Search::new(sort, self.scan.as_ref(), offers, clients, window, cx));
         self.show_search(search, window, cx);
     }
@@ -734,6 +762,7 @@ impl Workspace {
         match Language::of(path)?.0 {
             Language::CSharp => self.server.as_ref(),
             Language::FSharp => self.fsharp.as_ref(),
+            Language::Cpp => self.cpp.as_ref(),
         }
     }
 
@@ -741,6 +770,7 @@ impl Workspace {
         match language {
             Language::CSharp => self.server = client,
             Language::FSharp => self.fsharp = client,
+            Language::Cpp => self.cpp = client,
         }
     }
 
@@ -748,15 +778,17 @@ impl Workspace {
         match language {
             Language::CSharp => self.server_status = status.into(),
             Language::FSharp => self.fsharp_status = status.into(),
+            Language::Cpp => self.cpp_status = status.into(),
         }
         cx.notify();
     }
 
     /// Starts the servers for a solution, in place of those before them.
     fn start_servers(&mut self, scan: &Scan, cx: &mut Context<Self>) {
-        (self.server, self.fsharp) = (None, None);
+        (self.server, self.fsharp, self.cpp) = (None, None, None);
         (self._server, self._fsharp) = (gpui_kit::Task::ready(()), gpui_kit::Task::ready(()));
-        self.fsharp_status = SharedString::default();
+        self._cpp = gpui_kit::Task::ready(());
+        (self.fsharp_status, self.cpp_status) = Default::default();
         self.checked.clear();
         self.forget_analysis();
         for document in &mut self.documents {
@@ -769,6 +801,9 @@ impl Workspace {
         let target = &scan.solution.path;
         if scan.solution.is_unreal() {
             self.server_status = SharedString::default();
+            if crate::unreal::target(target).is_some() {
+                self._cpp = self.start_server(Language::Cpp, target.clone(), Vec::new(), cx);
+            }
             return;
         }
         self._server = self.start_server(Language::CSharp, target.clone(), Vec::new(), cx);
@@ -801,7 +836,10 @@ impl Workspace {
             }
             let Some(server) = server else { return };
             say(format!("{name}: loading projects…"), cx);
-            let started = cx.background_spawn(async move { Client::start(language, &server, &target, &projects).await });
+            let started = cx.background_spawn(async move {
+                let target = if language == Language::Cpp { crate::unreal::database(&target)? } else { target };
+                Client::start(language, &server, &target, &projects).await
+            });
             match started.await {
                 Ok((client, events)) => {
                     this.update(cx, |this, cx| {
@@ -841,6 +879,9 @@ impl Workspace {
                         }
                     }
                     lsp::Event::Refresh => {}
+                    lsp::Event::Indexing => {
+                        return this.set_server_status(language, format!("{name}: indexing the project…"), cx);
+                    }
                     lsp::Event::Exited => {
                         this.set_server(language, None);
                         let status = format!("{name} support stopped; open the solution again to restart it");
@@ -944,6 +985,10 @@ impl Workspace {
     /// Asks what is wrong with a file, unless it changes again before `delay`.
     fn check(&mut self, index: usize, delay: Duration, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get_mut(index) else { return };
+        // Only the project's own files come with how they are compiled.
+        if crate::unreal::of_engine(&document.path) {
+            return;
+        }
         let buffer = document.buffer.clone();
         let markup = document.markup.as_ref().is_some_and(|markup| markup.kind() != markup::Kind::Html);
         if buffer.is_none() && !markup {
@@ -1546,8 +1591,7 @@ impl Workspace {
     fn cannot(&self, task: Task) -> Option<&'static str> {
         self.scan.as_ref().filter(|scan| scan.solution.is_unreal())?;
         match task {
-            Task::Build | Task::Run => None,
-            Task::Debug => Some("C++ can't be debugged here: run the project, and attach Visual Studio or Rider to it"),
+            Task::Build | Task::Run | Task::Debug => None,
             Task::Test | Task::DebugTests | Task::CoverTests => {
                 Some("Tests of Unreal projects can't be run here, but in the editor's Session Frontend")
             }
@@ -1974,13 +2018,14 @@ impl Workspace {
             Panel::Http => "HTTP Client",
             Panel::Database => "Database",
             Panel::Docker => "Docker",
+            Panel::Unreal => "Unreal",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
             | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins
-            | Panel::Http | Panel::Database | Panel::Docker => self.render_output(cx),
+            | Panel::Http | Panel::Database | Panel::Docker | Panel::Unreal => self.render_output(cx),
             Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
@@ -2081,6 +2126,7 @@ impl Workspace {
                         _ if shown == Panel::Http => row.child(self.render_http(cx)),
                         _ if shown == Panel::Database => row.child(self.render_database(cx)),
                         _ if shown == Panel::Docker => row.child(self.render_docker(cx)),
+                        _ if shown == Panel::Unreal => row.child(self.render_unreal(cx)),
                         _ if shown == Panel::Output => row.child(self.render_build(look::code(list, cx), cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
@@ -2223,6 +2269,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_database))
             .on_action(cx.listener(Self::new_console))
             .on_action(cx.listener(Self::show_docker))
+            .on_action(cx.listener(Self::show_unreal))
+            .on_action(cx.listener(Self::play_game))
+            .on_action(cx.listener(Self::pause_game))
+            .on_action(cx.listener(Self::compile_live))
+            .on_action(cx.listener(Self::open_blueprint))
             .on_action(cx.listener(Self::publish_project))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
@@ -2365,8 +2416,12 @@ fn shortcuts(loaded: bool, cx: &App) -> impl IntoElement {
     }))
 }
 
-/// Whether the language server made the file, from an assembly.
 fn generated(path: &Path) -> bool {
+    decompiled(path) || unreal::is_installed(path)
+}
+
+/// Whether the language server made the file, from an assembly.
+fn decompiled(path: &Path) -> bool {
     path.iter().any(|part| part == "MetadataAsSource")
 }
 

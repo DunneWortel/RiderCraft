@@ -137,6 +137,70 @@ fn switch_away_and_back(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// What an Unreal editor says that was started with this.
+fn unreal_editor(this: &Entity<Workspace>, cx: &VisualTestContext) -> std::net::TcpStream {
+    let mut launch = crate::debug::Launch { native: true, ..Default::default() };
+    this.read_with(cx, |this, _| super::editor::invite(this.unreal.listener.as_deref(), &mut launch));
+    let port = &launch.env.iter().find(|(name, _)| name == "RIDERCRAFT_LINK").unwrap().1;
+    std::net::TcpStream::connect(("127.0.0.1", port.parse().unwrap())).unwrap()
+}
+
+/// Waits for what comes from outside.
+fn wait_for(this: &Entity<Workspace>, cx: &mut VisualTestContext, done: impl Fn(&Workspace) -> bool) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if this.read_with(cx, |this, _| done(this)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("it did not come: {}", this.read_with(cx, |this, _| this.status.clone()));
+}
+
+#[gpui_kit::test]
+fn an_unreal_editor_is_linked(cx: &mut TestAppContext) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    cx.executor().allow_parking();
+    let sample = Sample::new();
+    std::fs::create_dir_all(sample.path("Source/Game")).unwrap();
+    std::fs::create_dir_all(sample.path("Saved/Logs")).unwrap();
+    sample.write("Game.uproject", r#"{"EngineAssociation": "0.1", "Modules": [{"Name": "Game"}]}"#);
+    sample.write("Source/Game/Door.h", "\nclass ADoor : public AActor\n{\n};\n");
+    sample.write("Saved/Logs/Game.log", "LogInit: hello\nLogTemp: Error: bad\nmore of it\n");
+    let (this, cx) = sample.open_as("Game.uproject", cx);
+
+    this.update_in(cx, |this, window, cx| this.play_game(&super::PlayGame, window, cx));
+    this.read_with(cx, |this, _| assert!(this.status.contains("No Unreal editor is linked")));
+    let mut editor = unreal_editor(&this, cx);
+    wait_for(&this, cx, |this| this.unreal.link.is_some());
+    let mut lines = BufReader::new(editor.try_clone().unwrap()).lines();
+    let mut asked = || lines.next().unwrap().unwrap();
+
+    this.update_in(cx, |this, window, cx| this.play_game(&super::PlayGame, window, cx));
+    assert_eq!(asked(), r#"{"id":1,"do":"play"}"#);
+    editor.write_all(b"{\"playing\": true, \"paused\": false}\n").unwrap();
+    wait_for(&this, cx, |this| this.unreal.playing);
+    this.update_in(cx, |this, window, cx| this.pause_game(&super::PauseGame, window, cx));
+    assert_eq!(asked(), r#"{"on":true,"id":2,"do":"pause"}"#);
+    this.update_in(cx, |this, window, cx| this.play_game(&super::PlayGame, window, cx));
+    assert_eq!(asked(), r#"{"id":3,"do":"stop"}"#);
+    editor.write_all(b"{\"id\": 3, \"error\": \"not now\"}\n").unwrap();
+    wait_for(&this, cx, |this| this.status.contains("not now"));
+
+    editor.write_all(b"{\"show\": \"Door\"}\n").unwrap();
+    wait_for(&this, cx, |this| this.documents.iter().any(|document| document.path.ends_with("Door.h")));
+
+    this.update_in(cx, |this, window, cx| this.show_unreal(&super::ShowUnreal, window, cx));
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| assert_eq!(this.unreal_lines().len(), 3));
+    let errors = cx.debug_bounds("unreal-Errors").unwrap();
+    cx.simulate_click(errors.center(), Default::default());
+    this.read_with(cx, |this, _| assert_eq!(this.unreal_lines(), ["LogTemp: Error: bad", "more of it"]));
+
+    editor.shutdown(std::net::Shutdown::Both).unwrap();
+    wait_for(&this, cx, |this| this.unreal.link.is_none() && !this.unreal.playing);
+}
+
 #[gpui_kit::test]
 fn opens_an_unreal_project(cx: &mut TestAppContext) {
     let sample = Sample::new();
@@ -152,7 +216,7 @@ fn opens_an_unreal_project(cx: &mut TestAppContext) {
         names.sort();
         assert_eq!(names.len(), 2, "{names:?}");
     });
-    for (task, said) in [(super::Task::Debug, "can't be debugged"), (super::Task::Test, "can't be run"), (super::Task::Build, "0.1 was not found")] {
+    for (task, said) in [(super::Task::Debug, "0.1 was not found"), (super::Task::Test, "can't be run"), (super::Task::Build, "0.1 was not found")] {
         this.update_in(cx, |this, window, cx| this.start(task, window, cx));
         cx.run_until_parked();
         this.read_with(cx, |this, _| {
@@ -160,6 +224,50 @@ fn opens_an_unreal_project(cx: &mut TestAppContext) {
             assert!(this.status.contains(said), "{}", this.status);
         });
     }
+}
+
+#[gpui_kit::test]
+fn the_explorer_shows_the_files_of_the_engine(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    for name in [
+        "Engine/Build/BatchFiles/Build.bat", "Engine/Build/BatchFiles/Linux/Build.sh", "Engine/Build/BatchFiles/Mac/Build.sh",
+        "Engine/Build/InstalledBuild.txt", "Engine/Content/a.txt", "Engine/Source/Core/Core.h", "Game/Game.uproject",
+    ] {
+        std::fs::create_dir_all(sample.path(name).parent().unwrap()).unwrap();
+        sample.write(name, "{}");
+    }
+    sample.write("Engine/Build/Build.version", r#"{"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 1}"#);
+    let (this, cx) = sample.open_as("Game/Game.uproject", cx);
+    assert_eq!(rows(&this, cx), ["Game", "Engine", "UE5", "Games", "Game"]);
+
+    let tree = this.read_with(cx, |this, _| this.tree.clone());
+    for (row, after) in [
+        (2, &["Game", "Engine", "UE5", "Source", "Games", "Game"][..]),
+        (3, &["Game", "Engine", "UE5", "Source", "Core", "Games", "Game"]),
+    ] {
+        tree.update_in(cx, |tree, window, cx| {
+            tree.set_selected_index(Some(row), cx);
+            tree.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(rows(&this, cx), after);
+    }
+
+    let header = sample.path("Engine/Source/Core/Core.h");
+    open_file(&this, header.clone(), cx);
+    this.read_with(cx, |this, _| {
+        assert!(this.documents[0].generated());
+        assert_eq!(this.breadcrumb(), ["Game", "UE5", "Source", "Core", "Core.h"]);
+    });
+    cx.simulate_input("x");
+    assert_eq!(text(&this, cx), "{}");
+    // Neither goes away, though the row is chosen.
+    tree.update(cx, |tree, cx| tree.set_selected_index(Some(4), cx));
+    this.update_in(cx, |this, window, cx| this.delete_chosen(&super::DeleteFile, window, cx));
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt() && !cx.update(|window, cx| window.has_active_dialog(cx)) && header.exists());
 }
 
 /// The names in the explorer, as far as it is unfolded.
@@ -1407,7 +1515,7 @@ fn an_attached_program_is_let_go_and_a_test_host_is_not(cx: &mut TestAppContext)
         let (events, received) = futures::channel::mpsc::unbounded();
         this.update_in(cx, |this, window, cx| {
             this.debugger.session = Some(Default::default());
-            this.converse(client.clone(), received, debug::Target::Process { id: 5, greets }, window, cx);
+            this.converse(client.clone(), received, debug::Target::Process { id: 5, greets, native: false }, window, cx);
         });
         assert!(serve(&client, &sent, &program, cx).contains(&"attach".into()));
         events.unbounded_send(debug::Event::Ready).unwrap();
@@ -1437,7 +1545,7 @@ fn running_programs_are_listed_and_narrowed(cx: &mut TestAppContext) {
         runtime: "10.0.1".into(),
     };
     let programs = this.update_in(cx, |_, window, cx| {
-        cx.new(|cx| super::attach::Programs::new(None, "Attach", window, cx))
+        cx.new(|cx| super::attach::Programs::new(None, false, "Attach", window, cx))
     });
     let shown = |cx: &mut VisualTestContext| -> Vec<u32> {
         programs.read_with(cx, |programs, _| programs.shown.iter().map(|process| process.id).collect())

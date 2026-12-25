@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod build;
+mod clangd;
 mod cleanup;
 mod configuration;
 mod coverage;
@@ -22,6 +23,7 @@ mod inspections;
 mod keymaps;
 mod kinds;
 mod local_history;
+mod lldb;
 mod look;
 mod lsp;
 mod markup;
@@ -51,6 +53,8 @@ mod terminal;
 mod testing;
 mod tools;
 mod unreal;
+mod unreal_link;
+mod unreal_log;
 mod usages;
 mod workspace;
 

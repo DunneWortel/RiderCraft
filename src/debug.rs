@@ -1,10 +1,12 @@
 //! Talks to the debugger, which is this program in a process of its own, over
 //! the Debug Adapter Protocol. Finds or downloads Microsoft's library that it
-//! needs to get at a program's runtime.
+//! needs to get at a program's runtime. C++ has a debugger of its own, which
+//! speaks the same protocol: `lldb`.
 
 use std::{
     collections::HashMap,
-    io::{BufReader, Write},
+    io::{BufRead as _, BufReader, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -30,7 +32,7 @@ use debugger::pty::Size;
 
 use crate::{
     configuration::{Configuration, Profile},
-    dotnet, lsp,
+    dotnet, lldb, lsp,
     symbols::Symbols,
     unreal,
 };
@@ -47,6 +49,7 @@ pub const MAX_CHILDREN: i64 = 200;
 pub enum Event {
     /// Time to send breakpoints, then `begin`.
     Ready,
+    /// The thread is 0 if it is none of the program's own.
     Stopped { thread: i64, reason: String, text: String },
     Output(String),
     /// What it wrote to its terminal.
@@ -63,6 +66,10 @@ pub enum Event {
     Modules,
     /// The program changed where it stands: its frames are to be asked again.
     Changed,
+    /// The program runs, or is held. Only for C++.
+    Started,
+    /// It could not be started, or taken hold of. Only for C++.
+    Failed(String),
     /// The debugger itself is gone.
     Ended,
 }
@@ -73,7 +80,7 @@ pub struct Rule {
     pub condition: Option<String>,
     /// Which times it counts: `5`, `>= 5`, `% 5`.
     pub hits: Option<String>,
-    /// What to print instead of stopping, with C# in braces.
+    /// What to print instead of stopping, with expressions in braces.
     pub log: Option<String>,
     pub off: bool,
     /// Whether it goes away once it was hit.
@@ -100,6 +107,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// What it was built for: `net10.0`.
     pub framework: String,
+    /// Whether it is C++.
+    pub native: bool,
 }
 
 /// What to debug.
@@ -108,7 +117,17 @@ pub enum Target {
     Program(Launch),
     /// One that runs already. If it `greets`, it waits for a debugger and
     /// then breaks, which nobody asked for.
-    Process { id: u32, greets: bool },
+    Process { id: u32, greets: bool, native: bool },
+}
+
+impl Target {
+    /// Whether it is C++, which has a debugger of its own.
+    pub fn native(&self) -> bool {
+        match self {
+            Self::Program(launch) => launch.native,
+            Self::Process { native, .. } => *native,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -198,7 +217,7 @@ pub struct Variable {
     pub name: String,
     pub value: String,
     pub kind: String,
-    /// C# that yields the value.
+    /// Code that yields the value.
     pub expression: String,
     /// Where its children are, or 0.
     pub children: i64,
@@ -250,11 +269,36 @@ struct Inner {
     next: AtomicI64,
     child: Option<Arc<Mutex<Child>>>,
     ended: Arc<AtomicBool>,
+    /// Whether it is the one for C++.
+    native: bool,
+    /// The number of the request that starts the program. The answer when that
+    /// fails does not name it.
+    starts: AtomicI64,
+    /// Whether it was asked to pause.
+    pauses: AtomicBool,
+}
+
+/// Sends messages until nobody has any more.
+fn send(messages: mpsc::Receiver<Value>, mut to: impl Write) {
+    for message in messages {
+        let body = message.to_string();
+        let sent = write!(to, "Content-Length: {}\r\n\r\n{body}", body.len()).and_then(|()| to.flush());
+        if sent.is_err() {
+            break;
+        }
+    }
 }
 
 impl Client {
-    /// `shim` is what `installed` or `install` found.
-    pub fn start(shim: &Path, target: &Target) -> Result<(Self, UnboundedReceiver<Event>)> {
+    /// `debugger` is what `installed` or `install` found, here or in `lldb`.
+    pub fn start(debugger: &Path, target: &Target) -> Result<(Self, UnboundedReceiver<Event>)> {
+        match target.native() {
+            true => Self::start_native(debugger),
+            false => Self::start_managed(debugger, target),
+        }
+    }
+
+    fn start_managed(shim: &Path, target: &Target) -> Result<(Self, UnboundedReceiver<Event>)> {
         let mut command = Command::new(debugger()?);
         command.arg(SERVE).env(debugger::SHIM, shim);
         // The program inherits these.
@@ -269,19 +313,71 @@ impl Client {
             command.process_group(0);
         }
         let mut child = dotnet::hidden(&mut command).spawn().context("starting the debugger")?;
-        let mut input = child.stdin.take().context("no stdin")?;
+        let input = child.stdin.take().context("no stdin")?;
         let output = child.stdout.take().context("no stdout")?;
-        let (out, messages) = mpsc::channel::<Value>();
-        thread::spawn(move || {
-            for message in messages {
-                let body = message.to_string();
-                let sent = write!(input, "Content-Length: {}\r\n\r\n{body}", body.len())
-                    .and_then(|()| input.flush());
-                if sent.is_err() {
-                    break;
+        let (out, messages) = mpsc::channel();
+        thread::spawn(move || send(messages, input));
+        let (events, received) = unbounded();
+        Ok((Self::follow(child, false, out, output, events, || ()), received))
+    }
+
+    /// The protocol goes over a connection, because the program writes to
+    /// the debugger's output.
+    fn start_native(adapter: &Path) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").context("listening for the debugger")?;
+        let mut command = Command::new(adapter);
+        command.args(["--connect", &listener.local_addr()?.port().to_string()]);
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        command.stderr(if cfg!(debug_assertions) { Stdio::inherit() } else { Stdio::null() });
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        let mut child = dotnet::hidden(&mut command).spawn().context("starting the C++ debugger")?;
+        let stream = connected(&listener, &mut child).inspect_err(|_| dotnet::end(&mut child))?;
+        let output = child.stdout.take().context("no stdout")?;
+        let (events, received) = unbounded();
+        let (written, all) = mpsc::channel::<()>();
+        thread::spawn({
+            let events = events.clone();
+            move || {
+                let (mut output, mut line) = (BufReader::new(output), Vec::new());
+                while output.read_until(b'\n', &mut line).is_ok_and(|size| size > 0) {
+                    let text = String::from_utf8_lossy(&line);
+                    // A terminal goes down and back.
+                    let text = text.strip_suffix('\n').map_or(text.to_string(), |text| format!("{}\r\n", text.trim_end_matches('\r')));
+                    let _ = events.unbounded_send(Event::Terminal(text));
+                    line.clear();
                 }
+                drop(written);
             }
         });
+        let (out, messages) = mpsc::channel();
+        let (to, from) = (stream.try_clone()?, stream.try_clone()?);
+        thread::spawn(move || {
+            send(messages, &to);
+            // Without the connection the debugger ends.
+            let _ = to.shutdown(Shutdown::Both);
+        });
+        let close = move || {
+            let _ = stream.shutdown(Shutdown::Both);
+            // What the program started may hold on to the output for longer.
+            let _ = all.recv_timeout(Duration::from_secs(1));
+        };
+        Ok((Self::follow(child, true, out, from, events, close), received))
+    }
+
+    /// Reads what the debugger says until it is over. `close` comes before
+    /// that is told.
+    fn follow(
+        child: Child,
+        native: bool,
+        out: mpsc::Sender<Value>,
+        from: impl Read + Send + 'static,
+        events: UnboundedSender<Event>,
+        close: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let child = Arc::new(Mutex::new(child));
         let ended = Arc::new(AtomicBool::new(false));
         let client = Self(Arc::new(Inner {
@@ -290,14 +386,22 @@ impl Client {
             next: AtomicI64::new(1),
             child: Some(child.clone()),
             ended: ended.clone(),
+            native,
+            starts: AtomicI64::new(0),
+            pauses: AtomicBool::new(false),
         }));
-        let (events, received) = unbounded();
         let inner = Arc::downgrade(&client.0);
         thread::spawn(move || {
-            let mut reader = BufReader::new(output);
+            let mut reader = BufReader::new(from);
             while let Ok(Some(message)) = lsp::read_message(&mut reader) {
+                // The one for C++ then waits for us to go.
+                let over = native && message["event"] == "terminated";
                 receive(message, &inner, &events);
+                if over {
+                    break;
+                }
             }
+            close();
             ended.store(true, Ordering::Relaxed);
             if let Some(inner) = inner.upgrade() {
                 inner.waiting.lock().unwrap().take();
@@ -305,10 +409,11 @@ impl Client {
             let _ = events.unbounded_send(Event::Ended);
             let _ = child.lock().unwrap().wait();
         });
-        Ok((client, received))
+        client
     }
 
-    /// Starts a program or takes hold of it; it waits for `begin`.
+    /// Starts a program or takes hold of it; it waits for `begin`. For C++
+    /// `Event::Failed` says later that this did not work.
     pub async fn launch(&self, target: &Target) -> Result<()> {
         self.request(
             "initialize",
@@ -319,9 +424,31 @@ impl Client {
                 "columnsStartAt1": true,
                 "pathFormat": "path",
                 "supportsVariableType": true,
+                "supportsMemoryReferences": true,
             }),
         )
         .await?;
+        if self.0.native {
+            let mut ask = json!({ "sourceLanguages": ["cpp"], "initCommands": [lldb::show_values()?] });
+            let how = match target {
+                Target::Program(launch) => {
+                    ask["program"] = json!(launch.program);
+                    ask["args"] = json!(launch.args);
+                    ask["cwd"] = json!(launch.dir);
+                    ask["env"] = launch.env.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+                    // Its output is the debugger's.
+                    ask["terminal"] = "console".into();
+                    "launch"
+                }
+                Target::Process { id, .. } => {
+                    ask["pid"] = json!(id);
+                    "attach"
+                }
+            };
+            // The answer comes only after `begin`.
+            drop(self.request(how, ask));
+            return Ok(());
+        }
         match target {
             Target::Program(launch) => {
                 let ask = json!({
@@ -334,7 +461,7 @@ impl Client {
                 });
                 self.request("launch", ask).await?;
             }
-            Target::Process { id, greets } => {
+            Target::Process { id, greets, .. } => {
                 let ask = json!({ "processId": id, "greets": greets, "justMyCode": true });
                 self.request("attach", ask).await?;
             }
@@ -349,6 +476,7 @@ impl Client {
         path: &Path,
         marks: &[(usize, Rule)],
     ) -> impl Future<Output = Result<Vec<(i64, bool)>>> + use<> {
+        let native = self.0.native;
         let marks: Vec<Value> = marks
             .iter()
             .map(|(row, rule)| {
@@ -357,7 +485,11 @@ impl Client {
                     [("condition", &rule.condition), ("hitCondition", &rule.hits), ("logMessage", &rule.log)];
                 for (name, text) in parts {
                     if let Some(text) = text {
-                        mark[name] = text.as_str().into();
+                        mark[name] = match name {
+                            "condition" if native => plain_cpp(text).into(),
+                            "hitCondition" if native => count_cpp(text).into(),
+                            _ => text.as_str().into(),
+                        };
                     }
                 }
                 if rule.once {
@@ -380,11 +512,18 @@ impl Client {
 
     /// Gives the program's terminal what is typed there.
     pub fn type_text(&self, text: &str) {
-        drop(self.request("type", json!({ "text": text })));
+        self.tell_terminal("type", json!({ "text": text }));
     }
 
     pub fn resize(&self, size: Size) {
-        drop(self.request("resize", terminal(size)));
+        self.tell_terminal("resize", terminal(size));
+    }
+
+    /// C++ programs have no terminal here, only output.
+    fn tell_terminal(&self, what: &str, arguments: Value) {
+        if !self.0.native {
+            drop(self.request(what, arguments));
+        }
     }
 
     /// Lets the program run once its breakpoints are sent.
@@ -395,7 +534,13 @@ impl Client {
 
     /// Exceptions that the program catches are its own business, unless `all` count.
     pub fn stop_at_exceptions(&self, all: bool) {
-        let filters: &[&str] = if all { &["all", "user-unhandled"] } else { &["user-unhandled"] };
+        let filters: &[&str] = match (self.0.native, all) {
+            (false, true) => &["all", "user-unhandled"],
+            (false, false) => &["user-unhandled"],
+            // It stops at crashes in any case.
+            (true, true) => &["cpp_throw"],
+            (true, false) => &[],
+        };
         drop(self.request("setExceptionBreakpoints", json!({ "filters": filters })));
     }
 
@@ -417,13 +562,23 @@ impl Client {
 
     /// `continue`, `next`, `stepIn`, `stepOut` or `pause`.
     pub fn go(&self, how: &str, thread: i64) -> impl Future<Output = Result<Value>> + use<> {
+        self.0.pauses.store(how == "pause", Ordering::Relaxed);
         self.request(how, json!({ "threadId": thread }))
     }
 
     pub async fn threads(&self) -> Result<Vec<(i64, String)>> {
         let answer = self.request("threads", json!({})).await?;
         let threads = answer["threads"].as_array().into_iter().flatten();
-        Ok(threads.map(|t| (number(&t["id"]), string(&t["name"]))).collect())
+        let mut threads: Vec<_> = threads.map(|t| (number(&t["id"]), string(&t["name"]))).collect();
+        if self.0.native {
+            // `12: tid=4711 "RenderThread 1"`, in no order.
+            threads.sort_by_key(|(_, name)| name.split(':').next().and_then(|at| at.parse().ok()).unwrap_or(i64::MAX));
+            for (id, name) in &mut threads {
+                let given = name.split_once('"').map(|(_, name)| name.trim_end_matches('"')).filter(|name| !name.is_empty());
+                *name = given.map_or_else(|| format!("Thread {id}"), Into::into);
+            }
+        }
+        Ok(threads)
     }
 
     /// Where a thread stands, innermost first. With `waiting`, also the async
@@ -432,11 +587,35 @@ impl Client {
         let ask = json!({ "threadId": thread, "startFrame": 0, "levels": 200, "waiting": waiting });
         let answer = self.request("stackTrace", ask).await?;
         let frames = answer["stackFrames"].as_array().context("no frames")?;
-        Ok(frames.iter().map(Frame::read).collect())
+        let mut frames: Vec<Frame> = frames.iter().map(Frame::read).collect();
+        if self.0.native {
+            // Libraries name files of where they were built.
+            frames.iter_mut().for_each(|frame| frame.path = frame.path.take().filter(|path| path.is_file()));
+        }
+        Ok(frames)
     }
 
     pub async fn modules(&self) -> Result<Vec<Module>> {
         let answer = self.request("modules", json!({})).await?;
+        let modules = answer["modules"].as_array().context("no modules")?;
+        if self.0.native {
+            let module = |(at, module): (usize, &Value)| {
+                let path = PathBuf::from(string(&module["path"]));
+                // Without lines there are only the names that others may use.
+                let known = module["symbolStatus"] == "Source debug info";
+                Module {
+                    // Where it is in memory.
+                    id: u64::from_str_radix(&string(&module["id"]), 16).unwrap_or(0) as i64,
+                    assembly: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                    symbols: known.then(|| string(&module["symbolFilePath"]).into()),
+                    path,
+                    version: string(&module["version"]),
+                    order: at as i64 + 1,
+                    ..Module::default()
+                }
+            };
+            return Ok(modules.iter().enumerate().map(module).collect());
+        }
         let module = |module: &Value| Module {
             id: number(&module["id"]),
             assembly: string(&module["assembly"]),
@@ -451,12 +630,13 @@ impl Client {
                 checksum: server["checksum"].as_str().map(Into::into),
             }),
         };
-        Ok(answer["modules"].as_array().context("no modules")?.iter().map(module).collect())
+        Ok(modules.iter().map(module).collect())
     }
 
     /// Loads a module's symbols from a file, or else from where they are
     /// expected.
     pub async fn load_symbols(&self, module: i64, path: Option<&Path>) -> Result<()> {
+        ensure!(!self.0.native, "symbols of C++ are read from the file beside the library, as it loads");
         let mut ask = json!({ "moduleId": module });
         if let Some(path) = path {
             ask["path"] = json!(path);
@@ -499,8 +679,7 @@ impl Client {
 
     /// Where an expression's value is: an object, or what a pointer points at.
     pub async fn address(&self, frame: i64, expression: &str) -> Result<u64> {
-        let ask = json!({ "expression": expression, "frameId": frame, "context": "watch" });
-        let answer = self.request("evaluate", ask).await?;
+        let answer = self.ask_value(frame, expression).await?;
         let place = answer["memoryReference"].as_str().context("this value has no place in memory")?;
         hex(place).context("no address")
     }
@@ -531,15 +710,16 @@ impl Client {
     pub async fn locals(&self, frame: i64) -> Result<Vec<Variable>> {
         let scopes = self.request("scopes", json!({ "frameId": frame })).await?;
         let mut found = Vec::new();
-        for scope in scopes["scopes"].as_array().into_iter().flatten() {
+        // After the locals C++ has globals and the processor's registers.
+        let most = if self.0.native { 1 } else { usize::MAX };
+        for scope in scopes["scopes"].as_array().into_iter().flatten().take(most) {
             found.extend(self.variables(number(&scope["variablesReference"]), 0, MAX_CHILDREN).await?);
         }
         Ok(found)
     }
 
     pub async fn evaluate(&self, frame: i64, expression: &str) -> Result<Variable> {
-        let ask = json!({ "expression": expression, "frameId": frame, "context": "watch" });
-        let answer = self.request("evaluate", ask).await?;
+        let answer = self.ask_value(frame, expression).await?;
         Ok(Variable {
             name: expression.into(),
             value: string(&answer["result"]),
@@ -548,6 +728,23 @@ impl Client {
             children: number(&answer["variablesReference"]),
             ..Variable::default()
         })
+    }
+
+    async fn ask_value(&self, frame: i64, expression: &str) -> Result<Value> {
+        let ask = |expression: &str| {
+            self.request("evaluate", json!({ "expression": expression, "frameId": frame, "context": "watch" }))
+        };
+        if !self.0.native {
+            return ask(expression).await;
+        }
+        let simple = plain_cpp(expression);
+        match ask(&simple).await {
+            // The compiler knows all of C++, but takes longer.
+            Err(error) if simple == expression && error.to_string().starts_with("Syntax error") => {
+                ask(&format!("{COMPILED}{expression}")).await
+            }
+            answer => answer,
+        }
     }
 
     /// What is inside a value.
@@ -576,8 +773,10 @@ impl Client {
         drop(self.request("disconnect", json!({ "terminateDebuggee": end })));
         let Some(child) = self.0.child.clone() else { return };
         let ended = self.0.ended.clone();
+        // Letting go of a program with a thousand libraries takes a while.
+        let patience = if end { 30 } else { 300 };
         thread::spawn(move || {
-            for _ in 0..30 {
+            for _ in 0..patience {
                 thread::sleep(Duration::from_millis(100));
                 if ended.load(Ordering::Relaxed) {
                     return;
@@ -590,6 +789,9 @@ impl Client {
     /// Sends right away; the answer comes through the returned future.
     fn request(&self, command: &str, arguments: Value) -> impl Future<Output = Result<Value>> + use<> {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        if matches!(command, "launch" | "attach") {
+            self.0.starts.store(id, Ordering::Relaxed);
+        }
         let (reply, answer) = oneshot::channel();
         if let Some(waiting) = self.0.waiting.lock().unwrap().as_mut() {
             waiting.insert(id, reply);
@@ -604,6 +806,10 @@ impl Client {
 #[cfg(test)]
 impl Client {
     pub fn fake() -> (Self, mpsc::Receiver<Value>) {
+        Self::fake_for(false)
+    }
+
+    pub fn fake_for(native: bool) -> (Self, mpsc::Receiver<Value>) {
         let (out, sent) = mpsc::channel();
         let inner = Inner {
             out,
@@ -611,6 +817,9 @@ impl Client {
             next: AtomicI64::new(1),
             child: None,
             ended: Arc::default(),
+            native,
+            starts: AtomicI64::new(0),
+            pauses: AtomicBool::new(false),
         };
         (Self(Arc::new(inner)), sent)
     }
@@ -628,20 +837,37 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
         let Some(inner) = inner.upgrade() else { return };
         let reply = inner.waiting.lock().unwrap().as_mut().and_then(|waiting| waiting.remove(&id));
         if let Some(reply) = reply {
-            let _ = reply.send(match message["success"] == true {
+            let unheard = reply.send(match message["success"] == true {
                 true => Ok(body),
                 false => Err(anyhow!("{}", plain(message["message"].as_str().unwrap_or("unknown error")))),
             });
+            if let Err(answer) = unheard
+                && inner.native
+                && id == inner.starts.load(Ordering::Relaxed)
+            {
+                let _ = events.unbounded_send(answer.map_or_else(|error| Event::Failed(error.to_string()), |_| Event::Started));
+            }
         }
         return;
     }
     let event = match message["event"].as_str().unwrap_or_default() {
         "initialized" => Event::Ready,
-        "stopped" => Event::Stopped {
-            thread: number(&body["threadId"]),
-            reason: string(&body["reason"]),
-            text: string(&body["text"]),
-        },
+        "stopped" => {
+            let thread = number(&body["threadId"]);
+            let text = string(if body["text"].is_string() { &body["text"] } else { &body["description"] });
+            let stop = Event::Stopped { thread, reason: string(&body["reason"]), text: text.clone() };
+            if let Some(inner) = inner.upgrade().filter(|inner| inner.native && text.contains("0x80000003")) {
+                let events = events.clone();
+                // The answers come to this thread.
+                thread::spawn(move || {
+                    if let Some(stop) = broken_into(&Client(inner), thread, stop) {
+                        let _ = events.unbounded_send(stop);
+                    }
+                });
+                return;
+            }
+            stop
+        }
         "output" => match body["category"].as_str() {
             // The debugger's own are what breakpoints print.
             Some("stdout" | "stderr" | "console") => Event::Output(string(&body["output"])),
@@ -662,10 +888,71 @@ fn receive(mut message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Eve
     let _ = events.unbounded_send(event);
 }
 
+/// Windows makes a thread that hits a breakpoint when a debugger takes hold of
+/// a program and when it pauses one. Else the program has one in its code.
+fn broken_into(client: &Client, thread: i64, stop: Event) -> Option<Event> {
+    let frames = futures::executor::block_on(client.frames(thread, true)).unwrap_or_default();
+    if !frames.iter().any(|frame| frame.name == "DbgUiRemoteBreakin") {
+        return Some(stop);
+    }
+    if client.0.pauses.swap(false, Ordering::Relaxed) {
+        return Some(Event::Stopped { thread: 0, reason: "pause".into(), text: String::new() });
+    }
+    drop(client.go("continue", thread));
+    None
+}
+
 /// An error in one line, without the compiler's place in the expression.
-fn plain(error: &str) -> &str {
-    let line = error.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("unknown error");
-    line.strip_prefix("error: ").unwrap_or(line)
+fn plain(error: &str) -> String {
+    // The one for C++ first says what it tried.
+    let tried = |line: &&str| line.contains("Ran expression as '");
+    let mut lines = error.lines().map(str::trim).filter(|line| !line.is_empty()).skip_while(tried);
+    let line = lines.next().unwrap_or("unknown error");
+    let line = line.strip_prefix("error: ").unwrap_or(line);
+    // `<user expression 0>:1:1: use of undeclared identifier 'x'`
+    let line = line.strip_prefix("<user expression").and_then(|rest| rest.split_once(": ")).map_or(line, |(_, said)| said);
+    match line.strip_suffix(':').and(lines.next()) {
+        Some(what) => format!("{line} {what}"),
+        None => line.into(),
+    }
+}
+
+/// What makes the debugger for C++ compile an expression. Else it reads names,
+/// members, indexes and arithmetic by itself.
+const COMPILED: &str = "/nat ";
+
+/// An expression as the debugger for C++ understands it.
+fn plain_cpp(text: &str) -> String {
+    let beyond = ["&&", "||", "nullptr", "::"].iter().any(|word| text.contains(word)) || text.replace("!=", "").contains('!');
+    if beyond && !text.starts_with('/') { format!("{COMPILED}{text}") } else { text.into() }
+}
+
+/// A hit count as it understands it, which is never without what to do with it.
+fn count_cpp(text: &str) -> String {
+    let text: String = text.split_whitespace().collect();
+    if text.starts_with(|c: char| c.is_ascii_digit()) { format!("={text}") } else { text }
+}
+
+/// Waits for the debugger to connect.
+fn connected(listener: &TcpListener, child: &mut Child) -> Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    // The first time a virus scanner may look at it.
+    for _ in 0..600 {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                stream.set_nodelay(true)?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error).context("listening for the debugger"),
+        }
+        if let Some(status) = child.try_wait()? {
+            bail!("the C++ debugger ended at once: {status}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    bail!("the C++ debugger does not answer")
 }
 
 /// Reads `0x1f`.
@@ -761,7 +1048,8 @@ fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -
     } else {
         command
     };
-    let mut launch = Launch { program, args, dir: project.parent().unwrap_or(project).into(), env: Vec::new(), framework: string(&found["TargetFramework"]) };
+    let framework = string(&found["TargetFramework"]);
+    let mut launch = Launch { program, args, dir: project.parent().unwrap_or(project).into(), framework, ..Launch::default() };
     let dir = string(&found["RunWorkingDirectory"]);
     if !dir.is_empty() {
         launch.dir = launch.dir.join(dir);
@@ -774,7 +1062,7 @@ fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -
 fn unreal_target([program, project]: [String; 2], configuration: &Configuration, profile: Profile) -> Launch {
     let dir = Path::new(&project).parent().unwrap_or(Path::new(".")).to_path_buf();
     let args = vec![project, "-stdout".into(), "-FullStdOutLogOutput".into()];
-    let mut launch = Launch { program, args, dir, env: Vec::new(), framework: String::new() };
+    let mut launch = Launch { program, args, dir, native: true, ..Launch::default() };
     adjust(&mut launch, configuration, profile);
     launch
 }
@@ -983,7 +1271,7 @@ pub fn install() -> Result<PathBuf> {
     Ok(place)
 }
 
-fn download(url: &str, hash: &str, to: &Path) -> Result<Vec<u8>> {
+pub fn download(url: &str, hash: &str, to: &Path) -> Result<Vec<u8>> {
     let from = ["-fsSL", "--proto", "=https", "--retry", "2", "--connect-timeout", "20", "-o"];
     run(tool("curl").args(from).arg(to).arg(url))?;
     let data = std::fs::read(to)?;
@@ -1217,6 +1505,238 @@ throw new InvalidOperationException("done for");
         });
         assert!(output.contains("hallö2two wörds"), "{output}");
         assert!(output.contains("sum 107"), "{output}");
+        drop(client);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_debugger_for_cpp_is_asked_in_its_own_way() {
+        let (client, sent) = Client::fake_for(true);
+        let next = || sent.try_recv().unwrap();
+        let rule = |condition: &str, hits: &str| Rule { condition: Some(condition.into()), hits: Some(hits.into()), ..Default::default() };
+        drop(client.set_breakpoints(Path::new("a.cpp"), &[(1, rule("I != 3", "5")), (2, rule("!bOn && I == 1", ">= 5"))]));
+        let marks = next()["arguments"]["breakpoints"].take();
+        assert_eq!((&marks[0]["condition"], &marks[0]["hitCondition"]), (&json!("I != 3"), &json!("=5")));
+        assert_eq!((&marks[1]["condition"], &marks[1]["hitCondition"]), (&json!("/nat !bOn && I == 1"), &json!(">=5")));
+        // There is no terminal to tell.
+        client.type_text("x");
+        client.begin(false);
+        assert_eq!(next()["arguments"]["filters"], json!([]));
+        assert_eq!(next()["command"], "configurationDone");
+
+        let (threads, ()) = block_on(async {
+            futures::join!(client.threads(), async {
+                let threads = json!([{ "id": 9, "name": "12: tid=9 \"\"" }, { "id": 7, "name": "1: tid=7 \"GameThread\"" }]);
+                client.answer(&next(), json!({ "threads": threads }));
+            })
+        });
+        assert_eq!(threads.unwrap(), [(7, "GameThread".into()), (9, "Thread 9".into())]);
+        let (modules, ()) = block_on(async {
+            futures::join!(client.modules(), async {
+                let own = json!({ "id": "7FF7D0EE0000", "name": "Game.dll", "path": "/b/Game.dll", "symbolFilePath": "/b/Game.dll", "symbolStatus": "Source debug info" });
+                let other = json!({ "id": "10", "name": "x.dll", "path": "/b/x.dll", "symbolFilePath": "/b/x.dll", "symbolStatus": "Public symbols only" });
+                client.answer(&next(), json!({ "modules": [own, other] }));
+            })
+        });
+        let modules = modules.unwrap();
+        assert_eq!((modules[0].id, &*modules[0].assembly, modules[0].symbols.is_some()), (0x7ff7d0ee0000, "Game", true));
+        assert_eq!((modules[1].order, &modules[1].symbols), (2, &None));
+
+        let error = "Ran expression as 'ISO C++'.\nerror: <user expression 0>:1:1: use of undeclared identifier 'x'\n    1 | x";
+        assert_eq!(plain(error), "use of undeclared identifier 'x'");
+        let error = "Falling back to default language. Ran expression as 'Objective C++'.\nerror: Couldn't look up symbols:\n  int Twice(int)\nHint: it";
+        assert_eq!(plain(error), "Couldn't look up symbols: int Twice(int)");
+
+        // Nobody waits for the answer to this one.
+        block_on(async {
+            let target = Target::Process { id: 5, greets: false, native: true };
+            let (done, ()) = futures::join!(client.launch(&target), async { client.answer(&next(), json!({})) });
+            done.unwrap();
+        });
+        let ask = next();
+        assert_eq!((&ask["command"], &ask["arguments"]["pid"]), (&json!("attach"), &json!(5)));
+        let (events, mut heard) = unbounded();
+        let refused = json!({ "type": "response", "command": "", "request_seq": ask["seq"], "success": false, "message": "error: no" });
+        receive(refused, &Arc::downgrade(&client.0), &events);
+        assert_eq!(heard.try_recv().unwrap(), Event::Failed("no".into()));
+
+        // Windows breaks into a program to pause it, and when it is taken hold of.
+        for (pauses, name, reason) in [(true, "DbgUiRemoteBreakin", "pause"), (false, "DbgUiRemoteBreakin", ""), (false, "Check", "exception")] {
+            if pauses {
+                drop(client.go("pause", 7));
+                next();
+            }
+            let body = json!({ "threadId": 9, "reason": "exception", "description": "Exception 0x80000003 encountered" });
+            receive(json!({ "type": "event", "event": "stopped", "body": body }), &Arc::downgrade(&client.0), &events);
+            let wait = || sent.recv_timeout(Duration::from_secs(5)).unwrap();
+            client.answer(&wait(), json!({ "stackFrames": [{ "id": 1, "name": name }] }));
+            if reason.is_empty() {
+                assert_eq!(wait()["command"], "continue");
+                continue;
+            }
+            let Some(Event::Stopped { reason: found, .. }) = block_on(heard.next()) else { panic!() };
+            assert_eq!(found, reason);
+        }
+    }
+
+    /// Debugs a small program in Rust, which is as native as C++ and whose
+    /// compiler is here. Needs the network when the debugger is not installed.
+    #[test]
+    #[ignore]
+    fn a_native_program_stops_shows_its_values_and_goes_on() {
+        let dir = std::env::temp_dir().join(format!("ridercraft natïve {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("work.rs");
+        std::fs::write(
+            &file,
+            r#"fn main() {
+    println!("{}", std::env::var("GREETING").unwrap() + &std::env::args().nth(1).unwrap());
+    let mut sum = 0;
+    for i in 0..10 {
+        sum += i;
+        std::hint::black_box(&mut sum);
+    }
+    println!("sum {sum}");
+    println!("skipped");
+    println!("end");
+    if std::env::args().count() > 2 {
+        loop {
+            sum += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let nowhere = std::hint::black_box(8 as *mut i32);
+    unsafe { nowhere.write_volatile(sum) };
+}
+"#,
+        )
+        .unwrap();
+        let program = dir.join(format!("work{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new("rustc").args(["-g", "-o"]).arg(&program).arg(&file).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+
+        let adapter = lldb::installed().map_or_else(lldb::install, Ok).unwrap();
+        let launch = Launch {
+            program: program.to_string_lossy().into(),
+            args: vec!["two wörds".into()],
+            dir: dir.clone(),
+            env: vec![("GREETING".into(), "hallö".into())],
+            native: true,
+            ..Default::default()
+        };
+        async fn next(events: &mut UnboundedReceiver<Event>, output: &mut String) -> Event {
+            loop {
+                match events.next().await.expect("an event") {
+                    Event::Output(text) | Event::Terminal(text) => output.push_str(&text),
+                    Event::Breakpoint { .. } | Event::Modules | Event::Log(_) | Event::Changed | Event::Started => {}
+                    event => return event,
+                }
+            }
+        }
+        async fn stop(events: &mut UnboundedReceiver<Event>, output: &mut String) -> (i64, String, String) {
+            match next(events, output).await {
+                Event::Stopped { thread, reason, text } => (thread, reason, text),
+                event => panic!("no stop but {event:?}: {output}"),
+            }
+        }
+
+        let target = Target::Program(launch.clone());
+        let (client, mut events) = Client::start(&adapter, &target).unwrap();
+        let mut output = String::new();
+        block_on(async {
+            client.launch(&target).await.unwrap();
+            assert_eq!(next(&mut events, &mut output).await, Event::Ready);
+            let rules = [
+                (4, Rule { hits: Some("3".into()), ..Default::default() }),
+                (5, Rule { condition: Some("i == 6".into()), ..Default::default() }),
+                (7, Rule { log: Some("at {sum}".into()), ..Default::default() }),
+                (8, Rule::default()),
+            ];
+            assert_eq!(client.set_breakpoints(&file, &rules).await.unwrap().len(), 4);
+            client.begin(false);
+
+            let (thread, reason, _) = stop(&mut events, &mut output).await;
+            assert_eq!(reason, "breakpoint");
+            let frames = client.frames(thread, true).await.unwrap();
+            assert_eq!((frames[0].row, frames[0].path.as_deref()), (4, Some(&*file)));
+            let locals = client.locals(frames[0].id).await.unwrap();
+            let local = |name: &str| locals.iter().find(|v| v.name == name).unwrap();
+            assert_eq!((local("i").value.as_str(), local("sum").value.as_str()), ("2", "1"));
+            assert_eq!(client.evaluate(frames[0].id, "sum + 1").await.unwrap().value, "2");
+            // Not tried: LLDB crashes at unknown names in Rust. In C++ it says so.
+            let address = client.address(frames[0].id, "sum").await.unwrap();
+            assert_eq!(client.read(address, 4).await.unwrap(), [1, 0, 0, 0]);
+            client.write(address, &[2, 0, 0, 0]).await.unwrap();
+            assert_eq!(client.evaluate(frames[0].id, "sum").await.unwrap().value, "2");
+            client.set(local("sum"), "101").await.unwrap();
+            let modules = client.modules().await.unwrap();
+            assert!(modules.iter().any(|module| module.assembly == "work" && module.symbols.is_some()), "{modules:?}");
+            assert!(client.threads().await.unwrap().iter().any(|(id, _)| *id == thread));
+
+            client.go("continue", thread).await.unwrap();
+            let (thread, ..) = stop(&mut events, &mut output).await;
+            let frame = client.frames(thread, true).await.unwrap()[0].id;
+            assert_eq!(client.evaluate(frame, "i").await.unwrap().value, "6");
+            client.go("next", thread).await.unwrap();
+            assert_eq!(stop(&mut events, &mut output).await.1, "step");
+            client.go("continue", thread).await.unwrap();
+            let (thread, ..) = stop(&mut events, &mut output).await;
+            assert_eq!(client.frames(thread, true).await.unwrap()[0].row, 8);
+            client.jump(thread, &file, 9).await.unwrap();
+            stop(&mut events, &mut output).await;
+            assert_eq!(client.frames(thread, true).await.unwrap()[0].row, 9);
+            client.go("continue", thread).await.unwrap();
+            let (thread, reason, text) = stop(&mut events, &mut output).await;
+            assert_eq!(reason, "exception");
+            let said = client.exception(thread).await.unwrap_or(text);
+            assert!(said.contains("0x8") || said.contains("ccess"), "{said}");
+            client.stop(true);
+            while next(&mut events, &mut output).await != Event::Ended {}
+        });
+        for text in ["hallötwo wörds", "at 145", "sum 145", "end"] {
+            assert!(output.contains(text), "{text}: {output}");
+        }
+        assert!(!output.contains("skipped"), "{output}");
+
+        // One that runs already, and goes on afterwards.
+        let mut running = Command::new(&program).args(["x", "y"]).env("GREETING", "").spawn().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let target = Target::Process { id: running.id(), greets: false, native: true };
+        let (client, mut events) = Client::start(&adapter, &target).unwrap();
+        block_on(async {
+            client.launch(&target).await.unwrap();
+            assert_eq!(next(&mut events, &mut output).await, Event::Ready);
+            client.set_breakpoints(&file, &[(12, Rule::default())]).await.unwrap();
+            client.begin(false);
+            let (thread, ..) = stop(&mut events, &mut output).await;
+            assert_eq!(client.frames(thread, true).await.unwrap()[0].row, 12);
+            client.set_breakpoints(&file, &[]).await.unwrap();
+            client.go("continue", thread).await.unwrap();
+            let threads = client.threads().await.unwrap();
+            client.go("pause", threads[0].0).await.unwrap();
+            assert_eq!(stop(&mut events, &mut output).await.1, "pause");
+            client.stop(false);
+            while next(&mut events, &mut output).await != Event::Ended {}
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert!(running.try_wait().unwrap().is_none(), "it ended with the debugger");
+        running.kill().unwrap();
+        running.wait().unwrap();
+
+        // One that is not there.
+        let target = Target::Program(Launch { program: dir.join("none").to_string_lossy().into(), ..launch });
+        let (client, mut events) = Client::start(&adapter, &target).unwrap();
+        block_on(async {
+            client.launch(&target).await.unwrap();
+            let event = next(&mut events, &mut output).await;
+            if event == Event::Ready {
+                client.begin(false);
+                assert!(matches!(next(&mut events, &mut output).await, Event::Failed(_)));
+            } else {
+                assert!(matches!(event, Event::Failed(_)), "{event:?}");
+            }
+            client.stop(true);
+        });
         drop(client);
         std::fs::remove_dir_all(&dir).unwrap();
     }

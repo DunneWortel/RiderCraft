@@ -1,6 +1,6 @@
-//! Talks to language servers, Microsoft's for C# and Razor and
-//! FsAutoComplete for F#: finds or installs them, starts them, and carries
-//! JSON-RPC over their pipes.
+//! Talks to language servers, Microsoft's for C# and Razor, FsAutoComplete
+//! for F# and clangd for C++: finds or installs them, starts them, and
+//! carries JSON-RPC over their pipes.
 
 use std::{
     collections::HashMap,
@@ -23,7 +23,7 @@ use futures::channel::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{dotnet, markup, tools::Tool};
+use crate::{clangd, dotnet, markup, tools::Tool};
 
 const SERVER: Tool = Tool {
     package: "roslyn-language-server",
@@ -51,6 +51,7 @@ pub enum Language {
     #[default]
     CSharp,
     FSharp,
+    Cpp,
 }
 
 impl Language {
@@ -58,6 +59,7 @@ impl Language {
         match self {
             Self::CSharp => "C#",
             Self::FSharp => "F#",
+            Self::Cpp => "C++",
         }
     }
 
@@ -67,6 +69,8 @@ impl Language {
             "cs" | "csx" => Some((Self::CSharp, "csharp")),
             "razor" | "cshtml" => Some((Self::CSharp, RAZOR)),
             "fs" | "fsi" | "fsx" => Some((Self::FSharp, "fsharp")),
+            "cpp" | "cc" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" => Some((Self::Cpp, "cpp")),
+            "c" => Some((Self::Cpp, "c")),
             _ => None,
         }
     }
@@ -76,19 +80,25 @@ impl Language {
         match self {
             Self::CSharp => "about 280 MB",
             Self::FSharp => "about 100 MB",
+            Self::Cpp => "about 30 to 115 MB",
         }
     }
 
     /// Where the server is, if this version of it is installed.
     pub fn installed(self) -> Option<PathBuf> {
-        let (variable, tool) = match self {
-            Self::CSharp => ("RIDERCRAFT_CSHARP_SERVER", SERVER),
-            Self::FSharp => ("RIDERCRAFT_FSHARP_SERVER", FSHARP),
+        let variable = match self {
+            Self::CSharp => "RIDERCRAFT_CSHARP_SERVER",
+            Self::FSharp => "RIDERCRAFT_FSHARP_SERVER",
+            Self::Cpp => "RIDERCRAFT_CPP_SERVER",
         };
-        std::env::var_os(variable).map(PathBuf::from).or_else(|| tool.installed())
+        std::env::var_os(variable).map(PathBuf::from).or_else(|| match self {
+            Self::CSharp => SERVER.installed(),
+            Self::FSharp => FSHARP.installed(),
+            Self::Cpp => clangd::installed(),
+        })
     }
 
-    /// Downloads the server from NuGet. Takes a while.
+    /// Downloads the server. Takes a while.
     pub fn install(self) -> Result<PathBuf> {
         match self {
             Self::CSharp => SERVER.install(),
@@ -100,6 +110,7 @@ impl Language {
                 }
                 Ok(server)
             }
+            Self::Cpp => clangd::install(),
         }
     }
 }
@@ -109,6 +120,8 @@ pub const RAZOR: &str = "aspnetcorerazor";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The files of the project are being read, which can take minutes.
+    Indexing,
     /// The solution's projects are loaded; answers are complete from here on.
     Loaded,
     /// What is wrong with a file was found out unasked.
@@ -129,8 +142,12 @@ struct Inner {
     language: Language,
     /// The HTML of Razor files, with other things in place of the C#.
     pages: Mutex<HashMap<String, String>>,
-    /// What an F# server says is wrong, by file. It does so unasked.
+    /// What a server says is wrong, by file, if it does so unasked.
     found: Mutex<HashMap<PathBuf, Value>>,
+    /// What the server last wanted to have changed.
+    edit: Mutex<Value>,
+    /// Does not know all files of the project yet.
+    indexing: AtomicBool,
     out: mpsc::Sender<Value>,
     /// `None` once the server is gone.
     waiting: Mutex<Option<HashMap<i64, Reply>>>,
@@ -142,7 +159,8 @@ struct Inner {
 
 impl Client {
     /// Starts the server and has it load a solution or project file. The one
-    /// for F# only wants the projects.
+    /// for F# only wants the projects, and the one for C++ the folder that
+    /// says how each file is compiled.
     pub async fn start(
         language: Language,
         server: &Path,
@@ -161,6 +179,13 @@ impl Client {
                     let all = std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&known));
                     command.env("PATH", std::env::join_paths(all)?);
                 }
+            }
+            Language::Cpp => {
+                // ponytail: half of the processor, as each file of Unreal
+                // takes about 1 GB to read. Go by free memory if that hurts.
+                let threads = thread::available_parallelism().map_or(2, |count| (count.get() / 2).clamp(1, 8));
+                command.arg(format!("--compile-commands-dir={}", target.display())).arg(format!("-j={threads}"));
+                command.args(["--header-insertion=never", "--fallback-style=none", "--log=error"]);
             }
         }
         command
@@ -189,6 +214,7 @@ impl Client {
         let client = Self::new(language, out);
         let (events, received) = unbounded();
         let inner = Arc::downgrade(&client.0);
+        let started = events.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(output);
             while let Ok(Some(message)) = read_message(&mut reader) {
@@ -212,6 +238,7 @@ impl Client {
                     "initializationOptions": { "AutomaticWorkspaceInit": false },
                     "capabilities": {
                         "general": { "positionEncodings": ["utf-16"] },
+                        "window": { "workDoneProgress": language == Language::Cpp },
                         "textDocument": {
                             "completion": {
                                 "completionItem": {
@@ -260,7 +287,9 @@ impl Client {
         let _ = client.0.capabilities.set(hello["capabilities"].clone());
         client.notify("initialized", json!({}));
         // Not part of LSP: each server's own way to say what to load.
-        if language == Language::FSharp {
+        if language == Language::Cpp {
+            let _ = started.unbounded_send(Event::Loaded);
+        } else if language == Language::FSharp {
             let projects = projects.iter().map(|path| Ok(json!({ "uri": uri(path)? }))).collect::<Result<Vec<_>>>()?;
             // Answered once all are loaded, which also comes as a message.
             drop(client.request("fsharp/workspaceLoad", json!({ "textDocuments": projects })));
@@ -277,6 +306,8 @@ impl Client {
             language,
             pages: Mutex::default(),
             found: Mutex::default(),
+            edit: Mutex::default(),
+            indexing: AtomicBool::new(false),
             out,
             waiting: Mutex::new(Some(HashMap::new())),
             next: AtomicI64::new(1),
@@ -292,6 +323,16 @@ impl Client {
     /// What the server last said is wrong with a file, if it says so unasked.
     pub fn found(&self, path: &Path) -> Value {
         self.0.found.lock().unwrap().get(path).cloned().unwrap_or_else(|| json!([]))
+    }
+
+    /// The change that a command of the server asked for, once.
+    pub fn take_edit(&self) -> Value {
+        self.0.edit.lock().unwrap().take()
+    }
+
+    /// Whether the server may miss places in files that are not open.
+    pub fn indexing(&self) -> bool {
+        self.0.indexing.load(Ordering::Relaxed)
     }
 
     /// Sends right away; the answer comes through the returned future.
@@ -394,6 +435,18 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
                 let _ = events.unbounded_send(Event::Checked(path));
             }
         }
+        "$/progress" if message["params"]["token"] == "backgroundIndexProgress" => {
+            let now = match message["params"]["value"]["kind"].as_str() {
+                Some("begin") => Some((true, Event::Indexing)),
+                Some("end") => Some((false, Event::Loaded)),
+                _ => None,
+            };
+            if let Some((on, event)) = now {
+                inner.indexing.store(on, Ordering::Relaxed);
+                let _ = events.unbounded_send(event);
+            }
+        }
+        "workspace/applyEdit" => *inner.edit.lock().unwrap() = message["params"]["edit"].clone(),
         "razor/updateHtml" => {
             let of = message["params"]["textDocument"]["uri"].as_str().unwrap_or_default();
             let text = message["params"]["text"].as_str().unwrap_or_default();
@@ -418,6 +471,7 @@ fn receive(message: Value, inner: &Weak<Inner>, events: &UnboundedSender<Event>)
                 page.zip(at.ok()).map_or(Value::Null, |(page, at)| markup::html_items(page, at))
             }
             "textDocument/formatting" => json!([]),
+            "workspace/applyEdit" => json!({ "applied": true }),
             _ => Value::Null,
         };
         Client(inner).send(json!({ "id": id, "result": result }));
@@ -569,6 +623,75 @@ pub(crate) mod tests {
             let (members, _) = crate::search::members(&members, &path, lsp_types::Position::new(3, 5));
             let names: Vec<_> = members.iter().map(|member| member.name.to_string()).collect();
             assert!(names.iter().any(|name| name == "add") && names.iter().any(|name| name == "sum"), "{names:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `RIDERCRAFT_UNREAL` is the folder of an installed engine, as in
+    /// `C:\Program Files\Epic Games\UE_5.8`. Takes a few minutes.
+    #[test]
+    #[ignore = "needs Unreal Engine 5 and the C++ server"]
+    fn answers_about_unreal() {
+        use crate::{csharp::Buffer, unreal};
+        use futures::StreamExt as _;
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let to = to.join(entry.file_name());
+                if entry.path().is_dir() { copy(&entry.path(), &to) } else { std::fs::copy(entry.path(), to).map(|_| ()).unwrap() }
+            }
+        }
+        let engine = std::env::var("RIDERCRAFT_UNREAL").expect("RIDERCRAFT_UNREAL is set");
+        let dir = std::env::temp_dir().join(format!("ridercraft-cpp-{}", std::process::id()));
+        let template = Path::new(&engine).join("Templates/TP_FirstPerson");
+        copy(&template.join("Source"), &dir.join("Source"));
+        let project = dir.join("TP_FirstPerson.uproject");
+        let mut text: Value = serde_json::from_slice(&std::fs::read(template.join("TP_FirstPerson.uproject")).unwrap()).unwrap();
+        text["EngineAssociation"] = engine.as_str().into();
+        std::fs::write(&project, text.to_string()).unwrap();
+        let database = dir.join("database");
+        unreal::write_database(&project, &database).unwrap();
+
+        let path = dir.join("Source/TP_FirstPerson/TP_FirstPersonCharacter.cpp");
+        let code = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+        futures::executor::block_on(async {
+            let server = Language::Cpp.installed().map_or_else(|| Language::Cpp.install(), Ok).unwrap();
+            let (client, mut events) = Client::start(Language::Cpp, &server, &database, &[]).await.unwrap();
+            assert_eq!(events.next().await, Some(Event::Loaded));
+            let text = ropey::Rope::from_str(&code);
+            let buffer = Buffer::open(client.clone(), uri(&path).unwrap(), &text);
+            while events.next().await.expect("the server runs") != Event::Indexing {}
+            let at = |word: &str| code.find(word).unwrap_or_else(|| panic!("no {word}"));
+            assert!(buffer.rename(&text, at("DoAim"), "DoLook").await.is_err());
+            while events.next().await.expect("the server runs") != Event::Loaded {}
+
+            assert_eq!(buffer.diagnostics(&text).await.unwrap(), []);
+            let place = at("DoAim");
+            assert_eq!(buffer.rename_target(&text, place).await.unwrap(), Some(place..place + 5));
+            let files = buffer.rename(&text, place, "DoLook").await.unwrap().unwrap().files;
+            let names: Vec<_> = files.iter().map(|(path, _)| path.file_name().unwrap().to_str().unwrap()).collect();
+            assert!(names.contains(&"TP_FirstPersonCharacter.h") && !names.iter().any(|name| name.contains(".gen")), "{names:?}");
+            // The engine's own.
+            assert_eq!(buffer.rename_target(&text, at("GetCapsuleComponent")).await.unwrap(), None);
+            let used = buffer.usages(&text, place).await.unwrap();
+            assert!(!used.is_empty() && used.iter().all(|one| !one.uri.as_str().contains("Intermediate")), "{used:?}");
+            let help = buffer.signatures(&text, at("InitCapsuleSize(") + 16).await.unwrap().unwrap();
+            assert_eq!(&help.list[0].label[help.list[0].parameters[1].range.clone()], "float InHalfHeight");
+
+            // One that is a command.
+            let call = at("GetController()");
+            let fixes = buffer.fixes(&text, call..call + 15).await.unwrap();
+            let fix = fixes.iter().find(|fix| fix["edit"].is_null()).unwrap_or_else(|| panic!("{fixes:?}")).clone();
+            assert!(buffer.fix(&text, fix).await.unwrap().is_some());
+
+            let wrong = ropey::Rope::from_str(&code.replacen("DoAim(", "DoNothing(", 1));
+            buffer.sync(&wrong);
+            let mut found = Vec::new();
+            while found.is_empty() {
+                while events.next().await.expect("the server runs") != Event::Checked(path.clone()) {}
+                found = buffer.diagnostics(&wrong).await.unwrap();
+            }
+            assert!(found[0].message.contains("DoNothing"), "{found:?}");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

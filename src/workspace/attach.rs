@@ -22,6 +22,8 @@ pub(super) struct Programs {
     pub shown: Vec<Process>,
     asking: bool,
     hint: &'static str,
+    /// Whether there may be C++ among them.
+    native: bool,
     _ask: gpui_kit::Task<()>,
 }
 
@@ -31,11 +33,19 @@ pub(super) struct Picked(pub Process);
 impl EventEmitter<Picked> for Programs {}
 
 impl Programs {
-    /// `folder` is the solution's; its programs come first.
-    pub fn new(folder: Option<PathBuf>, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `folder` is the solution's; its programs come first. `native` is
+    /// whether to list those of the Unreal Engine too.
+    pub fn new(folder: Option<PathBuf>, native: bool, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.set_loading(true, window, cx));
-        let look = cx.background_spawn(async { processes::list(&HashSet::new()) });
+        let unreal = folder.clone().filter(|_| native);
+        let look = cx.background_spawn(async move {
+            let mut found = unreal.map(|folder| processes::unreal(&folder)).unwrap_or_default();
+            // The editor has .NET in it too, for its tools.
+            let others = processes::list(&found.iter().map(|process| process.id).collect::<HashSet<_>>());
+            found.extend(others);
+            found
+        });
         let _ask = cx.spawn_in(window, async move |this, cx| {
             let found = look.await;
             this.update_in(cx, |this, window, cx| {
@@ -44,7 +54,7 @@ impl Programs {
             })
             .ok();
         });
-        Self { state, all: Vec::new(), shown: Vec::new(), asking: true, hint, _ask }
+        Self { state, all: Vec::new(), shown: Vec::new(), asking: true, hint, native, _ask }
     }
 
     pub fn take(&mut self, mut found: Vec<Process>, folder: Option<&std::path::Path>, cx: &mut Context<Self>) {
@@ -77,10 +87,12 @@ impl Render for Programs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quiet = cx.theme().muted_foreground;
         let asking = self.asking;
+        let label = if self.native { "Running Unreal and .NET programs" } else { "Running .NET programs" };
         let item = |process: &Process| {
             let process = process.clone();
             CommandItem::new().label(process.name.clone()).child(move |_, _| {
-                let note = format!("{}   .NET {}   {}", process.id, process.runtime, process.command);
+                let kind = if process.runtime.is_empty() { "C++".into() } else { format!(".NET {}", process.runtime) };
+                let note = format!("{}   {kind}   {}", process.id, process.command);
                 div()
                     .flex()
                     .w_full()
@@ -97,7 +109,7 @@ impl Render for Programs {
             .filterable(false)
             .bordered(false)
             .placeholder(self.hint)
-            .group(CommandGroup::new().label("Running .NET programs").items(self.shown.iter().map(item)))
+            .group(CommandGroup::new().label(label).items(self.shown.iter().map(item)))
             .empty(move |_, _, _| {
                 let text = if asking { "Looking…" } else { "No such program runs" };
                 div().py_4().text_center().text_color(quiet).child(text)
@@ -122,8 +134,10 @@ impl Workspace {
         if self.debugger.session.is_some() {
             return self.set_status("Something is being debugged already", cx);
         }
-        self.choose_process("Attach to a running .NET program", window, cx, |this, process, window, cx| {
-            let target = Target::Process { id: process.id, greets: false };
+        let native = self.scan.as_ref().is_some_and(|scan| scan.solution.is_unreal());
+        let hint = if native { "Attach to a running editor, game or .NET program" } else { "Attach to a running .NET program" };
+        self.choose_process(hint, native, window, cx, |this, process, window, cx| {
+            let target = Target::Process { id: process.id, greets: false, native: process.runtime.is_empty() };
             this.debug_target(process.name, move || Ok(target), window, cx);
         });
     }
@@ -132,6 +146,7 @@ impl Workspace {
     pub(super) fn choose_process(
         &mut self,
         hint: &'static str,
+        native: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl Fn(&mut Self, Process, &mut Window, &mut Context<Self>) + 'static,
@@ -140,7 +155,7 @@ impl Workspace {
             return;
         }
         let folder = self.scan.as_ref().map(|scan| scan.solution.dir().to_path_buf());
-        let programs = cx.new(|cx| Programs::new(folder, hint, window, cx));
+        let programs = cx.new(|cx| Programs::new(folder, native, hint, window, cx));
         cx.subscribe_in(&programs, window, move |this, _, Picked(process), window, cx| {
             window.close_dialog(cx);
             then(this, process.clone(), window, cx);

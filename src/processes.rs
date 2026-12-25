@@ -1,5 +1,5 @@
 //! Finds running .NET programs. Each has an endpoint for diagnostics that
-//! says what it is.
+//! says what it is. Those of the Unreal Engine are found by their files.
 
 use std::{
     collections::HashSet,
@@ -11,6 +11,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+
+#[cfg(windows)]
+use crate::debug;
+use crate::dotnet;
 
 /// A program that stands still does not answer.
 const PATIENCE: Duration = Duration::from_millis(700);
@@ -34,6 +38,7 @@ pub struct Process {
     pub command: String,
     /// The name of the assembly it started with, if it is known.
     pub name: String,
+    /// The version of .NET. Empty if it is C++.
     pub runtime: String,
 }
 
@@ -79,6 +84,49 @@ pub fn list(known: &HashSet<u32>) -> Vec<Process> {
     }
     all.sort_by_key(|process| (process.name.to_lowercase(), process.id));
     all
+}
+
+/// The Unreal editors that run, and the games that were built in `folder`.
+pub fn unreal(folder: &Path) -> Vec<Process> {
+    #[cfg(windows)]
+    let mut command = debug::tool("WindowsPowerShell/v1.0/powershell");
+    #[cfg(windows)]
+    command.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+    );
+    #[cfg(unix)]
+    let mut command = std::process::Command::new("ps");
+    #[cfg(unix)]
+    command.args(["-axo", "pid=,command="]);
+    match dotnet::hidden(command.stdin(std::process::Stdio::null())).output() {
+        Ok(done) => String::from_utf8_lossy(&done.stdout).lines().filter_map(|line| unreal_in(line, folder)).collect(),
+        Err(error) => {
+            log::warn!("listing programs: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Reads `4711 "C:\…\UnrealEditor.exe" C:\Game\Game.uproject`.
+fn unreal_in(line: &str, folder: &Path) -> Option<Process> {
+    let (id, command) = line.trim().split_once(' ')?;
+    let command = command.trim();
+    // Without quotes the program ends where the arguments seem to start.
+    let program = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => {
+            let end = [".exe ", " -", " /", " \""].iter().filter_map(|word| command.find(word).map(|at| at + if *word == ".exe " { 4 } else { 0 })).min();
+            &command[..end.unwrap_or(command.len())]
+        }
+    };
+    let plain = |text: &str| text.replace('\\', "/").to_lowercase();
+    let file = program.rsplit(['/', '\\']).next()?;
+    let name = file.strip_suffix(".exe").unwrap_or(file);
+    let editor = name == "UnrealEditor" || name.starts_with("UnrealEditor-");
+    let game = plain(program).starts_with(&format!("{}/", plain(&folder.to_string_lossy()))) && plain(program).contains("/binaries/");
+    (editor || game).then_some(())?;
+    Some(Process { id: id.parse().ok()?, command: command.into(), name: name.into(), runtime: String::new() })
 }
 
 /// Where the programs listen, by process.
@@ -182,7 +230,21 @@ fn program(command: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{Process, parse, program};
+    use super::{Process, parse, program, unreal_in};
+
+    #[test]
+    fn unreal_programs_are_known_by_their_files() {
+        let folder = Path::new("C:/My Work/Game");
+        let name = |line: &str| unreal_in(line, folder).map(|found| (found.id, found.name));
+        let some = |id, name: &str| Some((id, name.to_string()));
+        assert_eq!(name(r#"12 "C:\UE 5\UnrealEditor.exe" "D:\Other\Other.uproject""#), some(12, "UnrealEditor"));
+        assert_eq!(name(r"  7 C:\UE 5\UnrealEditor-Cmd.exe C:\Game.uproject -stdout"), some(7, "UnrealEditor-Cmd"));
+        assert_eq!(name(r#"8 "c:\my work\game\Binaries\Win64\Game.exe" -log"#), some(8, "Game"));
+        assert_eq!(name("9 /opt/UE/Engine/Binaries/Linux/UnrealEditor /home/me/Game.uproject"), some(9, "UnrealEditor"));
+        assert_eq!(name(r#"3 "C:\Windows\notepad.exe" "C:\My Work\Game\Binaries\a.txt""#), None);
+        assert_eq!(name(r#"4 "C:\My Work\Game2\Binaries\Win64\Game2.exe""#), None);
+        assert_eq!(name("5 "), None);
+    }
 
     #[test]
     fn programs_say_what_they_are() {

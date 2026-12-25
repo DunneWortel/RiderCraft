@@ -79,7 +79,7 @@ impl Workspace {
             })
         });
         if place.is_none() {
-            self.set_status("This needs an open C# file and C# support", cx);
+            self.set_status("This needs an open file of code and support for its language", cx);
         }
         place
     }

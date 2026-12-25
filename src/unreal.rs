@@ -4,12 +4,14 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{LazyLock, Mutex},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
+use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     configuration::Profile,
@@ -67,9 +69,15 @@ pub fn files(dir: &Path) -> Vec<Node> {
     list(dir, &|name| folders.iter().any(|one| one.eq_ignore_ascii_case(name)))
 }
 
+/// Folders that tools fill, in small letters.
+const MADE: [&str; 6] = ["binaries", "deriveddatacache", "intermediate", "saved", "node_modules", "__pycache__"];
+const ASSETS: [&str; 5] = ["uasset", "umap", "uexp", "ubulk", "uproject"];
+
+fn is_asset(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, kind)| ASSETS.iter().any(|one| kind.eq_ignore_ascii_case(one)))
+}
+
 fn list(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<Node> {
-    const MADE: [&str; 6] = ["binaries", "deriveddatacache", "intermediate", "saved", "node_modules", "__pycache__"];
-    const ASSETS: [&str; 5] = ["uasset", "umap", "uexp", "ubulk", "uproject"];
     let (mut dirs, mut here) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_lowercase());
@@ -79,7 +87,7 @@ fn list(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<Node> {
             if wanted(&name) && !name.starts_with('.') && !MADE.contains(&&*name) {
                 dirs.push((name, path));
             }
-        } else if kind.is_file() && !name.rsplit_once('.').is_some_and(|(_, kind)| ASSETS.contains(&kind)) {
+        } else if kind.is_file() && !is_asset(&name) {
             here.push((name, path));
         }
     }
@@ -117,8 +125,60 @@ fn is_engine(folder: &Path) -> bool {
     script(folder).is_file() || editor(folder).is_file()
 }
 
+/// The part of a project's engine that has its files.
+pub fn engine_files(project: &Path) -> Option<PathBuf> {
+    Some(engine(project)?.join("Engine"))
+}
+
+/// What a folder holds, folders first.
+pub type Listing = Vec<(PathBuf, bool)>;
+
+/// One folder of an engine, without what tools make and without assets. At
+/// the top only what people read is left.
+pub fn listing(dir: &Path, top: bool) -> Listing {
+    const TOP: [&str; 4] = ["config", "plugins", "shaders", "source"];
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| {
+        let (name, kind) = (entry.file_name().to_string_lossy().to_lowercase(), entry.file_type().ok()?);
+        let shown = match kind.is_dir() {
+            true if top => TOP.contains(&&*name),
+            true => !name.starts_with('.') && !MADE.contains(&&*name),
+            false => !top && kind.is_file() && !is_asset(&name),
+        };
+        shown.then(|| (!kind.is_dir(), name, entry.path()))
+    });
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort();
+    entries.into_iter().map(|(file, _, path)| (path, !file)).collect()
+}
+
+/// "UE5", for the folder with the files of an engine.
+pub fn nickname(files: &Path) -> String {
+    let version = files.parent().and_then(version).unwrap_or_default();
+    format!("UE{}", version.split('.').next().unwrap_or_default())
+}
+
+/// The files of the engines that were found, and whether each was installed
+/// rather than built here.
+static ENGINES: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// Whether a file belongs to an installed engine. Nobody means to change
+/// those.
+pub fn is_installed(path: &Path) -> bool {
+    ENGINES.lock().unwrap().iter().any(|(engine, installed)| *installed && path.starts_with(engine))
+}
+
+/// Whether a file belongs to an engine.
+pub fn of_engine(path: &Path) -> bool {
+    ENGINES.lock().unwrap().iter().any(|(engine, _)| path.starts_with(engine))
+}
+
+/// Whether a build makes this file.
+pub fn is_made(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("intermediate"))
+}
+
 /// "5.9.0", as the engine says itself.
-fn version(engine: &Path) -> Option<String> {
+pub fn version(engine: &Path) -> Option<String> {
     let said = read(&engine.join("Engine/Build/Build.version"));
     let part = |name: &str| said[name].as_u64();
     Some(format!("{}.{}.{}", part("MajorVersion")?, part("MinorVersion")?, part("PatchVersion")?))
@@ -134,6 +194,14 @@ pub fn engine(project: &Path) -> Option<PathBuf> {
         return Some(folder);
     }
     let folder = find(project, &key.1)?;
+    // A project can lie in the folder of the engine, beside this one.
+    let files = folder.join("Engine");
+    let installed = files.join("Build/InstalledBuild.txt").is_file();
+    let mut engines = ENGINES.lock().unwrap();
+    if !engines.iter().any(|(known, _)| *known == files) {
+        engines.push((files, installed));
+    }
+    drop(engines);
     FOUND.lock().unwrap().insert(key, folder.clone());
     Some(folder)
 }
@@ -229,12 +297,113 @@ pub fn build(project: &Path, verb: Verb) -> Result<(Command, Vec<String>)> {
     Ok((command, [vec![said], args].concat()))
 }
 
+const DATABASE: &str = "compile_commands.json";
+
+/// The folder that says how each C++ file of the project is compiled. The
+/// engine's build tool writes that, which takes a while. What it wrote
+/// earlier serves at once, and is replaced when there is something newer.
+pub fn database(project: &Path) -> Result<PathBuf> {
+    let id: String = Sha256::digest(project.to_string_lossy().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let name = project.file_stem().unwrap_or_default().to_string_lossy();
+    let folder = dirs::data_local_dir().context("no folder for application data")?;
+    let folder = folder.join("RiderCraft").join("unreal").join(format!("{name}-{id}"));
+    if !folder.join(DATABASE).is_file() {
+        write_database(project, &folder)?;
+        return Ok(folder);
+    }
+    let (project, into) = (project.to_path_buf(), folder.clone());
+    std::thread::spawn(move || {
+        if let Err(error) = write_database(&project, &into) {
+            log::warn!("how the C++ files are compiled: {error:#}");
+        }
+    });
+    Ok(folder)
+}
+
+pub fn write_database(project: &Path, folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let (mut command, _) = build(project, Verb::Build)?;
+    let fresh = format!("{}.json", std::process::id());
+    // Any compiler will do: without this the tool wants clang.
+    command.args(["-Mode=GenerateClangDatabase", "-Compiler=Default"]);
+    command.arg(format!("-OutputDir={}", folder.display())).arg(format!("-OutputFilename={fresh}"));
+    let done = dotnet::hidden(command.stdin(Stdio::null())).output().context("starting Unreal's build tool")?;
+    let fresh = folder.join(fresh);
+    let text = std::fs::read_to_string(&fresh);
+    let _ = std::fs::remove_file(&fresh);
+    if !done.status.success() || text.is_err() {
+        let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+        let mut lines = said.lines().map(str::trim).filter(|line| !line.is_empty());
+        let why = lines.clone().find(|line| line.to_lowercase().contains("error")).or(lines.next_back());
+        bail!("{}", why.unwrap_or("Unreal's build tool failed"));
+    }
+    let list = own_commands(&text?, project.parent().unwrap_or(project))?;
+    std::fs::write(&fresh, list)?;
+    std::fs::rename(&fresh, folder.join(DATABASE)).context("replacing the list of C++ files")
+}
+
+/// Leaves the files that people write in the project. The rest would have the
+/// server read all of an engine that is built here.
+fn own_commands(list: &str, dir: &Path) -> Result<String> {
+    let mut list: Vec<Value> = serde_json::from_str(list).context("reading how the C++ files are compiled")?;
+    let small = |path: &Path| path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let dir = small(dir) + "/";
+    list.retain(|one| {
+        let file = Path::new(one["file"].as_str().unwrap_or_default());
+        small(file).starts_with(&dir) && !is_made(file)
+    });
+    for one in &mut list {
+        let command = one["command"].as_str().unwrap_or_default();
+        // clang says it reads macros the old way, though it does not.
+        if command.contains("cl.exe") {
+            one["command"] = format!("{} /U_MSVC_TRADITIONAL", command.trim_end()).into();
+        }
+    }
+    Ok(serde_json::to_string(&list)?)
+}
+
 /// The editor that opens the project, which has to be built. On Windows there
 /// is a second one, which is the same but writes its log to a terminal.
 pub fn program(project: &Path) -> Result<PathBuf> {
     let editor = editor(&engine(project).with_context(|| no_engine(project))?);
     let talks = editor.with_file_name("UnrealEditor-Cmd.exe");
     Ok(if cfg!(windows) && talks.is_file() { talks } else { editor })
+}
+
+/// Where a C++ class is, from its name without the `A` or `U`: in the project,
+/// or else in the engine.
+pub fn class(project: &Path, name: &str) -> Option<(PathBuf, u32)> {
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let pattern = Regex::new(&format!(r"^\s*class\s+(?:\w+\s+)*[AUI]{name}\b[^;]*$")).ok()?;
+    let find = |path: &Path| {
+        let text = std::fs::read(path).ok()?;
+        let line = String::from_utf8_lossy(&text).lines().position(|line| pattern.is_match(line))?;
+        Some((path.to_path_buf(), line as u32 + 1))
+    };
+    let parts = |root: &Path| ["Source", "Plugins"].map(|part| root.join(part));
+    let engine = engine_files(project);
+    [project.parent(), engine.as_deref()].into_iter().flatten().find_map(|root| {
+        let mut headers = Vec::new();
+        parts(root).iter().for_each(|part| headers_in(part, &mut headers));
+        // Nearly all are in a file of their name.
+        let named = |path: &PathBuf| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name));
+        let (own, others): (Vec<_>, Vec<_>) = headers.into_iter().partition(named);
+        own.iter().chain(&others).find_map(|path| find(path))
+    })
+}
+
+fn headers_in(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if kind.is_dir() && !MADE.contains(&&*name) {
+            headers_in(&path, found);
+        } else if kind.is_file() && name.ends_with(".h") {
+            found.push(path);
+        }
+    }
 }
 
 /// A problem in a line of the build. One without a file of its own is shown
@@ -310,6 +479,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_class_is_found_by_its_name() {
+        let folder = Folder::new("class");
+        let project = folder.write("Game.uproject", r#"{"EngineAssociation": "0.1"}"#);
+        folder.write("Source/Game/A.h", "class ADoor;\n");
+        let door = folder.write("Source/Game/Door.h", "class AKey;\nUCLASS()\nclass GAME_API ADoor final : public AActor\n{\n");
+        let key = folder.write("Plugins/Keys/Source/Keys/Other.h", "class UDoorKey : public UObject {\n");
+        folder.write("Intermediate/Lost.h", "class ALost {\n");
+        assert_eq!(class(&project, "Door"), Some((door, 3)));
+        assert_eq!(class(&project, "DoorKey"), Some((key, 1)));
+        assert_eq!((class(&project, "Lost"), class(&project, "Do.r"), class(&project, "")), (None, None, None));
+    }
+
     const GAME: &str = "\u{feff}{\"EngineAssociation\": \"\", \"Modules\": [{\"Name\": \"Game\"}], \"Plugins\": [
         {\"Name\": \"Niagara\", \"Enabled\": true}, {\"Name\": \"Fab\", \"Enabled\": false}]}";
 
@@ -367,6 +549,32 @@ mod tests {
             "Source/Game/Game.cpp", "Game.sln",
         ]);
         assert!(!format!("{nodes:?}").contains("Maps"));
+    }
+
+    #[test]
+    fn tells_how_only_own_files_are_compiled() {
+        let one = |file: &str| serde_json::json!({ "file": file, "command": r#""C:/VC/cl.exe" @"a.rsp" "# });
+        let list = serde_json::json!([
+            one("C:/G/Source/A.cpp"), one("C:/G/Intermediate/Build/A.gen.cpp"), one("C:/UE/Engine/Source/B.cpp"), one("C:/G2/C.cpp"),
+        ]);
+        let left: Vec<Value> = serde_json::from_str(&own_commands(&list.to_string(), Path::new(r"c:\G")).unwrap()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["file"], "C:/G/Source/A.cpp");
+        assert_eq!(left[0]["command"], r#""C:/VC/cl.exe" @"a.rsp" /U_MSVC_TRADITIONAL"#);
+    }
+
+    #[test]
+    fn lists_an_engine_one_folder_at_a_time() {
+        let folder = Folder::new("listing");
+        for name in ["Source/Core/A.h", "Source/b.txt", "Source/Binaries/x", "Source/M.UASSET", "Content/x", "Config/a.ini", "top.txt"] {
+            folder.write(&format!("Engine/{name}"), "");
+        }
+        let names = |dir: &str, top| -> Vec<_> {
+            let list = listing(&folder.0.join(dir), top).into_iter();
+            list.map(|(path, folder)| (path.file_name().unwrap().to_string_lossy().into_owned(), folder)).collect()
+        };
+        assert_eq!(names("Engine", true), [("Config".into(), true), ("Source".into(), true)]);
+        assert_eq!(names("Engine/Source", false), [("Core".into(), true), ("b.txt".into(), false)]);
     }
 
     #[test]

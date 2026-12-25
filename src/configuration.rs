@@ -329,6 +329,7 @@ mod tests {
             needs: Vec::new(),
             profiles: vec![profiles.iter().map(profile).collect(), Vec::new()],
             runnable,
+            engine: None,
         }
     }
 

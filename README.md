@@ -100,6 +100,8 @@ There are no ready-made downloads yet. Some parts are fetched when they are firs
 | [Roslyn language server](https://www.nuget.org/packages/roslyn-language-server), through `dotnet tool install` | A solution opens | `RIDERCRAFT_CSHARP_SERVER` |
 | [FsAutoComplete](https://www.nuget.org/packages/fsautocomplete) and [Fantomas](https://www.nuget.org/packages/fantomas), likewise | The solution has F# | `RIDERCRAFT_FSHARP_SERVER` |
 | [dbgshim](https://www.nuget.org/packages/Microsoft.Diagnostics.DbgShim), checked against a known hash | You debug | `RIDERCRAFT_DBGSHIM` |
+| [clangd](https://github.com/clangd/clangd/releases), checked against a known hash | You open C++ of an Unreal project | `RIDERCRAFT_CPP_SERVER` |
+| [CodeLLDB](https://github.com/vadimcn/codelldb/releases), about 50 MB, likewise | You debug C++ | `RIDERCRAFT_CPP_DEBUGGER` |
 
 ## Using it
 
@@ -219,7 +221,19 @@ stay when you choose another keymap. Keys that two commands have are marked.
 C# and Razor get their completion, errors and refactorings from Roslyn, F# from FsAutoComplete. XAML
 for WPF and Avalonia is completed from the assemblies of the project, so build it once to have your own
 controls listed. Project files know what MSBuild does, and any XML is checked while you type. Visual
-Basic only has colours.
+Basic only has colours. The C++ of Unreal projects gets its help from clangd.
+
+### Unreal Engine
+
+Open a `.uproject`. Run and Debug start the editor or the game, with breakpoints in C++, and the running
+ones are in the list to attach to. Builds are Development ones, so the debugger can't show every local.
+
+An editor that was started from here is linked with the Unreal panel, on the right. The panel plays,
+pauses and stops the game, with the number of players and the net mode beside it, compiles changed code
+into the running editor (Live Coding, Ctrl+Alt+F11) and opens Blueprints. Below is the log of the editor:
+filter it by words, or leave lines out with `-word`, and click a file or an asset in it to open that. In
+the editor, right-click an asset or an actor and choose **Show C++ Class in RiderCraft**. The link uses the
+editor's own Python plugin, only for that run; the project and the engine are not changed.
 
 ### HTTP requests
 

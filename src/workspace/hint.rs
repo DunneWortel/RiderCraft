@@ -40,7 +40,7 @@ pub(super) struct Hint {
 impl Workspace {
     pub(super) fn parameter_info(&mut self, _: &ParameterInfo, _: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get(self.active).filter(|d| d.buffer.is_some()) else {
-            return self.set_status("This needs an open C# file and C# support", cx);
+            return self.set_status("This needs an open file of code and support for its language", cx);
         };
         let editor = document.editor.clone();
         self.ask_signatures(editor, true, cx);

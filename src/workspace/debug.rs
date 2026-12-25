@@ -34,7 +34,7 @@ use super::{
 use crate::{
     configuration::Configuration,
     debug::{self, After, Client, Event, Frame, Rule, Target, Variable},
-    document, dotnet, icons, look, processes,
+    document, dotnet, icons, lldb, look, processes,
     settings::Settings,
     terminal::{Link, Terminal},
 };
@@ -52,7 +52,14 @@ const HOST_DELAY: Duration = Duration::from_millis(300);
 /// How much of a value is shown in the code.
 const MAX_BESIDE: usize = 80;
 
-/// Where C# can be evaluated, while the program stands still.
+/// The thread that was looked at before, or else the main one.
+fn thread_to_see(threads: &[(i64, String)], last: i64) -> i64 {
+    let known = threads.iter().find(|(id, _)| *id == last);
+    let main = || threads.iter().find(|(_, name)| name.starts_with("Main") || name == "GameThread");
+    known.or_else(main).or(threads.first()).map_or(0, |(id, _)| *id)
+}
+
+/// Where code can be evaluated, while the program stands still.
 pub(crate) type Paused = Rc<RefCell<Option<(Client, i64)>>>;
 
 pub(super) struct Debugger {
@@ -139,6 +146,8 @@ pub(super) struct Session {
     pub error: Option<SharedString>,
     pub stopped: bool,
     framework: String,
+    /// Whether it is C++.
+    pub native: bool,
     /// Where to stop once, besides at the breakpoints.
     until: Option<(PathBuf, usize)>,
     applying: bool,
@@ -370,7 +379,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Subscription> {
         let code = crate::lsp::Language::of(path).is_some() || document::language(path) == "vb";
-        if !code || super::generated(path) {
+        if !code || super::decompiled(path) {
             return None;
         }
         let path = path.to_path_buf();
@@ -467,7 +476,7 @@ impl Workspace {
                     let index = points.iter().position(|(row, _)| *row == point.row);
                     if let Some((id, bound)) = index.and_then(|index| set.get(index)) {
                         point.id = *id;
-                        point.bound = session.bound.get(id).copied().unwrap_or(*bound);
+                        point.bound = *bound || session.bound.get(id) == Some(&true);
                     }
                 }
                 drop(marks);
@@ -517,9 +526,14 @@ impl Workspace {
         let mut input = |text: Option<String>, hint: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(text.unwrap_or_default()))
         };
-        let condition = input(old.condition, "C#, such as  i > 10");
+        let cpp = crate::lsp::Language::of(&path).is_some_and(|(language, _)| language == crate::lsp::Language::Cpp);
+        let (such, braces) = match cpp {
+            true => ("C++, such as  i > 10", "Text with C++ in braces: i is {i}"),
+            false => ("C#, such as  i > 10", "Text with C# in braces: i is {i}"),
+        };
+        let condition = input(old.condition, such);
         let hits = input(old.hits, "5,  >= 5,  < 5,  or  % 5  for every fifth");
-        let log = input(old.log, "Text with C# in braces: i is {i}");
+        let log = input(old.log, braces);
         let (on, once) = (Rc::new(Cell::new(!old.off)), Rc::new(Cell::new(old.once)));
         let masters = self.debugger.marks.borrow().masters(&path, row);
         let after = Rc::new(RefCell::new(old.after));
@@ -617,7 +631,8 @@ impl Workspace {
                         .child(field("Condition", &condition))
                         .child(field("Hit count", &hits))
                         .child(field("Print instead", &log))
-                        .child(labeled("Only after").child(choices).children(again))
+                        // The debugger for C++ knows no more than the above.
+                        .children((!cpp).then(|| labeled("Only after").child(choices).children(again)))
                         .child(
                             div()
                                 .pt_2()
@@ -629,7 +644,7 @@ impl Workspace {
                                         .items_center()
                                         .gap_4()
                                         .child(check("on", "Enabled", &on))
-                                        .child(check("once", "Remove once hit", &once)),
+                                        .children((!cpp).then(|| check("once", "Remove once hit", &once))),
                                 )
                                 .child(Button::new("accept").primary().label("Set").on_click(
                                     move |_, window, cx| {
@@ -725,7 +740,14 @@ impl Workspace {
 
     /// Starts a project that was just built.
     pub(super) fn launch(&mut self, starts: Configuration, window: &mut Window, cx: &mut Context<Self>) {
-        self.debug_target(starts.name.clone(), move || debug::target(&starts).map(Target::Program), window, cx);
+        let listener = self.unreal.listener.clone();
+        let name = starts.name.clone();
+        let find = move || {
+            let mut launch = debug::target(&starts)?;
+            super::editor::invite(listener.as_deref(), &mut launch);
+            Ok(Target::Program(launch))
+        };
+        self.debug_target(name, find, window, cx);
     }
 
     /// Starts the debugger for what `find` returns, which may take a while.
@@ -736,19 +758,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let status = match debug::installed() {
-            Some(_) => format!("Starting to debug {name}…"),
-            None => "Downloading the debugger…".into(),
-        };
-        self.set_status(status, cx);
-        let start = cx.background_spawn(async move {
-            let shim = debug::installed().map_or_else(debug::install, Ok)?;
-            let target = find()?;
-            let (client, events) = Client::start(&shim, &target)?;
-            anyhow::Ok((client, events, target))
-        });
+        self.set_status(format!("Starting to debug {name}…"), cx);
+        let find = cx.background_spawn(async move { find() });
         let run = cx.spawn_in(window, async move |this, cx| {
-            let result = start.await;
+            let result = async {
+                let target = find.await?;
+                let native = target.native();
+                let there = if native { lldb::installed() } else { debug::installed() };
+                if there.is_none() {
+                    this.update(cx, |this, cx| this.set_status("Downloading the debugger…", cx))?;
+                }
+                let start = cx.background_spawn(async move {
+                    let debugger = match there {
+                        Some(debugger) => debugger,
+                        None if native => lldb::install()?,
+                        None => debug::install()?,
+                    };
+                    let (client, events) = Client::start(&debugger, &target)?;
+                    anyhow::Ok((client, events, target))
+                });
+                start.await
+            }
+            .await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((client, events, target)) => this.converse(client, events, target, window, cx),
                 Err(error) => this.end_session(format!("Debugging failed: {error:#}"), cx),
@@ -769,6 +800,10 @@ impl Workspace {
     ) {
         let Some(session) = &mut self.debugger.session else { return };
         session.client = Some(client.clone());
+        session.native = target.native();
+        if session.native && matches!(self.debugger.view, View::Memory | View::Tasks) {
+            self.debugger.view = View::Frames;
+        }
         self.debugger.log = Log::default();
         let old = self.debugger.console.take();
         self.debugger.console = matches!(target, Target::Program(_))
@@ -790,7 +825,7 @@ impl Workspace {
                 session.framework = launch.framework.clone();
                 format!("> {} {}", launch.program, launch.args.join(" "))
             }
-            Target::Process { id, greets } => {
+            Target::Process { id, greets, .. } => {
                 (session.lets_go, session.tests) = (!greets, *greets);
                 format!("> attached to {}, process {id}", session.name)
             }
@@ -814,6 +849,14 @@ impl Workspace {
                 {
                     batch.push(event);
                 }
+                if let Some(Event::Failed(error)) = batch.iter().find(|event| matches!(event, Event::Failed(_))) {
+                    client.stop(true);
+                    let status = format!("Debugging failed: {error}");
+                    this.update(cx, |this, cx| this.end_session(status, cx)).ok();
+                    return;
+                }
+                // A large program tells this a thousand times as it starts.
+                batch.dedup_by(|next, last| *next == Event::Modules && *last == Event::Modules);
                 let handled = this.update_in(cx, |this, window, cx| {
                     for event in batch {
                         this.handle(event, window, cx);
@@ -876,7 +919,7 @@ impl Workspace {
             }
             Event::Log(text) => self.log(&text),
             Event::Stopped { thread, reason, text } => {
-                (session.stopped, session.thread) = (true, thread);
+                session.stopped = true;
                 session.turn += 1;
                 session.error = None;
                 let until = session.until.take();
@@ -929,6 +972,14 @@ impl Workspace {
                 self.end_session(status, cx);
                 self.next_host(window, cx);
             }
+            Event::Started => {
+                // It may not have said which of them became known meanwhile:
+                // it drops events while a thousand libraries load.
+                let files: Vec<PathBuf> = self.debugger.marks.borrow().files.keys().cloned().collect();
+                files.iter().for_each(|path| self.send_breakpoints(path, cx));
+            }
+            // Ends the session before it gets here.
+            Event::Failed(_) => {}
         }
     }
 
@@ -988,7 +1039,7 @@ impl Workspace {
         if self.debugger.session.is_none()
             && let Some((id, name)) = self.debugger.hosts.pop_front()
         {
-            self.debug_target(name, move || Ok(Target::Process { id, greets: true }), window, cx);
+            self.debug_target(name, move || Ok(Target::Process { id, greets: true, native: false }), window, cx);
         }
     }
 
@@ -1092,11 +1143,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let paused = async {
                 let threads = client.threads().await?;
-                // The one that was looked at before, or else the main one.
-                let known = threads.iter().find(|(id, _)| *id == last);
-                let main = || threads.iter().find(|(_, name)| name.starts_with("Main"));
-                let thread = known.or_else(main).or(threads.first()).map_or(0, |(id, _)| *id);
-                client.go("pause", thread).await
+                client.go("pause", thread_to_see(&threads, last)).await
             };
             if let Err(error) = paused.await {
                 this.update(cx, |this, cx| this.set_status(format!("Could not pause: {error:#}"), cx)).ok();
@@ -1163,6 +1210,9 @@ impl Workspace {
         else {
             return;
         };
+        if self.debugger.session.as_ref().is_some_and(|session| session.native) {
+            return self.compile_live(&super::CompileLive, window, cx);
+        }
         let (Some(scan), Some(since)) = (&self.scan, self.debugger.since) else { return };
         let projects: Vec<PathBuf> = scan.solution.projects.iter().map(|project| project.path.clone()).collect();
         if !self.save_dirty(window, cx) {
@@ -1239,10 +1289,23 @@ impl Workspace {
     fn look_at(&mut self, thread: i64, error: Option<String>, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &mut self.debugger.session else { return };
         let Some(client) = session.client.clone() else { return };
-        session.thread = thread;
+        let last = session.thread;
+        if thread != 0 {
+            session.thread = thread;
+        }
         session._look = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut threads = Vec::new();
+            let thread = match thread {
+                0 => {
+                    threads = client.threads().await.unwrap_or_default();
+                    thread_to_see(&threads, last)
+                }
+                thread => thread,
+            };
             let frames = client.frames(thread, true).await;
-            let threads = client.threads().await.unwrap_or_default();
+            if threads.is_empty() {
+                threads = client.threads().await.unwrap_or_default();
+            }
             let error = match error {
                 Some(text) => Some(client.exception(thread).await.unwrap_or(text)),
                 None => None,
@@ -1260,6 +1323,7 @@ impl Workspace {
                     if there { Some(index) } else { frames.iter().position(|frame| frame.name == name) }
                 });
                 let first = aim.or_else(|| frames.iter().position(own)).unwrap_or(0);
+                session.thread = thread;
                 (session.frames, session.threads) = (Rc::new(frames), threads);
                 if error.is_some() {
                     session.error = error.map(Into::into);

@@ -101,6 +101,11 @@ impl Workspace {
             Row::Need { kind, project, .. } if kind != "package" && kind != "framework" => Some(project.clone()),
             _ => None,
         };
+        if let Row::Folder(path) | Row::File(path) = &row
+            && self.engine.holds(path)
+        {
+            return [Vec::new(), about(path.clone())];
+        }
         let whole = matches!(row, Row::Solution | Row::Group(_));
         let tidied = row.clone();
 
@@ -204,7 +209,7 @@ impl Workspace {
                 items
             }
             Row::Folder(path) | Row::File(path) => {
-                let fixed = self.holds_solution(&path);
+                let fixed = self.is_fixed(&path);
                 let run = self.is_scratch_to_run(&path).then(|| act("Run", &path, |this, path, w, cx| this.run_scratch_at(&path, w, cx)));
                 let mut items: Vec<_> = run.into_iter().flat_map(|run| [Some(run), None]).collect();
                 if docker::is_dockerfile(&path) {
@@ -283,8 +288,9 @@ impl Workspace {
         fill(menu, more)
     }
 
-    fn holds_solution(&self, path: &Path) -> bool {
-        self.scan.as_ref().is_some_and(|scan| scan.solution.path.starts_with(path))
+    /// Whether a file or folder has to keep its name and place.
+    fn is_fixed(&self, path: &Path) -> bool {
+        self.engine.holds(path) || self.scan.as_ref().is_some_and(|scan| scan.solution.path.starts_with(path))
     }
 
     pub(super) fn chosen_row(&self, cx: &App) -> Option<Row> {
@@ -302,7 +308,7 @@ impl Workspace {
 
     pub(super) fn delete_chosen(&mut self, _: &DeleteFile, window: &mut Window, cx: &mut Context<Self>) {
         match self.chosen_row(cx) {
-            Some(Row::File(path) | Row::Folder(path)) if !self.holds_solution(&path) => self.ask_delete(path, window, cx),
+            Some(Row::File(path) | Row::Folder(path)) if !self.is_fixed(&path) => self.ask_delete(path, window, cx),
             Some(Row::Project(path)) => self.remove_project(path, window, cx),
             Some(Row::Need { kind, project, name: Some(name) }) if kind == "project" => {
                 self.remove_reference(project, &name, window, cx)
@@ -313,7 +319,7 @@ impl Workspace {
 
     pub(super) fn rename_chosen(&mut self, _: &RenameFile, window: &mut Window, cx: &mut Context<Self>) {
         match self.chosen_row(cx) {
-            Some(Row::File(path) | Row::Folder(path) | Row::Project(path)) if !self.holds_solution(&path) => {
+            Some(Row::File(path) | Row::Folder(path) | Row::Project(path)) if !self.is_fixed(&path) => {
                 self.ask_rename(path, window, cx)
             }
             _ => {}

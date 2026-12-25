@@ -219,7 +219,7 @@ fn fresh() -> Result<PathBuf> {
 }
 
 /// Unpacks a zip file, but nothing that would end up outside of the folder.
-fn unpack(package: &[u8], to: &Path) -> Result<()> {
+pub fn unpack(package: &[u8], to: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(Cursor::new(package)).context("it is no zip file")?;
     ensure!(zip.len() <= FILES, "it has too many files");
     let mut left = UNPACKED;

@@ -69,7 +69,9 @@ impl Solution {
     pub fn open(path: &Path) -> Result<Self> {
         let path = if path.is_dir() { find_in(path)? } else { path.to_path_buf() };
         let projects = if is_project(&path) {
-            vec![Project { name: stem(&path), path: path.clone(), folders: Vec::new() }]
+            // Beside the engine, whose files are shown too.
+            let folders = if unreal::is_project(&path) { vec!["Games".into()] } else { Vec::new() };
+            vec![Project { name: stem(&path), path: path.clone(), folders }]
         } else {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -104,6 +106,8 @@ pub struct Scan {
     pub runnable: Vec<Project>,
     /// The ways to start each of those, in the same order.
     pub profiles: Vec<Vec<Profile>>,
+    /// The folder with the files of the Unreal Engine that it is for.
+    pub engine: Option<PathBuf>,
 }
 
 /// What a project file says the project depends on.
@@ -166,7 +170,8 @@ impl Scan {
         let runnable: Vec<_> = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
         let profiles = runnable.iter().map(|p| Profile::read(&p.path)).collect();
         let needs = solution.projects.iter().map(|p| Needs::read(&p.path)).collect();
-        Ok(Self { solution, files, needs, runnable, profiles })
+        let engine = solution.is_unreal().then(|| unreal::engine_files(&solution.path)).flatten();
+        Ok(Self { solution, files, needs, runnable, profiles, engine })
     }
 }
 
