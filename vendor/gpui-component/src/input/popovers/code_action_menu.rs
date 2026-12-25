@@ -341,10 +341,10 @@ impl Render for CodeActionMenu {
 
         deferred(CaretAnchoredPopup::new(
             self.state.clone(),
-            move |anchor, window, cx| {
+            move |_, window, cx| {
                 let right = beyond_window_area(window)
                     .map_or(window.bounds().size.width, |area| area.right());
-                let max_width = MAX_MENU_WIDTH.min(right - anchor.x);
+                let max_width = MAX_MENU_WIDTH.min(right);
 
                 // A flex root measures to its contents; a block root would
                 // stretch its outside-click hitbox across the viewport.

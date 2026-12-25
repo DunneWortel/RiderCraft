@@ -70,3 +70,19 @@ fn marks_keep_with_their_requests(cx: &mut TestAppContext) {
     cx.run_until_parked();
     this.read_with(cx, |this, _| assert!(this.http.history[0].answer.is_err()));
 }
+
+#[gpui_kit::test]
+fn the_arrow_beside_a_request_sends_it(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    sample.write("App/calls.http", "### One\nGET http://127.0.0.1:1/\n");
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/calls.http"), cx);
+    let place = this.read_with(cx, |this, cx| {
+        let editor = this.documents[0].editor.read(cx);
+        let code = editor.input_bounds().left() + editor.line_number_width();
+        gpui_kit::point(code - gpui_kit::px(crate::workspace::page::ICON), editor.row_bounds(1).unwrap().center().y)
+    });
+    cx.simulate_click(place, Default::default());
+    cx.run_until_parked();
+    this.read_with(cx, |this, _| assert!(this.http.history[0].answer.is_err()));
+}

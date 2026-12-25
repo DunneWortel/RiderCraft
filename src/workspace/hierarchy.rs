@@ -65,6 +65,7 @@ impl Workspace {
         let number = self.hierarchy.as_ref().map_or(0, |shown| shown.number + 1);
         self.hierarchy = Some(Shown { tree, selected: 0, number });
         self.open_branch(0, cx);
+        self.set_status("", cx);
         self.show_panel(Panel::Hierarchy, cx);
     }
 

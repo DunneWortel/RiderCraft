@@ -234,11 +234,13 @@ impl Element for PopoverSurface {
 
         // Shrink a short hover to its text (#4857): measure the body's natural
         // width once, then lay the popover out at no more than the readable width.
+        // It is measured in the popover's own padding and border.
         let natural_width = div()
-            .p_2()
             .font_family(cx.theme().font_family.clone())
             .text_sm()
-            .child((self.content_builder)(window, cx))
+            .popover_style(cx)
+            .refine_style(&self.style)
+            .child(div().p_2().child((self.content_builder)(window, cx)))
             .into_any_element()
             .layout_as_root(
                 gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),

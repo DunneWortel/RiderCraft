@@ -3215,8 +3215,29 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
+        let (offset, _, past_end) = self.resolve_mouse_position(event.position);
+        // Below the last row and past the end of one there is nothing to tell
+        // about. A diagnostic at the end of a row is drawn one column past it.
+        let beside_text = self.is_code_editor()
+            && (past_end > 1
+                || self
+                    .last_layout
+                    .as_ref()
+                    .zip(self.last_bounds)
+                    .is_some_and(|(layout, bounds)| {
+                        layout
+                            .row_at(event.position.y - bounds.origin.y)
+                            .is_none()
+                    }));
+        if beside_text {
+            M::clear_hover_state(self, cx);
+            if self.diagnostic_popover.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
         // Show diagnostic popover on mouse move
-        let (offset, _) = self.index_for_mouse_position(event.position);
         M::on_mouse_move(self, offset, event, window, cx);
 
         if self.is_code_editor() {

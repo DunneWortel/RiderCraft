@@ -21,13 +21,17 @@ use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
-/// From the numbers to the code, less what the arrows for folding take.
-const GAP: f32 = 27.;
+/// From the numbers to the code there is a place for icons, one for the arrows
+/// for folding, which has a width of its own, and a gap. The place is a strip
+/// that nothing draws in, and it is wider than asked for.
+const GAP: f32 = 9.;
+const PLACE: f32 = 18.;
+const STRIP_EXTRA: f32 = 4.;
 const NUMBERS: f32 = 12.;
-/// Where things stand in the gutter: the middle of a breakpoint and of an icon,
-/// and the line at its end, from the code back.
+/// Where things stand in the gutter: the middle of a breakpoint, and from the
+/// code back the middle of an icon and the line at its end.
 const BREAKPOINT: f32 = 14.;
-const ICON: f32 = 35.;
+pub(super) const ICON: f32 = 33.;
 const EDGE: f32 = 3.;
 
 /// The line that tells how often a member is used.
@@ -270,7 +274,9 @@ pub(super) fn gutter_style(cx: &App) -> GutterStyle {
 pub(super) fn dress(editor: &mut EditorState, page: &Rc<Page>, window: &mut Window, cx: &mut Context<EditorState>) {
     editor.set_editor_paddings(Edges::default());
     editor.set_indent_guides(false, window, cx);
-    editor.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::LineNumbers], cx);
+    editor.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::Decorations, GutterColumn::LineNumbers], cx);
+    editor.set_gutter_decorations_width(px(PLACE - STRIP_EXTRA), cx);
+    editor.create_gutter_decorations_collection(Vec::new(), cx);
     editor.set_scrollbar_insets(Edges { top: px(TALLY - 1.), left: px(23.), right: px(22.), ..Edges::default() });
     behave(editor, window, cx);
     editor.set_spacer_height(Some(px(USAGES)), cx);
@@ -414,7 +420,7 @@ impl Workspace {
                 let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
                 let runs = document.page.runs.borrow().contains(&row);
-                let icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
+                let icon = left && from(editor.input_bounds()) > editor.line_number_width() - px(ICON + 10.);
                 let bulb = self.bulb(&document.editor).is_some_and(|(at, _)| at == row);
                 let editor = document.editor.clone();
                 if icon && entry {
@@ -560,11 +566,11 @@ impl Workspace {
                         || at == Some(*row)
                         || page.runs.borrow().contains(row)
                         || page.tests.borrow().iter().any(|test| test.row == *row);
-                    let x = if taken { BREAKPOINT } else { ICON };
+                    let x = if taken { left + px(BREAKPOINT) } else { code - px(ICON) };
                     if taken {
                         clear(window, *row, y);
                     }
-                    let at = point(left + px(x), y);
+                    let at = point(x, y);
                     stamp(window, at, 16., icons::BOOKMARK.path(), look::AT, app);
                     digits.extend(digit.map(|digit| (at, digit)));
                 }
@@ -589,13 +595,13 @@ impl Workspace {
                 }
                 if let Some(y) = at.and_then(middle) {
                     let icon = icons::STATEMENT.path();
-                    stamp(window, point(left + px(ICON), y), 16., icon, look::AT, app);
+                    stamp(window, point(code - px(ICON), y), 16., icon, look::AT, app);
                 }
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
-                    stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
+                    stamp(window, point(code - px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
                 for y in page.runs.borrow().iter().copied().filter(|row| rows.contains(row)).filter_map(middle) {
-                    stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
+                    stamp(window, point(code - px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
                 let mut marked = None;
                 for test in page.tests.borrow().iter().filter(|test| rows.contains(&test.row)) {
@@ -613,7 +619,7 @@ impl Workspace {
                             Outcome::Skipped => look::ASIDE_ICON,
                         }),
                     };
-                    stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
+                    stamp(window, point(code - px(ICON), y), 14., icon.path(), color, app);
                 }
                 // Where nothing else is.
                 let free = |row| {
@@ -623,7 +629,7 @@ impl Workspace {
                 if let Some((row, color)) = bulb.filter(|(row, _)| free(*row))
                     && let Some(y) = middle(row)
                 {
-                    stamp(window, point(left + px(ICON), y), 14., icons::BULB.path(), color, app);
+                    stamp(window, point(code - px(ICON), y), 14., icons::BULB.path(), color, app);
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };

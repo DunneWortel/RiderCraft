@@ -46,12 +46,14 @@ Mostly the code editor under `src/input` differs:
 - The arrows for folding only show while the pointer is over the gutter.
 - `InputBaseState::set_scrollbar_insets` keeps the scrollbars off parts of the editor.
 - `InputBaseState::set_unnecessary_color` colours code a diagnostic calls unnecessary.
+- Nothing is told about code while the pointer is below the last line or well past the end of one.
 - A resizable panel that starts hidden opens at its initial size, not the smallest one.
 
 ## gpui-component 1.1.0
 
 `CompletionIcon` in `src/input/popovers/completion_menu.rs`: a global with what is drawn before the label of
-a completion item. The tests and their dependencies are left out of `Cargo.toml`.
+a completion item. The lists of completions and of actions at the cursor move to the left when there is
+little room on the right, instead of getting narrower. The width of a hover includes its padding. The tests and their dependencies are left out of `Cargo.toml`.
 
 ## Updating
 

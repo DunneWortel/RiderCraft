@@ -458,7 +458,7 @@ impl Render for CompletionMenu {
                 // `anchor` is in window coordinates, from the current frame.
                 let right = beyond_window_area(window)
                     .map_or(window.bounds().size.width, |area| area.right());
-                let max_width = configured_max.min(right - anchor.x);
+                let max_width = configured_max.min(right);
                 let vertical_layout =
                     anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP > right;
 
