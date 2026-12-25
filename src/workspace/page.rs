@@ -1,14 +1,14 @@
 //! What surrounds the code in an editor, as in Rider: marks and buttons in the
 //! gutter, guides, how often a member is used, and where the problems are.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use gpui_kit::base::input::InlayHintChip;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{
         EditorState, GutterColumn, GutterStyle, InputEdit, InputHitArea, RangeDecoration, RangeDecorationStyle,
-        RangeDecorationCollection, Rope, RopeExt as _, Spacer, SpacerProvider, TextDecoration,
+        RangeDecorationCollection, Rope, RopeExt as _, Spacer, SpacerProvider, TextDecoration, ToggleCodeActions,
         TextDecorationCollection,
     },
 };
@@ -16,8 +16,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{Document, Task, Workspace, breakpoints, code::Place, frame};
-use crate::{coverage::State, csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings};
+use super::{Document, Task, Workspace, analysis, breakpoints, code::Place, frame, testing};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -52,6 +52,9 @@ pub(super) struct Page {
     runs: RefCell<Vec<usize>>,
     /// Colours from `ink`.
     inks: RefCell<Option<TextDecorationCollection>>,
+    pub tests: RefCell<Vec<Written>>,
+    /// Who last changed each row, when that is shown.
+    pub blame: RefCell<Option<Vec<(usize, Arc<Blame>)>>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -103,10 +106,20 @@ impl Page {
         let moved = |row| breakpoints::moved(row, edit, text);
         self.covered.borrow_mut().retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
         self.runs.borrow_mut().retain_mut(|row| moved(*row).map(|new| *row = new).is_some());
+        if let Some(blame) = &mut *self.blame.borrow_mut() {
+            blame.retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
+        }
         found.used = old.used.into_iter().filter_map(|(row, used)| Some((moved(row)?, used))).collect();
         found.entry = old.entry.and_then(moved);
         let ends = |rows: Range<usize>| Some(moved(rows.start)?..moved(rows.end - 1)? + 1);
         let members = old.members.into_iter();
+        self.tests.borrow_mut().retain_mut(|test| match (moved(test.row), ends(test.rows.clone())) {
+            (Some(row), Some(rows)) => {
+                (test.row, test.rows) = (row, rows);
+                true
+            }
+            _ => false,
+        });
         found.members = members.filter_map(|(rows, icon, name)| Some((ends(rows)?, icon, name))).collect();
     }
 
@@ -216,9 +229,19 @@ pub(super) struct Stops {
     fills: RangeDecorationCollection,
     bold: TextDecorationCollection,
     reassigned: TextDecorationCollection,
+    same: RangeDecorationCollection,
 }
 
 impl Stops {
+    /// Colors where a name is used, and whether it gets a value there.
+    pub fn mark(&self, places: &[(Range<usize>, bool)], cx: &mut App) {
+        let place = |(range, written): &(Range<usize>, bool)| {
+            let color = if *written { look::SAME_WRITTEN } else { look::SAME };
+            RangeDecoration::new(range.clone()).with_color(color.rgb().into()).with_style(RangeDecorationStyle::Fill)
+        };
+        self.same.set(places.iter().map(place).collect(), cx);
+    }
+
     /// Underlines variables that change.
     pub fn underline(&self, places: Vec<Range<usize>>, cx: &mut App) {
         let line = UnderlineStyle { thickness: px(1.), color: None, wavy: false };
@@ -272,6 +295,7 @@ pub(super) fn tint(editor: &mut EditorState, cx: &mut Context<EditorState>) {
 
 pub(super) fn stops(editor: &mut EditorState, cx: &mut Context<EditorState>) -> Stops {
     Stops {
+        same: editor.create_range_decorations_collection(Vec::new(), cx),
         fills: editor.create_range_decorations_collection(Vec::new(), cx),
         bold: editor.create_decorations_collection(Vec::new(), cx),
         reassigned: editor.create_decorations_collection(Vec::new(), cx),
@@ -377,12 +401,19 @@ impl Workspace {
                 let Some(document) = self.documents.get(self.active) else { return };
                 let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
-                let on_icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
                 let runs = document.page.runs.borrow().contains(&row);
-                if on_icon && entry {
+                let icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
+                let bulb = self.bulb(&document.editor).is_some_and(|(at, _)| at == row);
+                let editor = document.editor.clone();
+                if icon && entry {
                     self.start(Task::Run, window, cx);
-                } else if on_icon && runs {
+                } else if icon && self.offer_tests(row, event.position, window, cx) {
+                    // The menu does the rest.
+                } else if icon && runs {
                     self.run_requests(vec![row], window, cx);
+                } else if icon && bulb {
+                    editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    window.dispatch_action(Box::new(ToggleCodeActions), cx);
                 } else if !self.click_gutter(row, event.button, window, cx) {
                     return;
                 }
@@ -409,10 +440,11 @@ impl Workspace {
         }
         let at = marks.at.as_ref().filter(|(path, ..)| *path == document.path).map(|(_, row, _)| *row);
         let mut problems: Vec<_> = self.checked.get(&document.path).into_iter().flatten().collect();
-        problems.sort_by_key(|problem| problem.severity == Severity::Error);
+        // The worst are painted last.
+        problems.sort_by_key(|problem| std::cmp::Reverse(problem.severity as u8));
         let problems: Vec<_> = problems
             .iter()
-            .map(|p| (p.line.saturating_sub(1) as usize, if p.severity == Severity::Error { look::ERROR } else { look::WARNING }))
+            .map(|p| (p.line.saturating_sub(1) as usize, analysis::color(p.severity)))
             .collect();
         let settings = Settings::of(cx).clone();
         let line_height = look::code_line(cx);
@@ -421,6 +453,8 @@ impl Workspace {
         let (editor, page) = (document.editor.clone(), document.page.clone());
         let inter = font(cx.theme().font_family.clone());
         let covers = !self.coverage.hidden;
+        let outcomes = self.tests.outcomes.clone();
+        let bulb = self.bulb(&document.editor);
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let app: &App = cx;
             let state = editor.read(app);
@@ -532,6 +566,31 @@ impl Workspace {
                 for y in page.runs.borrow().iter().filter(|row| rows.contains(row)).filter_map(|row| middle(*row)) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
+                let mut marked = None;
+                for test in page.tests.borrow().iter().filter(|test| rows.contains(&test.row)) {
+                    // One mark for a class and its test in one row.
+                    if at == Some(test.row) || marked.replace(test.row) == Some(test.row) {
+                        continue;
+                    }
+                    let Some(y) = middle(test.row) else { continue };
+                    let key = (test.class.clone(), test.method.clone().unwrap_or_default());
+                    let (icon, color) = match outcomes.get(&key) {
+                        None => (icons::RUN, look::RUNS),
+                        Some(outcome) => (testing::icon(*outcome), match outcome {
+                            Outcome::Passed => look::RUNS,
+                            Outcome::Failed => look::WARNING,
+                            Outcome::Skipped => look::ASIDE_ICON,
+                        }),
+                    };
+                    stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
+                }
+                // Where nothing else is.
+                let free = |row| at != Some(row) && found.entry != Some(row) && marked != Some(row) && !page.runs.borrow().contains(&row);
+                if let Some((row, color)) = bulb.filter(|(row, _)| free(*row))
+                    && let Some(y) = middle(row)
+                {
+                    stamp(window, point(left + px(ICON), y), 14., icons::BULB.path(), color, app);
+                }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };
                     let x = first + advance * indent(text, *row).unwrap_or(0) as f32;
@@ -577,7 +636,8 @@ impl Workspace {
     pub(super) fn render_tally(&self, document: &Document, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let problems = self.checked.get(&document.path)?;
         let count = |severity| problems.iter().filter(|problem| problem.severity == severity).count();
-        let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
+        let (errors, warnings, suggestions) =
+            (count(Severity::Error), count(Severity::Warning), count(Severity::Suggestion));
         let of = |icon: icons::Glyph, count: usize| {
             (count > 0).then(|| h_flex().gap(px(3.)).child(icon.sized(14.)).child(count.to_string()))
         };
@@ -605,6 +665,7 @@ impl Workspace {
                         .gap(px(5.))
                         .children(of(icons::ERROR, errors))
                         .children(of(icons::WARNING, warnings))
+                        .children(of(icons::SUGGESTION, suggestions))
                         .child(
                             h_flex()
                                 .gap(px(1.))

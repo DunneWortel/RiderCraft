@@ -1,6 +1,7 @@
 //! Runs tests with `dotnet test` and reads the result files it leaves.
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         LazyLock,
@@ -10,6 +11,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use regex::Regex;
+use tree_sitter::{Node, Parser};
 
 /// Windows takes command lines of up to 32,767 characters.
 const MAX_FILTER: usize = 24_000;
@@ -34,6 +36,114 @@ pub struct TestResult {
     pub message: String,
     pub trace: String,
     pub output: String,
+}
+
+impl TestResult {
+    pub fn names(&self) -> (&str, &str) {
+        (&self.class, &self.method)
+    }
+}
+
+/// A test in the code, or a class that has some.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    /// As the results name it.
+    pub class: String,
+    pub method: Option<String>,
+    /// Where its name is.
+    pub row: usize,
+    /// From its attributes to its end.
+    pub rows: Range<usize>,
+}
+
+/// The tests in a C# file. Which attributes make a test goes by their names, as
+/// those of xUnit, NUnit, MSTest and TUnit have them.
+pub fn find(text: &str) -> Vec<Written> {
+    let mut found = Vec::new();
+    // Most files have none, and are not worth parsing.
+    if !["Fact", "Theory", "Test"].iter().any(|name| text.contains(name)) {
+        return found;
+    }
+    let mut parser = Parser::new();
+    if parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).is_ok()
+        && let Some(tree) = parser.parse(text, None)
+    {
+        find_in(tree.root_node(), text, String::new(), None, &mut found);
+    }
+    found
+}
+
+/// `space` is the namespace around `node`, and `class` the class.
+fn find_in(node: Node, text: &str, mut space: String, class: Option<&str>, found: &mut Vec<Written>) {
+    let written = |node: Node| text[node.byte_range()].split_whitespace().collect::<String>();
+    for child in node.children(&mut node.walk()) {
+        let name = child.child_by_field_name("name");
+        let place = |class: &str, method: Option<String>, name: Node| Written {
+            class: class.to_string(),
+            method,
+            row: name.start_position().row,
+            rows: child.start_position().row..child.end_position().row + 1,
+        };
+        match (child.kind(), name) {
+            ("namespace_declaration" | "file_scoped_namespace_declaration", Some(name)) => {
+                let inner = if space.is_empty() { written(name) } else { format!("{space}.{}", written(name)) };
+                if child.kind() == "namespace_declaration" {
+                    find_in(child, text, inner, None, found);
+                } else {
+                    space = inner; // For all that follows.
+                }
+            }
+            ("class_declaration" | "record_declaration" | "struct_declaration", Some(name)) => {
+                let own = written(name);
+                let mut full = match class {
+                    Some(outer) => format!("{outer}+{own}"),
+                    None if space.is_empty() => own,
+                    None => format!("{space}.{own}"),
+                };
+                let types = child.children(&mut child.walk()).find(|n| n.kind() == "type_parameter_list");
+                if let Some(types) = types {
+                    let count = types.children(&mut types.walk()).filter(|n| n.kind() == "type_parameter").count();
+                    full += &format!("`{count}");
+                }
+                // Tests of an abstract class run as those of the classes made from it.
+                let is_abstract = child.children(&mut child.walk()).any(|n| n.kind() == "modifier" && written(n) == "abstract");
+                let (at, mut inside) = (found.len(), Vec::new());
+                find_in(child, text, space.clone(), Some(&full), &mut inside);
+                if is_abstract {
+                    inside.retain(|test| test.class != full);
+                }
+                found.append(&mut inside);
+                if found.len() > at {
+                    found.insert(at, place(&full, None, name));
+                }
+            }
+            ("method_declaration", Some(name)) => {
+                if let Some(class) = class
+                    && is_test(child, text)
+                {
+                    found.push(place(class, Some(written(name)), name));
+                }
+            }
+            ("declaration_list" | "ERROR", _) => find_in(child, text, space.clone(), class, found),
+            (kind, _) if kind.starts_with("preproc_") => find_in(child, text, space.clone(), class, found),
+            _ => {}
+        }
+    }
+}
+
+fn is_test(method: Node, text: &str) -> bool {
+    let lists = method.children(&mut method.walk()).filter(|n| n.kind() == "attribute_list").collect::<Vec<_>>();
+    lists.iter().any(|list| {
+        list.children(&mut list.walk()).filter_map(|n| n.child_by_field_name("name")).any(|name| {
+            let name = &text[name.byte_range()];
+            let name = name.split('<').next().unwrap_or(name);
+            let name = name.rsplit(['.', ':']).next().unwrap_or(name).trim();
+            let name = name.strip_suffix("Attribute").unwrap_or(name);
+            name.ends_with("Fact")
+                || name.ends_with("Theory")
+                || matches!(name, "Test" | "TestCase" | "TestCaseSource" | "TestMethod" | "DataTestMethod" | "STATestMethod")
+        })
+    })
 }
 
 /// What `dotnet` is started with. The solution or project comes last.
@@ -79,9 +189,10 @@ fn uses_testing_platform(target: &Path) -> bool {
 /// The filter for these tests, or `None` if it is too long for a command line.
 ///
 /// It has no groups: the parser refuses `()` wherever it stands, even escaped.
-pub fn filter<'a>(tests: impl IntoIterator<Item = &'a TestResult>) -> Option<String> {
+/// Each test is a class and a method.
+pub fn filter<'a>(tests: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
     let mut names: Vec<String> =
-        tests.into_iter().map(|test| escape(&format!("{}.{}", test.class, test.method))).collect();
+        tests.into_iter().map(|(class, method)| escape(&format!("{class}.{method}"))).collect();
     names.sort();
     names.dedup();
     // Some frameworks have the arguments in the full name, others do not.
@@ -226,10 +337,29 @@ two</Message><StackTrace>   at N.C.Many() in C:\\a b\\C.cs:line 4&#xD;
     #[test]
     fn a_filter_names_each_method_once() {
         let tests = [result("N.C", "M(1)", Outcome::Failed), result("N.C", "M(2)", Outcome::Failed)];
-        assert_eq!(filter(&tests).unwrap(), r"FullyQualifiedName=N.C.M|FullyQualifiedName~N.C.M\(");
+        assert_eq!(filter(tests.iter().map(TestResult::names)).unwrap(), r"FullyQualifiedName=N.C.M|FullyQualifiedName~N.C.M\(");
         assert_eq!(escape("A(1).B"), r"A\(1\).B");
         let many: Vec<_> = (0..1000).map(|i| result("Name.Class", &format!("M{i}"), Outcome::Failed)).collect();
-        assert_eq!(filter(&many), None);
+        assert_eq!(filter(many.iter().map(TestResult::names)), None);
+    }
+
+    #[test]
+    fn finds_tests_in_the_code() {
+        let code = "using Xunit;\nnamespace A.B;\npublic class C<T, U>(int x) {\n  int f;\n  [Fact]\n  public void One() { }\n  void No() { }\n#if X\n  [Obsolete, Xunit.TheoryAttribute(Skip = \"\")] public async Task<int> Two<V>(int a) => 1;\n#endif\n  public record I { [NUnit.Framework.TestCase<int>(1)] void Three() {} }\n}\nclass Plain { [TestInitialize] void M() {} }\nabstract class Base { [Test] public void Four() {} class In { [Test] void Five() {} } }\n";
+        let found: Vec<_> = find(code).into_iter().map(|w| (w.class, w.method.unwrap_or_default(), w.row, w.rows)).collect();
+        let expect = [
+            ("A.B.C`2", "", 2, 2..12),
+            ("A.B.C`2", "One", 5, 4..6),
+            ("A.B.C`2", "Two", 8, 8..9),
+            ("A.B.C`2+I", "", 10, 10..11),
+            ("A.B.C`2+I", "Three", 10, 10..11),
+            ("A.B.Base", "", 13, 13..14),
+            ("A.B.Base+In", "", 13, 13..14),
+            ("A.B.Base+In", "Five", 13, 13..14),
+        ];
+        assert_eq!(found, expect.map(|(class, method, row, rows)| (class.to_string(), method.to_string(), row, rows)));
+        let nested = "namespace A { namespace B.C { class D { [TestMethod] void M() {} } } }";
+        assert_eq!(find(nested)[1].class, "A.B.C.D");
     }
 
     /// Runs `dotnet test` on a real project; the first time it needs the network.
@@ -261,8 +391,8 @@ two</Message><StackTrace>   at N.C.Many() in C:\\a b\\C.cs:line 4&#xD;
             found
         };
         let all = run(None);
-        let one = run(filter([&all[0]]));
-        let many = run(filter([&all[2]]));
+        let one = run(filter([all[0].names()]));
+        let many = run(filter([all[2].names()]));
         let _ = std::fs::remove_dir_all(&dir);
         let names = |list: &[TestResult]| list.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&all), ["Bad", "Badly", "Many(a: 1)", "Many(a: 2)"]);

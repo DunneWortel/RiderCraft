@@ -22,7 +22,7 @@ use gpui_kit::{
     uniform_list,
 };
 
-use super::{Panel, Workspace, code::Report};
+use super::{Panel, Workspace, refactor::Report};
 use crate::{
     look,
     find::{self, Found, MAX_MATCHES, Match, Query, Replacement},
@@ -212,6 +212,7 @@ impl Workspace {
             done: format!("Replaced {count}"),
             failed: "Nothing was replaced",
             refused: "The matches are like that already".into(),
+            ..Default::default()
         };
         self.carry_out(edits, report, window, cx);
     }

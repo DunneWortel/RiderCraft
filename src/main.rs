@@ -1,18 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cleanup;
 mod configuration;
 mod coverage;
 mod csharp;
 mod debug;
 mod document;
 mod dotnet;
+mod editing;
 mod files;
 mod find;
 mod git;
 mod http;
 mod icons;
+mod inspections;
 mod look;
 mod lsp;
+mod markup;
 mod packages;
 mod paint;
 mod processes;

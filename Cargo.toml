@@ -32,8 +32,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 uuid = { version = "1", features = ["v4"] }
 # Databases.
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
-postgres = "0.19"
+tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls-platform-verifier = "0.7"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 
 tokio = { version = "1", features = ["net", "rt", "time"] }
@@ -41,6 +42,12 @@ tokio-util = { version = "0.7", features = ["compat"] }
 gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
 trash = "5"
 alacritty_terminal = "0.26.0"
+tree-sitter = "0.27"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-fsharp = "0.3.13"
+tree-sitter-xml = "0.7.0"
+tree-sitter-vbnet = "1.1.1"
+tree-sitter-language = "0.1.9"
 
 # Windows' own TLS, as `rustls` there would need a second library for its ciphers.
 [target.'cfg(windows)'.dependencies]

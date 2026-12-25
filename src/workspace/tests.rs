@@ -20,18 +20,23 @@ use crate::{
     lsp::{self, Client},
 };
 
+mod analysis;
 mod configurations;
 mod coverage;
+mod editing;
 mod files;
 mod git;
 mod http;
+mod languages;
 mod packages;
 mod plugins;
 mod profiler;
+mod refactor;
 mod settings;
 mod snippets;
 mod split;
 mod terminal;
+mod testing;
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);
@@ -281,6 +286,19 @@ impl Server {
         cx.run_until_parked();
         asked["params"].clone()
     }
+
+    /// Answers the questions about errors before and after a rename.
+    fn check(&self, after: Value, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        let asked: Vec<_> = self.1.try_iter().filter(|m| m["method"] == "textDocument/diagnostic").collect();
+        assert!(!asked.is_empty() && asked.len() % 2 == 0);
+        let half = asked.len() / 2;
+        for (index, asked) in asked.iter().enumerate() {
+            let items = if index < half { json!([]) } else { after.clone() };
+            self.0.answer(&asked["id"], json!({ "kind": "full", "items": items }));
+        }
+        cx.run_until_parked();
+    }
 }
 
 fn range(line: u32, from: u32, to: u32) -> Value {
@@ -319,6 +337,7 @@ fn renaming_changes_open_and_closed_files(cx: &mut TestAppContext) {
     cx.simulate_input("first");
     cx.simulate_keystrokes("enter");
     let asked = server.answer("textDocument/rename", rename_answer(&sample), cx);
+    server.check(json!([]), cx);
 
     assert_eq!(asked["newName"], "first");
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -346,6 +365,7 @@ fn renaming_leaves_unsaved_text_unsaved(cx: &mut TestAppContext) {
     cx.simulate_input("first");
     cx.simulate_keystrokes("enter");
     server.answer("textDocument/rename", rename_answer(&sample), cx);
+    server.check(json!([]), cx);
 
     assert_eq!(text(&this, cx), "first\ntwo\nthree\nmine");
     assert!(dirty(&this, cx));
