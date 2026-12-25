@@ -992,6 +992,80 @@ fn code_changes_while_the_program_runs() {
     });
 }
 
+/// Writes down what a program can see about its own types and members.
+const LOOK: &str = r#"
+        const System.Reflection.BindingFlags all = (System.Reflection.BindingFlags)60;
+        var say = typeof(Told).GetMethod("Say", all)!;
+        var about = typeof(Told).GetCustomAttributes(false).Concat(say.GetCustomAttributes(false));
+        var texts = about.Select(a => a is System.ComponentModel.DescriptionAttribute d ? d.Description : a is ObsoleteAttribute o ? o.Message : null);
+        var takes = say.GetParameters().Select(p => $"{p.Name}={p.DefaultValue}");
+        var levels = Enum.GetValues<Level>().Select(level => $"{level}{level:D}");
+        return string.Join(" ", texts.Where(t => t != null).Concat(takes).Concat(levels)) + " " + Told.Say();
+"#;
+
+#[test]
+#[ignore]
+fn what_is_said_about_members_changes() {
+    each(&ALL, |net| {
+        let (mut copy, program) = Copy::new(net, "Said");
+        let mut s = Session::start_copy(&copy, program, "edit", &["got"]);
+        assert_eq!(s.stop(), "breakpoint got");
+        let edit = [("        return \"\";\n", LOOK)];
+        s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
+        assert_eq!(s.eval("More(1)"), "\"old gone soon times=2 Low1 High2 2 10 2\"", "{net:?}");
+
+        // Another text, one that comes, one that goes, a name and values.
+        let edit = [
+            ("[System.ComponentModel.Description(\"old\")]", "[System.ComponentModel.Description(\"new\"), Serializable]"),
+            ("    [Obsolete(\"gone soon\")]\n", ""),
+            ("Say(int times = 2) => $\"{times} ", "Say(int count = 3) => $\"{count} "),
+            ("const int Most = 10", "const int Most = 11"),
+            ("High = 2 }", "High = 4 }"),
+        ];
+        s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
+        assert_eq!(s.eval("More(1)"), "\"new count=3 Low1 High4 3 11 4\"", "{net:?}");
+        assert_eq!(s.eval("typeof(Told).IsDefined(typeof(ObsoleteAttribute), false)"), "false", "{net:?}");
+
+        // Members of all kinds, in types with and without type parameters.
+        let edit = [
+            ("        yield return 1;\n", "        yield return 1;\n        foreach (int n in new[] { 5, 6 }) yield return n * 2;\n"),
+            (
+                "    internal const int Most",
+                "    internal event Action<string>? Heard;\n    internal string Last { get; private set; } = \"none\";\n\
+                 \x20   internal enum Kind { One, Two }\n    internal struct Spot { public int X; public Kind Of; }\n\
+                 \x20   internal async Task<string> Hear(string text)\n    {\n        Heard += t => Last = t + text.Length;\n\
+                 \x20       await Task.Yield();\n        Heard?.Invoke(text);\n        return $\"{Last} {new Spot { X = 3, Of = Kind.Two }.Of}\";\n    }\n\
+                 \x20   internal static string Of<T>(T one) => $\"{typeof(T).Name} {one}\";\n    internal const int Most",
+            ),
+            ("$\"{typeof(T).Name}\"", "$\"{typeof(T).Name} {Value} {More(4)}\""),
+            ("    public T? Value;\n", "    public T? Value;\n    static int asked;\n\n    static string More<U>(U with) => $\"{with}{typeof(U).Name}{++asked}\";\n"),
+        ];
+        s.reload(&mut copy, &edit).unwrap_or_else(|error| panic!("{net:?}: {error}"));
+        assert_eq!(s.eval("string.Join(\",\", Told.Count())"), "\"1,10,12\"", "{net:?}");
+        assert_eq!(s.eval("new Told().Hear(\"abc\").Result"), "\"abc3 Two\"", "{net:?}");
+        assert_eq!(s.eval("Told.Of(5)"), "\"Int32 5\"", "{net:?}");
+        assert_eq!(s.eval("new Box<int>().Tell()"), "\"Int32 0 4Int321\"", "{net:?}");
+        assert_eq!(s.eval("new Box<string>().Tell()"), "\"String  4Int321\"", "{net:?}");
+
+        // What needs a restart is named, and what was there still runs.
+        let restarts = [
+            ("class Told\n", "sealed class Told\n", "changing the modifiers of Told"),
+            ("internal static string Say(", "public static string Say(", "changing the modifiers of Told.Say"),
+            ("    public int Size = 3;", "    public long Size = 3;", "Holder.Size"),
+            ("    static int Add(int a, int b)", "    static int Add<T>(int a, int b)", "Edited.Add"),
+            ("public class Box<T>", "public class Box<T> where T : notnull", "changing the type parameters of Box"),
+            ("    static int turns;", "    [ThreadStatic] static int turns;", "changing [ThreadStatic] of Edited.turns"),
+        ];
+        for (before, after, message) in restarts {
+            let error = s.reload(&mut copy, &[(before, after)]).unwrap_err();
+            assert!(error.contains(message) && error.contains("restart"), "{net:?}: {error}");
+            copy.change(&[(after, before)]);
+        }
+        s.mark(&copy, &[]);
+        assert_eq!(s.go("continue"), "exited 7", "{net:?}");
+    });
+}
+
 #[test]
 #[ignore]
 fn steps_go_on_in_changed_code() {

@@ -4,6 +4,8 @@
 //! Tokens of the new version mean nothing to the program: everything is
 //! found again there by what it is, or added at the end of its tables.
 
+mod details;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -23,6 +25,9 @@ use crate::{
     units::size_of,
 };
 
+pub use details::{USUAL, allowed};
+use details::{called, is_generic};
+
 pub type Bodies = HashMap<u32, Rc<[u8]>>;
 
 /// The names of the variables in methods that were changed.
@@ -39,8 +44,8 @@ pub struct Program<'a> {
     pub edits: u32,
     /// The id of the last edit.
     pub last: [u8; 16],
-    /// Whether the runtime takes fields with data, as from .NET 10 on.
-    pub takes_data: bool,
+    /// What the runtime says it can change.
+    pub allowed: &'a str,
 }
 
 /// What an edit makes of the program.
@@ -75,10 +80,13 @@ pub fn compare(program: &Program, image: Image, pdb: Pdb) -> Result<Update> {
         map: HashMap::new(),
         added: HashSet::new(),
         hoisted: HashMap::new(),
+        changes: Vec::new(),
+        described: HashSet::new(),
     };
     edit.types()?;
     edit.methods()?;
     edit.fields()?;
+    edit.modifiers()?;
     edit.associations()?;
     let mut code = vec![0; 4];
     edit.rest(&mut code)?;
@@ -207,7 +215,10 @@ impl<'a> Side<'a> {
         let name = self.meta.method_name(method);
         let made = Made::read(name);
         let home = self.home(self.meta.owner_of_method(method));
-        (self.key(name, made.as_ref(), home, signature), made.and_then(|made| made.number()))
+        let mut key = self.key(name, made.as_ref(), home, signature);
+        // A lambda can be another one, but a method of the source cannot.
+        key.signature.extend((made.is_some() && Edit::is_async(self, method)).then_some(1));
+        (key, made.and_then(|made| made.number()))
     }
 
     fn whole_body(&self, method: u32) -> &[u8] {
@@ -390,6 +401,10 @@ struct Edit<'a> {
     /// Which of the program's tokens are new.
     added: HashSet<u32>,
     hoisted: HashMap<u32, Vec<(u32, u32)>>,
+    /// Rows that say something else now, but for those of methods.
+    changes: Vec<(u32, Row)>,
+    /// The types and members they are about.
+    described: HashSet<u32>,
 }
 
 fn restart<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -446,6 +461,7 @@ impl Edit<'_> {
                 self.map.insert(from, *old);
                 continue;
             }
+            self.needs("NewTypeDefinition", || format!("adding {}", called(self.new.meta, from)))?;
             let outer = self.new.meta.outer(from);
             let name = match self.new.made(from) {
                 Some(made) => {
@@ -490,7 +506,7 @@ impl Edit<'_> {
 
     fn check(&self, new: u32, old: u32) -> Result<()> {
         let base = |side: &Side, of: u32| side.type_text(side.meta.coded(TYPE_DEF, row_of(of), 3));
-        let name = self.new.meta.type_name(new);
+        let name = called(self.new.meta, new);
         if base(&self.new, new) != base(&self.was, old) {
             return restart(format!("changing what {name} derives from"));
         }
@@ -523,12 +539,18 @@ impl Edit<'_> {
                 if !self.new.is_made(from)
                     && let Some(gone) = gone.next()
                 {
-                    return restart(format!("removing or changing {}.{}", was.type_name(of), was.method_name(gone)));
+                    return restart(format!("removing or changing {}", called(was, gone)));
                 }
             }
             for method in new.methods(from).filter(|method| !self.map.contains_key(method)).collect::<Vec<_>>() {
                 let (name, row) = (new.method_name(method), row_of(method));
-                let what = || format!("adding {}.{name}", new.type_name(from));
+                let what = || format!("adding {}", called(new, method));
+                if !is_new {
+                    self.needs("AddMethodToExistingType", what)?;
+                    if is_generic(new, method) {
+                        self.needs("GenericAddMethodToExistingType", what)?;
+                    }
+                }
                 if !is_new
                     && !self.new.is_made(from)
                     && (new.method_flags(method) & 0x40 != 0 || new.is_interface(from))
@@ -603,8 +625,16 @@ impl Edit<'_> {
                         known
                     }
                     None => {
-                        let full = format!("{}.{name}", new.type_name(from));
+                        let full = called(new, field);
                         let is_static = new.field_flags(field) & 0x10 != 0;
+                        if !is_new {
+                            let what = || format!("adding {full}");
+                            let kind = if is_static { "Static" } else { "Instance" };
+                            self.needs(&format!("Add{kind}FieldToExistingType"), what)?;
+                            if is_generic(new, field) {
+                                self.needs("GenericAddFieldToExistingType", what)?;
+                            }
+                        }
                         if !is_new && !self.new.is_made(from) {
                             let laid_out = new.type_flags(from) & 0x18 != 0;
                             if !is_static && (self.new.is_struct(from) || laid_out) {
@@ -675,20 +705,7 @@ impl Edit<'_> {
     /// The rows that say more about what is new.
     fn rest(&mut self, code: &mut Vec<u8>) -> Result<()> {
         let new = self.new.meta;
-        for method in (1..=new.rows(METHOD)).map(|row| token(METHOD, row)) {
-            let of = self.map[&method];
-            let is_new = self.added.contains(&of);
-            let before: Vec<u32> = self.model.members.get(&(PARAM, row_of(of))).cloned().unwrap_or_default();
-            for (at, param) in new.parameter_rows(method).enumerate() {
-                if is_new {
-                    let cells = self.row(PARAM, param)?;
-                    let at = self.add(PARAM, cells, token(PARAM, param));
-                    self.model.members.entry((PARAM, row_of(of))).or_default().push(row_of(at));
-                } else if let Some(row) = before.get(at) {
-                    self.map.insert(token(PARAM, param), token(PARAM, *row));
-                }
-            }
-        }
+        self.parameters()?;
         const OWNERS: [(u8, usize); 14] = [
             (GENERIC_PARAM, 2),
             (INTERFACE_IMPL, 0),
@@ -718,9 +735,7 @@ impl Edit<'_> {
                 let mut cells = self.row(table, row)?;
                 if table == FIELD_RVA {
                     let field = refers(1);
-                    if !self.program.takes_data {
-                        return restart("adding a list of constants");
-                    }
+                    self.needs("AddFieldRva", || "adding a list of constants".into())?;
                     let size = match new.field_type(field) {
                         Sig::Named { token, .. } => {
                             let mut layouts = 1..=new.rows(CLASS_LAYOUT);
@@ -738,7 +753,7 @@ impl Edit<'_> {
                 self.add(table, cells, token(table, row));
             }
         }
-        Ok(())
+        self.descriptions()
     }
 
     // Tokens
@@ -805,6 +820,9 @@ impl Edit<'_> {
                     row_of(of) << coded.bits | kind as u32
                 }
             });
+        }
+        if table == CUSTOM_ATTRIBUTE {
+            self.attribute(row, &mut cells);
         }
         Ok(cells)
     }
@@ -902,6 +920,9 @@ impl Edit<'_> {
             if !is_new && body::same(before, &body.whole) {
                 continue;
             }
+            if !is_new && is_generic(self.new.meta, from) {
+                self.needs("GenericUpdateMethod", || format!("changing {}", called(self.new.meta, from)))?;
+            }
             code.resize(code.len().next_multiple_of(4), 0);
             let row = &mut self.model.tables[METHOD as usize][row_of(of) as usize - 1];
             if is_new {
@@ -934,7 +955,11 @@ impl Edit<'_> {
         id[15] ^= self.program.edits as u8 + 1;
 
         let (mut metadata, mut whole) = (Vec::new(), None);
-        let is_changed = !changed.is_empty() || !self.added.is_empty();
+        let count = self.described.iter().filter(|of| changed.iter().all(|(method, _)| method != *of)).count();
+        let count = changed.len() + count;
+        changed.append(&mut self.changes);
+        changed.sort();
+        let is_changed = count > 0 || !self.added.is_empty();
         if is_changed {
             let module = vec![
                 self.program.edits + 1,
@@ -967,7 +992,7 @@ impl Edit<'_> {
             moves,
             replaced,
             id,
-            changed: changed.len(),
+            changed: count,
             added,
         })
     }
@@ -1008,9 +1033,7 @@ impl Edit<'_> {
         ];
         let mut log = Vec::new();
         for table in ORDER {
-            if table == METHOD {
-                log.extend(changed.iter().map(|(of, _)| (*of, 0)));
-            }
+            log.extend(changed.iter().filter(|(of, _)| table_of(*of) == table).map(|(of, _)| (*of, 0)));
             let owner = match table {
                 METHOD => Some((TYPE_DEF, 1)),
                 FIELD => Some((TYPE_DEF, 2)),

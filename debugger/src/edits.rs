@@ -10,7 +10,8 @@ use crate::{
     engine::Engine,
     metadata::{Image, table::ASSEMBLY},
     pdb::Pdb,
-    reload::{Program, compare},
+    reload::{Program, USUAL, allowed, compare},
+    values::Val,
 };
 
 impl Engine {
@@ -18,7 +19,9 @@ impl Engine {
     pub fn hot_reload(&mut self, paths: &[PathBuf]) -> Result<Value> {
         ensure!(self.process.is_some() && !self.ended, "the program does not run");
         let core = self.units.core().context("the program has not started yet")?;
-        let takes_data = self.units.meta(core).cell(ASSEMBLY, 1, 1) >= 10;
+        let core = &self.units.all[core];
+        let allowed = allowed(core.meta(), &core.image()).unwrap_or(USUAL.into());
+        log::debug!("the runtime can change: {allowed}");
         let mut updates = Vec::new();
         for path in paths {
             let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -39,7 +42,7 @@ impl Engine {
                     slots: &unit.slots,
                     edits: unit.edits,
                     last: unit.last,
-                    takes_data,
+                    allowed: &allowed,
                 };
                 updates.push((at, compare(&program, image.clone(), pdb).with_context(|| name.to_string())?));
             }
@@ -68,7 +71,20 @@ impl Engine {
             self.bind_again(at);
         }
         self.look_again();
+        if changed + added > 0 && self.stopped && self.focus.is_some() {
+            // Not all runtimes can, and it is no harm if they do not.
+            let _ = self.forget_members();
+        }
         Ok(json!({ "changed": changed, "added": added }))
+    }
+
+    /// Has the program look again at what types and members say, which it
+    /// remembers once it asked.
+    fn forget_members(&mut self) -> Result<()> {
+        let of = self.units.find_ty("System.Reflection.Metadata.RuntimeTypeMetadataUpdateHandler", Vec::new())?;
+        let method = self.units.methods(&of, "ClearCache").into_iter().next().context("no such method")?;
+        self.call(&method, &[], &[Val::null()])?;
+        Ok(())
     }
 
     /// Lets a method that runs old code go on in the new, if the statement

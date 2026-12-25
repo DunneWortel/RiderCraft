@@ -101,3 +101,26 @@ public class Holder
 
     public string Show(IEnumerable<int> all) => string.Join(",", all.Where(n => n < Size));
 }
+
+public class Box<T>
+{
+    public T? Value;
+
+    public string Tell() => $"{typeof(T).Name}";
+}
+
+[System.ComponentModel.Description("old")]
+class Told
+{
+    internal const int Most = 10;
+
+    [Obsolete("gone soon")]
+    internal static string Say(int times = 2) => $"{times} {Most} {Level.High:D}";
+
+    internal static IEnumerable<int> Count()
+    {
+        yield return 1;
+    }
+}
+
+enum Level { Low = 1, High = 2 }
