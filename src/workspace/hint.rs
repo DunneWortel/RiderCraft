@@ -15,7 +15,7 @@ use gpui_kit::{
 use ropey::Rope;
 
 use super::Workspace;
-use crate::csharp::Signatures;
+use crate::{csharp::Signatures, settings::Settings};
 
 actions!([ParameterInfo, HideHint, NextSignature, PreviousSignature]);
 
@@ -48,6 +48,9 @@ impl Workspace {
 
     /// Opens the popup after typing what starts a list of parameters.
     pub(super) fn typed(&mut self, editor: Entity<EditorState>, event: &InputEditsEvent, cx: &mut Context<Self>) {
+        if !Settings::of(cx).signatures {
+            return;
+        }
         let [(edit, text)] = event.edits() else { return };
         // The editor adds the closing bracket.
         let inserted = edit.start_byte..edit.new_end_byte;

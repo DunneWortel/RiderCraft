@@ -1,7 +1,7 @@
 //! What surrounds the code in an editor, as in Rider: marks and buttons in the
 //! gutter, guides, how often a member is used, and where the problems are.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use gpui_kit::base::input::InlayHintChip;
 use gpui_kit::component::{
@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{Document, Task, Workspace, analysis, breakpoints, code::Place, frame, testing};
-use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, indent::Indent, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -29,7 +29,7 @@ const NUMBERS: f32 = 12.;
 const BREAKPOINT: f32 = 14.;
 const ICON: f32 = 35.;
 const EDGE: f32 = 3.;
-const INDENT: usize = 4;
+
 /// The line that tells how often a member is used.
 const USAGES: f32 = 14.;
 const USAGES_TEXT: f32 = 10.5;
@@ -55,6 +55,8 @@ pub(super) struct Page {
     pub tests: RefCell<Vec<Written>>,
     /// Who last changed each row, when that is shown.
     pub blame: RefCell<Option<Vec<(usize, Arc<Blame>)>>>,
+    /// How deep a step of the code is.
+    pub indent: Cell<Indent>,
 }
 
 #[derive(Default, PartialEq)]
@@ -271,10 +273,19 @@ pub(super) fn dress(editor: &mut EditorState, page: &Rc<Page>, window: &mut Wind
     editor.set_indent_guides(false, window, cx);
     editor.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::LineNumbers], cx);
     editor.set_scrollbar_insets(Edges { top: px(TALLY - 1.), left: px(23.), right: px(22.), ..Edges::default() });
-    editor.set_scroll_beyond_last_line(Some(BEYOND), window, cx);
+    behave(editor, window, cx);
     editor.set_spacer_height(Some(px(USAGES)), cx);
     editor.set_spacer_provider(Some(page.clone()), cx);
     tint(editor, cx);
+}
+
+/// Has it do what the settings say.
+pub(super) fn behave(editor: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
+    let settings = Settings::of(cx);
+    let (beyond, close, whitespace) = (settings.beyond, settings.auto_close, settings.whitespace);
+    editor.set_scroll_beyond_last_line(Some(if beyond { BEYOND } else { 0 }), window, cx);
+    editor.set_auto_close(close, window, cx);
+    editor.set_show_whitespaces(whitespace, window, cx);
 }
 
 /// What of it has colors of its own.
@@ -312,31 +323,31 @@ fn trimmed(text: &Rope, row: usize) -> Range<usize> {
 }
 
 /// How deep a row is indented, and an empty one like what is around it.
-fn indent(text: &Rope, row: usize) -> Option<usize> {
+fn indent(text: &Rope, row: usize, step: usize) -> Option<usize> {
     let line = text.slice_line(row).to_string();
     let body = line.trim_start();
     (!body.trim().is_empty()).then(|| {
-        line[..line.len() - body.len()].chars().map(|c| if c == '\t' { INDENT } else { 1 }).sum()
+        line[..line.len() - body.len()].chars().map(|c| if c == '\t' { step } else { 1 }).sum()
     })
 }
 
 /// The rows that each guide passes, from top to bottom, by its column.
-fn guides(text: &Rope, rows: Range<usize>) -> Vec<(usize, Range<usize>)> {
+fn guides(text: &Rope, rows: Range<usize>, step: usize) -> Vec<(usize, Range<usize>)> {
     let last = text.lines_len();
     // An empty row is as deep as the less deep of its neighbours.
     let depth = |row: usize| {
-        indent(text, row).unwrap_or_else(|| {
-            let above = (0..row).rev().take(100).find_map(|row| indent(text, row)).unwrap_or(0);
-            let below = (row..last).take(100).find_map(|row| indent(text, row)).unwrap_or(0);
+        indent(text, row, step).unwrap_or_else(|| {
+            let above = (0..row).rev().take(100).find_map(|row| indent(text, row, step)).unwrap_or(0);
+            let below = (row..last).take(100).find_map(|row| indent(text, row, step)).unwrap_or(0);
             above.min(below)
         })
     };
     let (mut open, mut found) = (Vec::<usize>::new(), Vec::new());
     for row in rows.start..=rows.end.min(last) {
-        let deep = if row < rows.end.min(last) { depth(row).saturating_sub(1) / INDENT } else { 0 };
+        let deep = if row < rows.end.min(last) { depth(row).saturating_sub(1) / step } else { 0 };
         while open.len() > deep {
             let start = open.pop().unwrap_or(row);
-            found.push(((open.len() + 1) * INDENT, start..row));
+            found.push(((open.len() + 1) * step, start..row));
         }
         open.resize(deep, row);
     }
@@ -520,7 +531,7 @@ impl Workspace {
                 if settings.margin && end > code {
                     window.paint_quad(line(end, area.top(), area.bottom()));
                 }
-                for (column, passed) in guides(text, rows.clone()) {
+                for (column, passed) in guides(text, rows.clone(), page.indent.get().size) {
                     if !settings.guides {
                         break;
                     }
@@ -595,7 +606,7 @@ impl Workspace {
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };
-                    let x = first + advance * indent(text, *row).unwrap_or(0) as f32;
+                    let x = first + advance * indent(text, *row, page.indent.get().size).unwrap_or(0) as f32;
                     let top = bounds.top() - px(USAGES);
                     let label = format!("{count} usage{}", if *count == 1 { "" } else { "s" });
                     labels.push((point(x, top), label));
@@ -718,8 +729,9 @@ mod tests {
     fn guides_pass_what_is_inside_a_block() {
         let text = Rope::from("a\n{\n    b\n    {\n        c\n\n        d\n    }\n}\n");
         // The outermost runs along the gutter, which has a line already.
-        assert_eq!(guides(&text, 0..9), [(4, 4..7)]);
-        assert_eq!(guides(&text, 5..6), [(4, 5..6)]);
-        assert_eq!(guides(&Rope::from("            x\n"), 0..1), [(8, 0..1), (4, 0..1)]);
+        assert_eq!(guides(&text, 0..9, 4), [(4, 4..7)]);
+        assert_eq!(guides(&text, 5..6, 4), [(4, 5..6)]);
+        assert_eq!(guides(&Rope::from("            x\n"), 0..1, 4), [(8, 0..1), (4, 0..1)]);
+        assert_eq!(guides(&Rope::from("\t\tx\n"), 0..1, 3), [(3, 0..1)]);
     }
 }

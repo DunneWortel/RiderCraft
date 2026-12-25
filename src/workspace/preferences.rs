@@ -6,10 +6,10 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
 };
 
-use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, *};
+use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, terminal::kinds, *};
 use crate::{
     inspections::{RULES, Strength},
-    settings::{Appears, Look, Update},
+    settings::{Appears, Endings, Look, Strip, Update},
 };
 
 actions!([ShowSettings]);
@@ -30,6 +30,10 @@ enum Kind {
     Update,
     Theme,
     Preview,
+    CodeFont,
+    Shell,
+    Strip,
+    Endings,
     /// One of the inspections.
     Inspection(usize),
 }
@@ -53,10 +57,18 @@ struct Number {
 const SIZE: usize = 0;
 const LINE: usize = 1;
 const MARGIN: usize = 2;
-const NUMBERS: [Number; 3] = [
+const INDENT: usize = 3;
+const IDLE: usize = 4;
+const STAYS: usize = 5;
+const TERMINAL: usize = 6;
+const NUMBERS: [Number; 7] = [
     Number { get: |settings| settings.code_size, put: |settings, to| settings.code_size = to },
     Number { get: |settings| settings.line_height, put: |settings, to| settings.line_height = to },
     Number { get: |settings| settings.margin_at as f32, put: |settings, to| settings.margin_at = to as u32 },
+    Number { get: |settings| settings.indent as f32, put: |settings, to| settings.indent = to as u32 },
+    Number { get: |settings| settings.idle_save as f32, put: |settings, to| settings.idle_save = to as u32 },
+    Number { get: |settings| settings.stays as f32, put: |settings, to| settings.stays = to as u32 },
+    Number { get: |settings| settings.terminal_size, put: |settings, to| settings.terminal_size = to },
 ];
 
 struct Section {
@@ -68,9 +80,10 @@ struct Section {
 
 const LOOK: &str = "Appearance & Behavior";
 const EDITOR: &str = "Editor";
+const TOOLS: &str = "Tools";
 const KEYMAP: usize = 3;
 const TEMPLATES: usize = 7;
-const PLUGINS: usize = 10;
+const PLUGINS: usize = 12;
 
 /// The switch for the whole solution, then each inspection.
 const INSPECTIONS: [Row; RULES.len() + 1] = {
@@ -105,6 +118,7 @@ const SECTIONS: &[Section] = &[
                 "Files that another program changed in the meantime are left alone.",
                 Kind::Flag(|s| &mut s.autosave),
             ),
+            row("Save files after seconds without typing:", "0 leaves that to you.", Kind::Number(IDLE)),
         ],
     },
     Section {
@@ -112,6 +126,7 @@ const SECTIONS: &[Section] = &[
         name: "Notifications",
         rows: &[
             row("Display balloon notifications", "", Kind::Flag(|s| &mut s.balloons)),
+            row("Seconds they stay:", "", Kind::Number(STAYS)),
             row(Group::Build.name(), "", Kind::Appears(Group::Build)),
             row(Group::Tests.name(), "", Kind::Appears(Group::Tests)),
             row(Group::Git.name(), "", Kind::Appears(Group::Git)),
@@ -130,6 +145,10 @@ const SECTIONS: &[Section] = &[
             row("Show indent guides", "", Kind::Flag(|s| &mut s.guides)),
             row("Show the right margin", "", Kind::Flag(|s| &mut s.margin)),
             row("Right margin, in columns:", "", Kind::Number(MARGIN)),
+            row("Show whitespaces", "", Kind::Flag(|s| &mut s.whitespace)),
+            row("Show virtual space at the bottom of the file", "", Kind::Flag(|s| &mut s.beyond)),
+            row("Insert the closing bracket or quote", "", Kind::Flag(|s| &mut s.auto_close)),
+            row("Show documentation on mouse move", "", Kind::Flag(|s| &mut s.docs)),
             row("Mark the uses of the name at the cursor", "", Kind::Flag(|s| &mut s.mark_same)),
             row("Show a light bulb where code can be fixed or refactored", "", Kind::Flag(|s| &mut s.bulb)),
             row("Show what a refactoring changes before it does", "", Kind::Flag(|s| &mut s.preview_refactorings)),
@@ -139,6 +158,7 @@ const SECTIONS: &[Section] = &[
         under: EDITOR,
         name: "Font",
         rows: &[
+            row("Font:", "", Kind::CodeFont),
             row("Size:", "", Kind::Number(SIZE)),
             row("Line height:", "", Kind::Number(LINE)),
             row("Enable ligatures", "", Kind::Flag(|s| &mut s.ligatures)),
@@ -150,7 +170,8 @@ const SECTIONS: &[Section] = &[
         name: "Inlay Hints",
         rows: &[
             row("Code vision: how often members are used", "", Kind::Flag(|s| &mut s.usages)),
-            row("Names of parameters and types", "", Kind::Flag(|s| &mut s.hints)),
+            row("Names of parameters", "", Kind::Flag(|s| &mut s.hints)),
+            row("Types of what is declared without one", "", Kind::Flag(|s| &mut s.type_hints)),
         ],
     },
     Section { under: EDITOR, name: "Live Templates", rows: &[] },
@@ -168,6 +189,24 @@ const SECTIONS: &[Section] = &[
                 Kind::Flag(|s| &mut s.cleanup.style),
             ),
             row("Reformat code", "", Kind::Flag(|s| &mut s.cleanup.format)),
+        ],
+    },
+    Section {
+        under: EDITOR,
+        name: "Code Style",
+        rows: &[
+            row("Indent, in columns:", "An .editorconfig wins over these.", Kind::Number(INDENT)),
+            row("Use tab characters", "", Kind::Flag(|s| &mut s.tabs)),
+            row("Detect and use the indents of existing files", "", Kind::Flag(|s| &mut s.detect_indent)),
+            row("Line separator of new files:", "", Kind::Endings),
+        ],
+    },
+    Section {
+        under: EDITOR,
+        name: "Code Completion",
+        rows: &[
+            row("Show suggestions as you type", "They always show when asked for.", Kind::Flag(|s| &mut s.complete)),
+            row("Show parameter info as you type", "", Kind::Flag(|s| &mut s.signatures)),
         ],
     },
     Section { under: "", name: "Plugins", rows: &[] },
@@ -188,6 +227,21 @@ const SECTIONS: &[Section] = &[
             row("Show the output when a build or program starts", "", Kind::Flag(|s| &mut s.show_output)),
             row("Show the problems when a build fails", "", Kind::Flag(|s| &mut s.show_problems)),
         ],
+    },
+    Section {
+        under: TOOLS,
+        name: "Actions on Save",
+        rows: &[
+            row("Remove trailing spaces on:", "The line with the cursor keeps them.", Kind::Strip),
+            row("Ensure every saved file ends with a line break", "", Kind::Flag(|s| &mut s.end_line)),
+            row("Reformat code", "When you save, not when files are saved by themselves.", Kind::Flag(|s| &mut s.format_on_save)),
+            row("Run code cleanup", "Does what the page about it says.", Kind::Flag(|s| &mut s.cleanup_on_save)),
+        ],
+    },
+    Section {
+        under: TOOLS,
+        name: "Terminal",
+        rows: &[row("Shell:", "", Kind::Shell), row("Font size:", "", Kind::Number(TERMINAL))],
     },
 ];
 
@@ -324,7 +378,36 @@ impl Preferences {
                 line.child(flag.on_click(set))
             }
             Kind::Number(number) => {
-                line.child(label(180.)).child(div().w(px(80.)).child(Input::new(&self.numbers[number]).small()))
+                let room = if number == IDLE { 270. } else { 180. };
+                line.child(label(room)).child(div().w(px(80.)).child(Input::new(&self.numbers[number]).small()))
+            }
+            Kind::CodeFont => {
+                let now = Some(self.draft.code_font.clone()).filter(|font| !font.is_empty());
+                let shown = now.clone().unwrap_or_else(|| look::CODE_FONT.into());
+                let names = |_: &mut Window, cx: &mut App| fonts(cx);
+                let choice = self.named(at, shown, now, names, cx, |draft, to| draft.code_font = to);
+                line.child(label(60.)).child(choice)
+            }
+            Kind::Shell => {
+                let now = Some(self.draft.shell.clone()).filter(|shell| !shell.is_empty());
+                let shown = now.clone().unwrap_or_else(|| "The first one found".into());
+                let names = |_: &mut Window, _: &mut App| kinds().into_iter().map(|kind| kind.name).collect();
+                let choice = self.named(at, shown, now, names, cx, |draft, to| draft.shell = to);
+                line.child(label(180.)).child(choice)
+            }
+            Kind::Strip => {
+                let choices = [("No lines", Strip::Never), ("Modified lines", Strip::Modified), ("All lines", Strip::All)];
+                let choice = self.choice(at, self.draft.strip, choices, cx, |draft, to| draft.strip = to);
+                line.child(label(180.)).child(choice)
+            }
+            Kind::Endings => {
+                let choices = [
+                    ("System-dependent", Endings::System),
+                    ("Windows (\\r\\n)", Endings::Crlf),
+                    ("Unix and macOS (\\n)", Endings::Lf),
+                ];
+                let choice = self.choice(at, self.draft.endings, choices, cx, |draft, to| draft.endings = to);
+                line.child(label(180.)).child(choice)
             }
             Kind::Appears(group) => {
                 let now = self.draft.appears.get(&group).copied().unwrap_or_default();
@@ -376,6 +459,7 @@ impl Preferences {
                 let code = look::code(div(), cx).font_features(features).text_size(px(size)).line_height(px(height.round()));
                 let lines = PREVIEW.lines().map(|line| div().whitespace_nowrap().child(line));
                 let code = code.w_full().p(px(12.)).overflow_hidden().rounded(px(6.)).border_1();
+                let code = if draft.code_font.is_empty() { code.font_family(look::CODE_FONT) } else { code.font_family(draft.code_font.clone()) };
                 line.child(code.border_color(cx.theme().border).bg(look::PANEL.rgb()).children(lines))
             }
         };
@@ -405,6 +489,47 @@ impl Preferences {
             })
         })
     }
+
+    /// One of the names that are looked up when the list opens.
+    fn named(
+        &self,
+        at: usize,
+        shown: String,
+        now: Option<String>,
+        names: fn(&mut Window, &mut App) -> Vec<String>,
+        cx: &mut Context<Self>,
+        put: fn(&mut Settings, String),
+    ) -> impl IntoElement + use<> {
+        let this = cx.entity();
+        Button::new(("choice", at)).outline().small().label(shown).dropdown_caret(true).dropdown_menu(move |menu, window, cx| {
+            let menu = menu.scrollable(true).max_h(px(320.));
+            names(window, cx).into_iter().fold(menu, |menu, name| {
+                let this = this.clone();
+                let chosen = now.as_ref() == Some(&name);
+                menu.item(PopupMenuItem::new(name.clone()).checked(chosen).on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| {
+                        put(&mut this.draft, name.clone());
+                        cx.notify();
+                    });
+                }))
+            })
+        })
+    }
+}
+
+/// The fonts in which every letter is as wide as the others.
+fn fonts(cx: &App) -> Vec<String> {
+    let system = cx.text_system();
+    let mut names = system.all_font_names();
+    names.push(look::CODE_FONT.into());
+    names.retain(|name| {
+        let id = system.resolve_font(&font(name.clone()));
+        let width = |c| system.advance(id, px(20.), c).ok().map(|size| size.width);
+        !name.starts_with(['@', '.']) && width('i').is_some_and(|narrow| Some(narrow) == width('W'))
+    });
+    names.sort();
+    names.dedup();
+    names
 }
 
 impl Render for Preferences {
@@ -539,11 +664,13 @@ impl Workspace {
         for document in &self.documents {
             document.editor.update(cx, |editor, cx| {
                 editor.set_soft_wrap(wraps, window, cx);
+                page::behave(editor, window, cx);
                 editor.refresh_spacers(cx);
                 // Asks for the hints again.
                 editor.refresh(cx);
             });
         }
+        (0..self.documents.len()).for_each(|index| self.indent(index, cx));
         self.peek = None;
         if looks {
             self.analyse(cx);

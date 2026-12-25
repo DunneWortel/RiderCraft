@@ -7,7 +7,11 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 
-use crate::solution::{Project, Solution, resolve};
+use crate::{
+    indent::Rules,
+    settings::Endings,
+    solution::{Project, Solution, resolve},
+};
 
 /// What "Add" offers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,7 +42,7 @@ impl Kind {
 }
 
 /// Makes a file or folder of that name, which may start with folders of its own.
-pub fn create(kind: Kind, name: &str, dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
+pub fn create(kind: Kind, name: &str, dir: &Path, project: Option<&Project>, endings: Endings) -> Result<PathBuf> {
     let mut path = place(name, dir)?;
     if Kind::CODE.contains(&kind) {
         let stem = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -49,7 +53,9 @@ pub fn create(kind: Kind, name: &str, dir: &Path, project: Option<&Project>) -> 
         let dir = path.parent().unwrap_or(dir);
         let space = project.map(|project| namespace(project, dir)).filter(|space| !space.is_empty());
         std::fs::create_dir_all(dir)?;
-        std::fs::write(&path, code(kind, stem, space.as_deref()))?;
+        let text = code(kind, stem, space.as_deref());
+        let crlf = Rules::of(&path).crlf().unwrap_or(endings.crlf());
+        std::fs::write(&path, if crlf { text.replace('\n', "\r\n") } else { text })?;
         return Ok(path);
     }
     ensure!(!path.exists(), "{} is there already", path.display());
@@ -111,9 +117,7 @@ fn code(kind: Kind, name: &str, namespace: Option<&str>) -> String {
         Kind::Record => format!("public record {name}();\n"),
         _ => format!("public {} {name}\n{{\n}}\n", kind.name().to_lowercase()),
     };
-    // What the system's own editors write, and git expects.
-    let text = space + &body;
-    if cfg!(windows) { text.replace('\n', "\r\n") } else { text }
+    space + &body
 }
 
 

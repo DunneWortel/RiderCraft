@@ -46,6 +46,37 @@ pub enum Appears {
     Nowhere,
 }
 
+/// Which spaces at the end of lines go when a file is saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strip {
+    Never,
+    /// Those of lines that changed.
+    #[default]
+    Modified,
+    All,
+}
+
+/// How the lines of new files end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Endings {
+    #[default]
+    System,
+    Crlf,
+    Lf,
+}
+
+impl Endings {
+    pub fn crlf(self) -> bool {
+        match self {
+            Self::System => cfg!(windows),
+            Self::Crlf => true,
+            Self::Lf => false,
+        }
+    }
+}
+
 /// Dark or light.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +110,10 @@ pub struct Settings {
     pub reopen: bool,
     /// Saves files when another program is switched to.
     pub autosave: bool,
+    /// Saves files after so many seconds without typing, unless it is 0.
+    pub idle_save: u32,
+    /// The font of code; the one that came with the program if it is empty.
+    pub code_font: String,
     pub code_size: f32,
     /// In sizes of the font.
     pub line_height: f32,
@@ -88,10 +123,37 @@ pub struct Settings {
     pub guides: bool,
     pub margin: bool,
     pub margin_at: u32,
+    /// Shows spaces and tabs.
+    pub whitespace: bool,
+    /// Scrolls past the last line.
+    pub beyond: bool,
+    /// Adds the closing bracket or quote.
+    pub auto_close: bool,
+    /// How deep code is where neither an `.editorconfig` nor the file tells.
+    pub indent: u32,
+    pub tabs: bool,
+    pub detect_indent: bool,
+    pub endings: Endings,
+    /// Lists completions while typing, not only when asked.
+    pub complete: bool,
+    /// Shows the parameters of a call while typing it.
+    pub signatures: bool,
+    /// Shows the documentation of what the mouse rests on.
+    pub docs: bool,
+    pub strip: Strip,
+    /// Ends files with a line break when they are saved.
+    pub end_line: bool,
+    pub format_on_save: bool,
+    pub cleanup_on_save: bool,
+    /// The shell that new terminals run; the first one found if it is empty.
+    pub shell: String,
+    pub terminal_size: f32,
     /// How often members are used, above them.
     pub usages: bool,
-    /// Names of parameters and types, between the code.
+    /// Names of parameters, between the code.
     pub hints: bool,
+    /// The types of what is declared without one.
+    pub type_hints: bool,
     /// What changed since the last commit, beside the code.
     pub changes: bool,
     pub update: Update,
@@ -113,6 +175,8 @@ pub struct Settings {
     /// The ids of the plugins that are turned on.
     pub plugins: BTreeSet<String>,
     pub balloons: bool,
+    /// How many seconds they stay.
+    pub stays: u32,
     pub appears: BTreeMap<Group, Appears>,
     /// Looks for problems in all files, not only in open ones.
     pub solution_wide: bool,
@@ -146,6 +210,8 @@ impl Default for Settings {
             breadcrumb: true,
             reopen: true,
             autosave: true,
+            idle_save: 0,
+            code_font: String::new(),
             code_size: 13.,
             line_height: 1.7,
             ligatures: false,
@@ -154,8 +220,25 @@ impl Default for Settings {
             guides: true,
             margin: true,
             margin_at: 120,
+            whitespace: false,
+            beyond: true,
+            auto_close: true,
+            indent: 4,
+            tabs: false,
+            detect_indent: true,
+            endings: Endings::System,
+            complete: true,
+            signatures: true,
+            docs: true,
+            strip: Strip::Modified,
+            end_line: false,
+            format_on_save: false,
+            cleanup_on_save: false,
+            shell: String::new(),
+            terminal_size: 13.,
             usages: true,
             hints: true,
+            type_hints: true,
             changes: true,
             update: Update::Ask,
             side_by_side: true,
@@ -169,6 +252,7 @@ impl Default for Settings {
             keys: BTreeMap::new(),
             plugins: BTreeSet::new(),
             balloons: true,
+            stays: 10,
             appears: BTreeMap::new(),
             solution_wide: true,
             inspections: Strengths::new(),
@@ -205,6 +289,10 @@ impl Settings {
         self.code_size = within(self.code_size, 6., 40., 13.);
         self.line_height = within(self.line_height, 1., 3., 1.7);
         self.margin_at = self.margin_at.clamp(1, 1000);
+        self.terminal_size = within(self.terminal_size, 6., 40., 13.);
+        self.indent = self.indent.clamp(1, 16);
+        self.idle_save = self.idle_save.min(3600);
+        self.stays = self.stays.clamp(1, 600);
     }
 
     pub fn appears(&self, group: Group) -> Appears {

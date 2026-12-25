@@ -14,6 +14,7 @@ mod find;
 mod git;
 mod http;
 mod icons;
+mod indent;
 mod inspections;
 mod look;
 mod lsp;

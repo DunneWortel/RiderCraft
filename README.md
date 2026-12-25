@@ -191,6 +191,10 @@ the last hundred answers. Scripts in `< {% %}` and `> {% %}` are not run, and th
 
 ### Files
 
+Saving takes the spaces off the ends of the lines you changed. It can also reformat the file or clean it
+up: **Settings | Tools | Actions on Save**. How deep code is indented comes from `.editorconfig`, then
+from the file itself, then from the settings.
+
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
 
