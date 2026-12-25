@@ -200,6 +200,7 @@ impl Workspace {
                         .menu("HTTP client", Box::new(ShowHttp))
                         .menu("Database", Box::new(ShowDatabase))
                         .menu("Docker", Box::new(ShowDocker))
+                        .menu("Publish…", Box::new(PublishProject))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings));

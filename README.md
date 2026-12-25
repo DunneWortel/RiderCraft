@@ -210,6 +210,13 @@ Linux container. Compose files in the solution's and its projects' folders are l
 explorer, right-click a Dockerfile to build its image, or a compose file to run it; the output is in the
 terminal.
 
+### Publishing
+
+Right-click a project and choose **Publish…** to put it in a folder, or in a container image of the
+engine on this computer. How it is done (configuration, runtime, self-contained, single file, trimming,
+ReadyToRun) is kept in `Properties/PublishProfiles/*.pubxml`, which Rider, Visual Studio and
+`dotnet publish` read too. `dotnet` runs in the terminal; close its tab to stop it.
+
 ### Files
 
 Saving takes the spaces off the ends of the lines you changed. It can also reformat the file or clean it

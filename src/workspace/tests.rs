@@ -33,6 +33,7 @@ mod languages;
 mod packages;
 mod plugins;
 mod profiler;
+mod publish;
 mod refactor;
 mod settings;
 mod snippets;

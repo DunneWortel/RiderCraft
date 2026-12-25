@@ -85,6 +85,7 @@ mod page;
 mod plugins;
 mod preferences;
 mod profiler;
+mod publish;
 mod snippets;
 mod split;
 mod stash;
@@ -125,6 +126,7 @@ use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use database::{Databases, NewConsole, ShowDatabase};
 use docker::{Docker, ShowDocker};
+use publish::PublishProject;
 use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
@@ -2034,6 +2036,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_database))
             .on_action(cx.listener(Self::new_console))
             .on_action(cx.listener(Self::show_docker))
+            .on_action(cx.listener(Self::publish_project))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))

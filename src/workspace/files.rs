@@ -173,6 +173,7 @@ impl Workspace {
                     Some(first.disabled(startup.is_none()).checked(starts)),
                     Some(act(&format!("Edit {name}"), &path, |this, path, w, cx| this.open_file(&path, None, w, cx))),
                     None,
+                    Some(act("Publish…", &path, Self::ask_publish)),
                     Some(act("Rename…", &path, Self::ask_rename)),
                     Some(act("Remove from Solution…", &path, Self::remove_project).disabled(!real)),
                     None,

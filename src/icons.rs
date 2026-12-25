@@ -259,7 +259,7 @@ pub fn file(path: &std::path::Path) -> Glyph {
     match extension {
         "cs" | "csx" => CSHARP,
         "json" => JSON,
-        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "resx" => XML,
+        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "pubxml" | "resx" => XML,
         "sln" | "slnx" => SOLUTION,
         "txt" | "log" => TEXT,
         "md" => MARKDOWN,

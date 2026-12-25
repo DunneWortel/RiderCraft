@@ -25,6 +25,7 @@ mod paint;
 mod processes;
 mod plugins;
 mod profiler;
+mod publish;
 mod question;
 mod recent;
 mod search;
