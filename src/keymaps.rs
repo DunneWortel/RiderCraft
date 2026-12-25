@@ -60,6 +60,9 @@ const INTELLIJ: &[Row] = &[
     ("ShrinkSelection", "secondary-shift-w"),
     ("ShowHover", "ctrl-q"),
     ("RenameFile", "shift-f6"),
+    ("CallHierarchy", "ctrl-alt-h"),
+    ("ToggleBookmark", "f11"),
+    ("ShowBookmarks", "shift-f11"),
 ];
 
 /// What is not the same there on macOS.
@@ -79,6 +82,8 @@ const INTELLIJ_MAC: &[Row] = &[
     ("ExtendSelection", "alt-up"),
     ("ShrinkSelection", "alt-down"),
     ("ShowHover", "f1"),
+    ("ToggleBookmark", "f3"),
+    ("ShowBookmarks", "cmd-f3"),
 ];
 
 /// The scheme of ReSharper that is like IntelliJ; its other one is like Visual
@@ -148,6 +153,7 @@ const VS_CODE: &[Row] = &[
     ("ExtendSelection", "alt-shift-right"),
     ("ShrinkSelection", "alt-shift-left"),
     ("ShowHover", "secondary-k secondary-i"),
+    ("CallHierarchy", "alt-shift-h"),
 ];
 
 const VS_CODE_MAC: &[Row] = &[

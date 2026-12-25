@@ -99,7 +99,7 @@ impl Workspace {
 
     fn show_files(&mut self, cx: &mut Context<Self>) {
         let root = self.disk.item(&self.disk.root, true).expanded(true);
-        self.disk.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
+        self.disk.tree.update(cx, |tree, cx| replace_roots(tree, vec![root], cx));
         cx.notify();
     }
 }

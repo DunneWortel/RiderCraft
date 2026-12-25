@@ -13,7 +13,7 @@ fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
     typed.map(|ask| ask["arguments"]["text"].as_str().unwrap().to_string()).collect()
 }
 
-fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
+pub(super) fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
     console.read_with(cx, |console, _| console.text())
 }
 

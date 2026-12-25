@@ -241,6 +241,7 @@ Rider do not work.
 | --- | --- |
 | F5 | Debug the chosen configuration, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
+| Ctrl+Alt+Shift+Insert | New scratch file, with the selected text |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
 | Ctrl+Shift+B | Build the solution |
@@ -261,6 +262,10 @@ Rider do not work.
 | F12 | Go to definition |
 | Ctrl+F12 | Go to implementation |
 | Shift+F12 | Find usages |
+| Ctrl+K, Ctrl+T | Call hierarchy: who calls the member at the cursor, and what it calls |
+| Ctrl+K, Ctrl+K | Set or remove a bookmark |
+| Ctrl+K, Ctrl+N / Ctrl+K, Ctrl+P | Next, previous bookmark |
+| Ctrl+Shift+0 … 9, Ctrl+0 … 9 | Set or remove a bookmark with a number, and go to it |
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |

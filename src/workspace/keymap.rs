@@ -143,8 +143,10 @@ fn commands() -> Vec<Command> {
         let keys = keys.iter().map(|keys| keys.to_string()).collect();
         Command { place, action: Box::new(action), keys, changed: false, brought: None }
     }
-    vec![
+    let mut commands = vec![
         row(Anywhere, NewSolution, &[]),
+        row(Anywhere, NewScratch, &["secondary-alt-shift-insert"]),
+        row(Anywhere, RunScratch, &[]),
         row(Anywhere, OpenSolution, &["secondary-shift-o"]),
         row(Anywhere, SearchEverywhere, &["secondary-t"]),
         row(Anywhere, GoToType, &[]),
@@ -215,10 +217,19 @@ fn commands() -> Vec<Command> {
         row(Anywhere, ShowTerminal, &["alt-f12"]),
         row(Anywhere, ShowPackages, &[]),
         row(Anywhere, ShowSettings, &["secondary-alt-s"]),
+        row(Anywhere, ToggleBookmark, &["ctrl-k ctrl-k"]),
+        row(Anywhere, NextBookmark, &["ctrl-k ctrl-n"]),
+        row(Anywhere, PreviousBookmark, &["ctrl-k ctrl-p"]),
+        row(Anywhere, DescribeBookmark, &[]),
+        row(Anywhere, ShowBookmarks, &[]),
+        row(Anywhere, LocalHistory, &[]),
+        row(Anywhere, PutLabel, &[]),
         row(Anywhere, ParameterInfo, &["secondary-p", "ctrl-shift-space"]),
         row(Editor, GoToDefinition, &["f12"]),
         row(Editor, GoToImplementation, &["ctrl-f12"]),
         row(Editor, FindUsages, &["shift-f12"]),
+        row(Editor, CallHierarchy, &["ctrl-k ctrl-t"]),
+        row(Editor, TypeHierarchy, &[]),
         row(Editor, FileMembers, &["alt-\\"]),
         row(Editor, ToggleCodeActions, &["alt-enter"]),
         row(Editor, Rename, &["f2", "ctrl-r ctrl-r"]),
@@ -244,7 +255,11 @@ fn commands() -> Vec<Command> {
         row(Explorer, OpenFile, &["enter"]),
         row(Explorer, DeleteFile, &["delete"]),
         row(Explorer, RenameFile, &["f2"]),
-    ]
+    ];
+    commands.extend(bookmarks::numbered().into_iter().map(|(action, keys)| {
+        Command { place: Editor, action, keys: vec![keys.to_string()], changed: false, brought: None }
+    }));
+    commands
 }
 
 /// Keys that move within something open, which are always the same.
@@ -361,7 +376,7 @@ pub(super) fn tip(name: &str, action: &dyn Action, cx: &App) -> SharedString {
 fn words(name: &str) -> String {
     let mut words = String::new();
     for c in name.chars() {
-        if c.is_uppercase() && !words.is_empty() {
+        if (c.is_uppercase() || c.is_ascii_digit()) && !words.is_empty() {
             words.push(' ');
             words.extend(c.to_lowercase());
         } else {

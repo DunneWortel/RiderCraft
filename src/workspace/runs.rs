@@ -65,6 +65,8 @@ pub(super) struct Running {
     /// Whether its tab goes away when it ends.
     closing: bool,
     how: How,
+    /// The scratch file it runs, if it is not of a configuration.
+    pub scratch: Option<PathBuf>,
     _events: Subscription,
 }
 
@@ -342,7 +344,7 @@ impl Workspace {
         if [last, self.debugger.console.as_ref()].into_iter().flatten().any(|old| old.read(cx).focus.is_focused(window)) {
             view.focus_handle(cx).focus(window, cx);
         }
-        let new = Running { name, view, live: true, stopping: false, closing: false, how, _events: events };
+        let new = Running { name, view, live: true, stopping: false, closing: false, how, scratch: None, _events: events };
         match old {
             Some(at) => {
                 self.runs.list[at] = new;
@@ -501,8 +503,11 @@ impl Workspace {
     }
 
     /// Runs what the tab in front ran once more.
-    fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(running) = self.runs.list.get(self.runs.shown) else { return };
+        if let Some(path) = running.scratch.clone() {
+            return self.run_scratch_at(&path, window, cx);
+        }
         let task = running.how.task;
         if let Some(starts) = self.named(&running.name) {
             self.restart(starts, task, window, cx);

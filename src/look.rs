@@ -67,6 +67,8 @@ pub const STOP_LINE: Shade = Shade(0x4a2421, 0xfae6e6);
 pub const SAME: Shade = Shade(0x373b39, 0xedebfc);
 pub const SAME_WRITTEN: Shade = Shade(0x402f33, 0xfce8f4);
 pub const AT: Shade = Shade(0xf2c55c, 0xffaf0f);
+/// The number on a bookmark.
+pub const ON_MARK: Shade = Shade(0x191a1c, 0x000000);
 pub const AT_LINE: Shade = Shade(0x6b4c1b, 0xffe8a8);
 pub const CALLER_LINE: Shade = Shade(0x2b3a4f, 0xd4e2ff);
 /// What stands beside code: boxes with the names of parameters and with types,

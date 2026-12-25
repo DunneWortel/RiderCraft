@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{Document, Task, Workspace, analysis, breakpoints, code::Place, frame, testing};
+use super::{Document, Task, Workspace, analysis, bookmarks, breakpoints, code::Place, frame, testing};
 use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, indent::Indent, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
@@ -332,7 +332,7 @@ fn guides(text: &Rope, rows: Range<usize>, step: usize) -> Vec<(usize, Range<usi
     found
 }
 
-fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: Shade, cx: &App) {
+pub(super) fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: Shade, cx: &App) {
     let bounds = Bounds::centered_at(at, gpui_kit::size(px(size), px(size)));
     let color = color.rgb().into();
     window.paint_svg(bounds, path.into(), None, TransformationMatrix::unit(), color, cx).ok();
@@ -427,6 +427,7 @@ impl Workspace {
             icons.push((point.row, breakpoints::icon(point, marks.live)));
         }
         let at = marks.at.as_ref().filter(|(path, ..)| *path == document.path).map(|(_, row, _)| *row);
+        let booked: Vec<_> = self.bookmarks.of(&document.path).iter().map(|mark| (mark.row, mark.digit)).collect();
         let mut problems: Vec<_> = self.checked.get(&document.path).into_iter().flatten().collect();
         // The worst are painted last.
         problems.sort_by_key(|problem| std::cmp::Reverse(problem.severity as u8));
@@ -474,7 +475,7 @@ impl Workspace {
             let line = |x: Pixels, top: Pixels, bottom: Pixels| {
                 fill(Bounds::from_corners(point(x, top), point(x + px(1.), bottom)), look::GUIDE.rgb())
             };
-            let mut labels = Vec::new();
+            let (mut labels, mut digits) = (Vec::new(), Vec::new());
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                 window.paint_quad(line(code - px(EDGE), area.top(), area.bottom()));
                 for hunk in hunks.iter().filter(|hunk| hunk.new.start <= rows.end && hunk.new.end >= rows.start) {
@@ -517,17 +518,34 @@ impl Workspace {
                         window.paint_quad(line(x, top.top(), bottom.bottom()));
                     }
                 }
-                for (row, (path, color, bound)) in icons.iter().filter(|(row, _)| rows.contains(row)) {
-                    let Some(y) = middle(*row) else { continue };
-                    // It takes the place of the number.
+                // What is there takes the place of the number.
+                let clear = |window: &mut Window, row: usize, y: Pixels| {
                     let back = Bounds::from_corners(
                         point(left, y - px(line_height / 2.)),
                         point(left + px(BREAKPOINT * 2. - 4.), y + px(line_height / 2.)),
                     );
                     window.paint_quad(fill(back, look::PANEL.rgb()));
-                    if state.cursor_position().line as usize == *row {
+                    if state.cursor_position().line as usize == row {
                         window.paint_quad(fill(back, look::CURRENT_LINE.rgba()));
                     }
+                };
+                for (row, digit) in booked.iter().filter(|(row, _)| rows.contains(row)) {
+                    let Some(y) = middle(*row) else { continue };
+                    // Beside the number, unless something to click or the statement is there.
+                    let taken = found.entry == Some(*row)
+                        || at == Some(*row)
+                        || page.tests.borrow().iter().any(|test| test.row == *row);
+                    let x = if taken { BREAKPOINT } else { ICON };
+                    if taken {
+                        clear(window, *row, y);
+                    }
+                    let at = point(left + px(x), y);
+                    stamp(window, at, 16., icons::BOOKMARK.path(), look::AT, app);
+                    digits.extend(digit.map(|digit| (at, digit)));
+                }
+                for (row, (path, color, bound)) in icons.iter().filter(|(row, _)| rows.contains(row)) {
+                    let Some(y) = middle(*row) else { continue };
+                    clear(window, *row, y);
                     let at = point(left + px(BREAKPOINT), y);
                     stamp(window, at, 14., path, *color, app);
                     if *bound {
@@ -570,7 +588,10 @@ impl Workspace {
                     stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
                 }
                 // Where nothing else is.
-                let free = |row| at != Some(row) && found.entry != Some(row) && marked != Some(row);
+                let free = |row| {
+                    let booked = booked.iter().any(|(at, _)| *at == row);
+                    at != Some(row) && found.entry != Some(row) && marked != Some(row) && !booked
+                };
                 if let Some((row, color)) = bulb.filter(|(row, _)| free(*row))
                     && let Some(y) = middle(row)
                 {
@@ -595,6 +616,11 @@ impl Workspace {
                 let mark = Bounds::new(point(whole_area.right() - px(14.), y), gpui_kit::size(px(13.), px(2.)));
                 window.paint_quad(fill(mark, color.rgb()));
             }
+            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                for (at, digit) in digits {
+                    bookmarks::paint(window, at, digit, inter.clone(), cx);
+                }
+            });
             let beside = Bounds::from_corners(point(code, area.top()), area.bottom_right());
             window.with_content_mask(Some(ContentMask { bounds: beside }), |window| {
                 for (at, label) in labels {

@@ -1,11 +1,15 @@
 //! A tab that shows how a file changed.
 
 use gpui_kit::component::diff::{
-    Diff, DiffChangeIndicator, DiffConflictResolution, DiffFile, DiffHunkSeparator, DiffLinePosition, DiffMode, DiffSide, DiffState,
+    Diff, DiffChangeIndicator, DiffConflictResolution, DiffFile, DiffGutterMarker, DiffHunkSeparator, DiffLinePosition,
+    DiffMode, DiffSide, DiffState,
 };
 
-use super::{refactor::Plan, *};
-use crate::git::{self, Change, Commit, Kind};
+use super::{refactor::Plan, versions::revert_part, *};
+use crate::{
+    git::{self, Change, Commit, Kind},
+    local_history::Version,
+};
 
 actions!([NextChange, PreviousChange]);
 
@@ -21,6 +25,8 @@ pub(super) enum Source {
     Then(Commit, Change),
     /// A file with conflicts, whose sides are chosen between.
     Merge(Change),
+    /// The file as it is now, with a version from the local history.
+    Kept(Change, Version),
     /// Files as they are, with what a refactoring would make of them.
     Planned(String),
 }
@@ -28,7 +34,7 @@ pub(super) enum Source {
 impl Source {
     fn change(&self) -> Option<&Change> {
         match self {
-            Self::Now(change) | Self::Then(_, change) | Self::Merge(change) => Some(change),
+            Self::Now(change) | Self::Then(_, change) | Self::Merge(change) | Self::Kept(change, _) => Some(change),
             Self::Planned(_) => None,
         }
     }
@@ -42,6 +48,8 @@ pub(super) struct Compare {
     pub state: Entity<DiffState>,
     pub sides: Option<Sides>,
     pub folded: bool,
+    /// Where changes that can be taken back one by one are shown.
+    parts: Vec<DiffGutterMarker>,
     plan: Option<Plan>,
     _read: gpui_kit::Task<()>,
     /// Shows anew how many conflicts are left.
@@ -54,6 +62,7 @@ impl Compare {
             Source::Now(change) => format!("Diff {}", name_of(change)),
             Source::Then(commit, change) => format!("{} ({})", name_of(change), short(&commit.id)),
             Source::Merge(change) => format!("Merge {}", name_of(change)),
+            Source::Kept(change, version) => format!("{} ({})", name_of(change), history::when(version.at as i64 / 1000)),
             Source::Planned(_) => "Preview".into(),
         }
     }
@@ -65,6 +74,18 @@ fn name_of(change: &Change) -> String {
 
 pub(super) fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
+}
+
+/// A mark for each change, at its first line.
+fn parts(file: &DiffFile, before: &str, after: &str) -> Vec<DiffGutterMarker> {
+    let mark = |(i, hunk): (usize, git::Hunk)| {
+        let (side, line) = match hunk.new.is_empty() {
+            true => (DiffSide::Original, hunk.old.start),
+            false => (DiffSide::Modified, hunk.new.start),
+        };
+        DiffGutterMarker::new(i, DiffLinePosition::new(file.path().clone(), side, line + 1)).with_label("Revert this change")
+    };
+    git::hunks(before, after).into_iter().enumerate().map(mark).collect()
 }
 
 fn decoded(bytes: Option<Vec<u8>>) -> Result<Option<String>, &'static str> {
@@ -90,7 +111,8 @@ impl Workspace {
             }
             self.drop_plan(cx);
             let _chosen = cx.observe(&state, |_, _, cx| cx.notify());
-            self.compare = Some(Compare { source, state, sides: None, folded, plan: None, _read, _chosen });
+            self.compare =
+                Some(Compare { source, state, sides: None, folded, parts: Vec::new(), plan: None, _read, _chosen });
             self.reread_change(cx);
         }
         self.activate(self.documents.len(), window, cx);
@@ -112,7 +134,7 @@ impl Workspace {
         if self.compare.is_none() {
             self.compare_here();
         }
-        self.compare = Some(Compare { source, state, sides: None, folded: true, plan, _read, _chosen });
+        self.compare = Some(Compare { source, state, sides: None, folded: true, parts: Vec::new(), plan, _read, _chosen });
         self.activate(self.documents.len(), window, cx);
     }
 
@@ -131,18 +153,26 @@ impl Workspace {
 
     /// Reads both sides again, and leaves the tab alone if they are the same.
     pub(super) fn reread_change(&mut self, cx: &mut Context<Self>) {
-        let (Some(compare), Some(repo)) = (&mut self.compare, self.vcs.repo.clone()) else { return };
+        let Some(compare) = &mut self.compare else { return };
         let source = compare.source.clone();
+        let (repo, store) = (self.vcs.repo.clone(), self.versions.store.clone());
+        if repo.is_none() && !matches!(source, Source::Kept(..)) {
+            return;
+        }
         let old = compare.sides.clone();
         let Some(change) = source.change().cloned() else { return };
         let read = cx.background_spawn(async move {
             let before = change.from.as_ref().unwrap_or(&change.path);
+            let text = |at: &str, path: &Path| repo.as_ref().and_then(|repo| repo.text(at, path));
             let sides = match &source {
                 Source::Merge(_) => [None, std::fs::read(&change.path).ok()],
-                Source::Now(_) | Source::Planned(_) => [repo.text("HEAD", before), std::fs::read(&change.path).ok()],
+                Source::Kept(_, version) => {
+                    [store.and_then(|store| store.bytes(version).ok()), std::fs::read(&change.path).ok()]
+                }
+                Source::Now(_) | Source::Planned(_) => [text("HEAD", before), std::fs::read(&change.path).ok()],
                 Source::Then(commit, _) => {
                     let parent = commit.parents.first();
-                    [parent.and_then(|parent| repo.text(parent, before)), repo.text(&commit.id, &change.path)]
+                    [parent.and_then(|parent| text(parent, before)), text(&commit.id, &change.path)]
                 }
             };
             let [before, after] = sides.map(decoded);
@@ -165,14 +195,18 @@ impl Workspace {
                 }
                 _ => Vec::new(),
             };
+            let parts = match (&source, &sides, files.first()) {
+                (Source::Kept(..), Ok([Some(before), Some(after)]), Some(file)) => parts(file, before, after),
+                _ => Vec::new(),
+            };
             let language = document::language(&change.path);
-            Some((sides, files.into_iter().map(|file| file.with_language(language)).collect::<Vec<_>>()))
+            Some((sides, parts, files.into_iter().map(|file| file.with_language(language)).collect::<Vec<_>>()))
         });
         compare._read = cx.spawn(async move |this, cx| {
-            let Some((sides, files)) = read.await else { return };
+            let Some((sides, parts, files)) = read.await else { return };
             this.update(cx, |this, cx| {
                 let Some(compare) = &mut this.compare else { return };
-                compare.sides = Some(sides);
+                (compare.sides, compare.parts) = (Some(sides), parts);
                 compare.state.update(cx, |state, cx| state.set_files(files, cx));
                 cx.notify();
             })
@@ -342,6 +376,9 @@ impl Workspace {
                 format!("{}  →  {}   {path}", parent.unwrap_or_default(), short(&commit.id))
             }
             Source::Merge(_) => path,
+            Source::Kept(_, version) => {
+                format!("{}, {}  →  Your version   {path}", version.why, history::when(version.at as i64 / 1000))
+            }
             Source::Planned(title) => {
                 let count = compare.state.read(cx).files().len();
                 format!("{title}: {}", super::vcs::count(count, "file"))
@@ -420,6 +457,7 @@ impl Workspace {
             )
             .children(decide)
             .children(self.render_merge(compare, cx))
+            .children(self.render_kept(compare, cx))
             .children(hunks.map(|(added, removed)| {
                 div()
                     .flex()
@@ -449,9 +487,11 @@ impl Workspace {
             }
             // Such as a new file without text.
             Some(Ok(_)) if compare.state.read(cx).files().is_empty() => said("The file is empty"),
-            Some(Ok(_)) => {
+            Some(Ok([_, after])) => {
                 let this = cx.entity().downgrade();
-                let there = change.is_some_and(|change| change.kind != Kind::Deleted);
+                let reverted = this.clone();
+                let exists = after.is_some();
+                let there = exists && change.is_some_and(|change| change.kind != Kind::Deleted);
                 look::code(div(), cx)
                     .size_full()
                     .child(
@@ -459,6 +499,13 @@ impl Workspace {
                             .header_visible(false)
                             .hunk_separator(DiffHunkSeparator::LineInfo)
                             .change_indicator(DiffChangeIndicator::Bars)
+                            .gutter_markers(compare.parts.clone())
+                            .render_gutter_marker(move |marker, _, _| match marker.id() {
+                                ElementId::Integer(part) => {
+                                    revert_part(reverted.clone(), *part as usize).into_any_element()
+                                }
+                                _ => div().into_any_element(),
+                            })
                             .on_line_click(move |at: &DiffLinePosition, click, window, cx| {
                                 if click.click_count() == 2 && there && at.side() == DiffSide::Modified {
                                     let line = at.line();

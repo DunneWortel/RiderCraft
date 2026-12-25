@@ -22,11 +22,13 @@ use crate::{
 
 mod analysis;
 mod build;
+mod bookmarks;
 mod configurations;
 mod coverage;
 mod editing;
 mod files;
 mod git;
+mod hierarchy;
 mod languages;
 mod packages;
 mod plugins;
@@ -39,6 +41,8 @@ mod sources;
 mod split;
 mod terminal;
 mod testing;
+mod scratches;
+mod versions;
 
 /// What a project targets that is built with the SDK that is there.
 const TARGET: &str = "<TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>";

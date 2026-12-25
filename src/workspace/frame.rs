@@ -186,6 +186,7 @@ impl Workspace {
                 tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, cx| {
                     let menu = menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
+                        .menu("New scratch file…", Box::new(NewScratch))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
                         .menu("Find action…", Box::new(FindAction))
                         .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
@@ -358,6 +359,15 @@ impl Workspace {
             }))
             .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
                 self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
+            }))
+            .children((self.panel == Some(Panel::Hierarchy) || self.hierarchy.is_some()).then(|| {
+                self.toggle("toggle-hierarchy", icons::STRUCTURE, "Hierarchy".into(), Panel::Hierarchy, cx)
+            }))
+            .children((self.panel == Some(Panel::Bookmarks) || !self.bookmarks.is_empty()).then(|| {
+                self.toggle("toggle-bookmarks", icons::BOOKMARKS_WINDOW, "Bookmarks".into(), Panel::Bookmarks, cx)
+            }))
+            .children((self.panel == Some(Panel::Versions)).then(|| {
+                self.toggle("toggle-versions", icons::VERSIONS_WINDOW, "Local History".into(), Panel::Versions, cx)
             }))
             .children((!self.plugins.pages.is_empty()).then(|| {
                 self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)
