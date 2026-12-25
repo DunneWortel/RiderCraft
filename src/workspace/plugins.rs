@@ -9,7 +9,7 @@ use lsp_types::TextEdit;
 use ropey::Rope;
 use serde_json::{Value, json};
 
-use super::{code::Report, *};
+use super::{refactor::Report, *};
 use crate::{
     csharp::Edits,
     plugins::{self, API, Change, Event, Installed, Line, Plugin, Program, Reply, Request, Row, Topic},
@@ -348,6 +348,7 @@ impl Workspace {
             done: format!("{name} changed text"),
             failed: "Nothing was changed",
             refused: format!("{name} had nothing to change"),
+            ..Default::default()
         };
         let (tell, done) = oneshot::channel();
         self.carry_out_and(work, report, window, cx, move |result| {
@@ -458,7 +459,8 @@ fn edits(change: Change, open: Option<Rope>) -> Result<Option<Edits>> {
     if changes.is_empty() && !new {
         return Ok(None);
     }
-    Ok(Some(Edits { new: if new { vec![file.clone()] } else { Vec::new() }, files: vec![(file, changes)] }))
+    let new = if new { vec![file.clone()] } else { Vec::new() };
+    Ok(Some(Edits { new, files: vec![(file, changes)], ..Default::default() }))
 }
 
 const NOTE: &str = "The program of a plugin can do on this computer whatever you can. \

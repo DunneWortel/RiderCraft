@@ -17,6 +17,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 pub enum Severity {
     Error,
     Warning,
+    Suggestion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,12 +155,13 @@ fn pump(stream: impl Read + Send + 'static, tx: UnboundedSender<Event>) -> threa
 }
 
 impl Problem {
-    /// Errors and warnings only: the rest are hints, for the editor alone.
+    /// All but hints, which are for the editor alone.
     pub fn from_diagnostic(path: &Path, found: &lsp_types::Diagnostic) -> Option<Self> {
         Some(Self {
             severity: match found.severity? {
                 lsp_types::DiagnosticSeverity::ERROR => Severity::Error,
                 lsp_types::DiagnosticSeverity::WARNING => Severity::Warning,
+                lsp_types::DiagnosticSeverity::INFORMATION => Severity::Suggestion,
                 _ => return None,
             },
             path: path.to_path_buf(),

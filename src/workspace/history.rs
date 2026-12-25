@@ -30,6 +30,8 @@ pub(super) struct Log {
     limit: usize,
     filter: Entity<InputState>,
     pub selected: Option<String>,
+    /// The selected commit, which may be older than those in the list.
+    commit: Option<Commit>,
     /// What the selected commit changed, and its whole message.
     pub detail: Option<(Vec<Change>, String)>,
     file: Option<PathBuf>,
@@ -48,6 +50,7 @@ impl Log {
             lanes: Rc::default(),
             limit: PAGE,
             selected: None,
+            commit: None,
             detail: None,
             file: None,
             scroll: UniformListScrollHandle::new(),
@@ -60,6 +63,7 @@ impl Log {
 
     pub fn clear(&mut self) {
         (self.of, self.selected, self.detail, self.file) = (None, None, None, None);
+        self.commit = None;
         (self.commits, self.lanes, self.limit) = (Rc::default(), Rc::default(), PAGE);
     }
 }
@@ -68,8 +72,13 @@ fn color(lane: usize) -> Rgba {
     rgb(COLORS[lane % COLORS.len()])
 }
 
+pub(super) fn day(time: i64) -> String {
+    let Ok(time) = jiff::Timestamp::from_second(time) else { return String::new() };
+    time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d").to_string()
+}
+
 /// When something was, as short as can be.
-fn when(time: i64) -> String {
+pub(super) fn when(time: i64) -> String {
     let Ok(time) = jiff::Timestamp::from_second(time) else { return String::new() };
     let (time, now) = (time.to_zoned_datetime(jiff::tz::TimeZone::system()), jiff::ZonedDateTime::now());
     if time.date() == now.date() {
@@ -132,6 +141,7 @@ impl Workspace {
             return;
         }
         self.log.selected = Some(commit.id.clone());
+        self.log.commit = Some(commit.clone());
         (self.log.detail, self.log.file) = (None, None);
         cx.notify();
         let read = cx.background_spawn(async move { anyhow::Ok((repo.changes(&commit)?, repo.message(&commit.id)?)) });
@@ -146,6 +156,24 @@ impl Workspace {
             })
             .ok();
         });
+    }
+
+    /// Opens the log at a commit, whichever branch it is on.
+    pub(super) fn show_in_log(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.vcs.repo.clone() else { return };
+        self.show_log_of(None, window, cx);
+        let read = cx.background_spawn(async move { repo.log(Some(&id), 1) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(commit)) = read.await.map(|mut commits| commits.pop()) else { return };
+            this.update(cx, |this, cx| {
+                if let Some(at) = this.log.commits.iter().position(|other| other.id == commit.id) {
+                    this.log.scroll.scroll_to_item(at, ScrollStrategy::Center);
+                }
+                this.select_commit(commit, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn check_out_commit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,9 +380,7 @@ impl Workspace {
     fn render_commit_detail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quiet = cx.theme().muted_foreground;
         let panel = div().flex_none().w(px(340.)).h_full().border_l_1().border_color(look::FRAME.rgb()).flex().flex_col();
-        let selected = self.log.selected.as_ref();
-        let commit = self.log.commits.iter().find(|commit| Some(&commit.id) == selected);
-        let Some(commit) = commit.cloned() else {
+        let Some(commit) = self.log.commit.clone() else {
             let text = div().flex_1().flex().items_center().justify_center().text_color(quiet);
             return panel.child(text.child("Select a commit to see its changes"));
         };
