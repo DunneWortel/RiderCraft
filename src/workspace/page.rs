@@ -8,7 +8,7 @@ use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{
         EditorState, GutterColumn, GutterStyle, InputEdit, InputHitArea, RangeDecoration, RangeDecorationStyle,
-        RangeDecorationCollection, Rope, RopeExt as _, Spacer, SpacerProvider, TextDecoration,
+        RangeDecorationCollection, Rope, RopeExt as _, Spacer, SpacerProvider, TextDecoration, ToggleCodeActions,
         TextDecorationCollection,
     },
 };
@@ -205,9 +205,19 @@ pub(super) struct Stops {
     fills: RangeDecorationCollection,
     bold: TextDecorationCollection,
     reassigned: TextDecorationCollection,
+    same: RangeDecorationCollection,
 }
 
 impl Stops {
+    /// Colors where a name is used, and whether it gets a value there.
+    pub fn mark(&self, places: &[(Range<usize>, bool)], cx: &mut App) {
+        let place = |(range, written): &(Range<usize>, bool)| {
+            let color = if *written { look::SAME_WRITTEN } else { look::SAME };
+            RangeDecoration::new(range.clone()).with_color(color.rgb().into()).with_style(RangeDecorationStyle::Fill)
+        };
+        self.same.set(places.iter().map(place).collect(), cx);
+    }
+
     /// Underlines variables that change.
     pub fn underline(&self, places: Vec<Range<usize>>, cx: &mut App) {
         let line = UnderlineStyle { thickness: px(1.), color: None, wavy: false };
@@ -261,6 +271,7 @@ pub(super) fn tint(editor: &mut EditorState, cx: &mut Context<EditorState>) {
 
 pub(super) fn stops(editor: &mut EditorState, cx: &mut Context<EditorState>) -> Stops {
     Stops {
+        same: editor.create_range_decorations_collection(Vec::new(), cx),
         fills: editor.create_range_decorations_collection(Vec::new(), cx),
         bold: editor.create_decorations_collection(Vec::new(), cx),
         reassigned: editor.create_decorations_collection(Vec::new(), cx),
@@ -366,13 +377,16 @@ impl Workspace {
                 let Some(document) = self.documents.get(self.active) else { return };
                 let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
-                if left && entry && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.) {
+                let icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
+                let bulb = self.bulb(&document.editor).is_some_and(|(at, _)| at == row);
+                let editor = document.editor.clone();
+                if icon && entry {
                     self.start(Task::Run, window, cx);
-                } else if left
-                    && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.)
-                    && self.offer_tests(row, event.position, window, cx)
-                {
+                } else if icon && self.offer_tests(row, event.position, window, cx) {
                     // The menu does the rest.
+                } else if icon && bulb {
+                    editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    window.dispatch_action(Box::new(ToggleCodeActions), cx);
                 } else if !self.click_gutter(row, event.button, window, cx) {
                     return;
                 }
@@ -412,6 +426,7 @@ impl Workspace {
         let inter = font(cx.theme().font_family.clone());
         let covers = !self.coverage.hidden;
         let outcomes = self.tests.outcomes.clone();
+        let bulb = self.bulb(&document.editor);
         let paint = move |whole_area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let app: &App = cx;
             let state = editor.read(app);
@@ -537,6 +552,13 @@ impl Workspace {
                         }),
                     };
                     stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
+                }
+                // Where nothing else is.
+                let free = |row| at != Some(row) && found.entry != Some(row) && marked != Some(row);
+                if let Some((row, color)) = bulb.filter(|(row, _)| free(*row))
+                    && let Some(y) = middle(row)
+                {
+                    stamp(window, point(left + px(ICON), y), 14., icons::BULB.path(), color, app);
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };

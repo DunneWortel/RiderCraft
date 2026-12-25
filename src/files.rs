@@ -1,6 +1,9 @@
 //! Makes, renames and deletes what the explorer lists, on disk and in the files that name it.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, ensure};
 
@@ -113,28 +116,82 @@ fn code(kind: Kind, name: &str, namespace: Option<&str>) -> String {
     if cfg!(windows) { text.replace('\n', "\r\n") } else { text }
 }
 
-/// Gives a file or folder another name, also where the solution and its projects mention it.
-pub fn rename(from: &Path, name: &str, solution: &Solution) -> Result<PathBuf> {
-    check_name(name)?;
-    let to = from.with_file_name(name);
-    // Only the case may change, where that makes no other file.
+
+/// Whether something can get that path. Only the case may change, where that
+/// makes no other file.
+pub fn is_free(from: &Path, to: &Path) -> bool {
     let same = to.to_string_lossy().to_lowercase() == from.to_string_lossy().to_lowercase();
-    ensure!(!to.exists() || (same && to != from), "{} is there already", to.display());
+    !to.exists() || (same && to != from)
+}
+
+/// Gives a file or folder another path, also where the solution and its projects mention it.
+pub fn relocate(from: &Path, to: &Path, solution: &Solution) -> Result<()> {
+    ensure!(is_free(from, to), "{} is there already", to.display());
     let mentions = std::iter::once(&solution.path).chain(solution.projects.iter().map(|p| &p.path));
     let mut changed = Vec::new();
     for file in mentions {
         // One that is moved itself keeps its distance to the others.
         let Some(base) = file.parent().filter(|base| !base.starts_with(from)) else { continue };
         let Ok(text) = std::fs::read_to_string(file) else { continue };
-        if let Some(new) = repoint(&text, base, from, &to) {
-            changed.push((if file == from { to.clone() } else { file.clone() }, new));
+        if let Some(new) = repoint(&text, base, from, to) {
+            changed.push((if file == from { to.to_path_buf() } else { file.clone() }, new));
         }
     }
-    std::fs::rename(from, &to).with_context(|| format!("renaming {}", from.display()))?;
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::rename(from, to).with_context(|| format!("renaming {}", from.display()))?;
     for (file, text) in changed {
         std::fs::write(&file, text).with_context(|| format!("changing {}", file.display()))?;
     }
-    Ok(to)
+    Ok(())
+}
+
+/// The types that stand in no other type, and where their names are.
+pub fn types(text: &str) -> Vec<(String, Range<usize>)> {
+    fn read(node: tree_sitter::Node, text: &str, found: &mut Vec<(String, Range<usize>)>) {
+        for child in node.children(&mut node.walk()) {
+            match child.kind() {
+                "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration"
+                | "enum_declaration" | "delegate_declaration" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        found.push((text[name.byte_range()].to_string(), name.byte_range()));
+                    }
+                }
+                "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {
+                    read(child, text, found)
+                }
+                kind if kind.starts_with("preproc_") => read(child, text, found),
+                _ => {}
+            }
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    let mut found = Vec::new();
+    if parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).is_ok()
+        && let Some(tree) = parser.parse(text, None)
+    {
+        read(tree.root_node(), text, &mut found);
+    }
+    found
+}
+
+/// What a C# file is called after its type `old` became `new`, if it was
+/// named after it, such as `User.cs` or `User.Names.cs`.
+pub fn follow(path: &Path, old: &str, new: &str) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix(old)?;
+    (rest.starts_with('.') && rest.ends_with(".cs")).then(|| path.with_file_name(format!("{new}{rest}")))
+}
+
+/// The type to rename when a C# file gets the name `new`: its old name, where
+/// that is in the text, and its new one.
+pub fn renamed_type(path: &Path, new: &str, text: &str) -> Option<(String, Range<usize>, String)> {
+    let old = path.file_name()?.to_str()?.split('.').next()?.to_string();
+    let to = new.split('.').next()?.to_string();
+    let fits = is_identifier(&to) && to != old && follow(path, &old, &to)? == path.with_file_name(new);
+    let (_, at) = types(text).into_iter().find(|(name, _)| *name == old).filter(|_| fits)?;
+    Some((old, at, to))
 }
 
 /// Has the quoted paths of a file lead to where something moved, if any did.
@@ -249,6 +306,24 @@ mod tests {
         let text = code(Kind::Interface, "IUser", Some("App")).replace("\r\n", "\n");
         assert_eq!(text, "namespace App;\n\npublic interface IUser\n{\n}\n");
         assert_eq!(code(Kind::Record, "User", None).trim_end(), "public record User();");
+    }
+
+    #[test]
+    fn files_go_with_their_types() {
+        let text = "namespace A;\n#if X\nclass User { class Inner; }\n#endif\nenum Kind { One }\nrecord Point(int X);\n";
+        let names: Vec<_> = types(text).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["User", "Kind", "Point"]);
+        assert_eq!(types("namespace A.B { interface IUser; }")[0].0, "IUser");
+
+        let path = Path::new("App/User.Names.cs");
+        assert_eq!(follow(path, "User", "Person"), Some("App/Person.Names.cs".into()));
+        assert_eq!(follow(path, "Use", "Person"), None);
+        let (old, at, new) = renamed_type(path, "Person.Names.cs", text).unwrap();
+        assert_eq!((&*old, &text[at], &*new), ("User", "User", "Person"));
+        for other in ["User.Other.cs", "Person.cs", "2.Names.cs", "Person.Names.txt"] {
+            assert_eq!(renamed_type(path, other, text), None, "{other}");
+        }
+        assert_eq!(renamed_type(Path::new("Other.cs"), "Person.cs", text), None);
     }
 
     #[test]

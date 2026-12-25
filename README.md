@@ -136,8 +136,7 @@ Microsoft's symbol server or NuGet's, and keeps them for the next time. Tasks ca
 as a graph of what waits for what. That graph and the threads' stacks zoom with Ctrl and the wheel,
 Ctrl+= and Ctrl+-; Ctrl+0 fits all of it, and Ctrl+Space goes to the current frame.
 
-Stopping a program
-that RiderCraft attached to lets it run on.
+Stopping a program that RiderCraft attached to lets it run on.
 
 ### Tests
 
@@ -174,7 +173,14 @@ The settings also have a light theme, and the Keymap page, where every command c
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
 
-Undo takes a rename back only in open files, and nothing warns about a new name that is already taken.
+Undo takes a rename back only in open files, and does not move files back.
+
+### Refactoring
+
+A rename takes files along that are named after the type, and asks first if it would bring new errors.
+**Preview** in its window shows all changes before they are made; a setting does that for every
+refactoring. Where the cursor rests, a light bulb shows that Alt+Enter has something to offer: yellow
+for a fix, red if there is an error, gray for a refactoring.
 
 ### Plugins
 

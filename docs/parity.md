@@ -11,7 +11,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | --- | --- | --- |
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
-| Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file does not rename its class, and files are not moved by dragging | window, test |
+| Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file offers to rename its type. Files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |
 | Split editor | Two sides, next to or above each other; no more than two, and tabs are not dragged | window, test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
@@ -24,12 +24,14 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Errors while typing, problems list | Yes | window |
 | Search everywhere | Types, members and files; no actions or settings | window, test, server |
 | Find usages | Yes; not grouped by kind of use | window, test, server |
-| Rename | Whole solution; no conflict warning, does not rename the file | window, test, server |
+| Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
+| Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
+| Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |
 | Format file | Yes | test, server |
 | Lines, comments and selections | Comment lines or blocks, repeat and move lines, select the next or every place with the same text, grow a selection by syntax (by words and lines outside C#) | test |
 | Find in files | Case, whole words, regular expressions; no file mask | window, test |
 | Replace in files | All matches at once, with .NET groups; not one by one | window, test |
-| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; no preview, no light bulb; cannot rename or move files | window, test, server |
+| Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |
 | Go to implementation, file structure | Yes | window, test, server |
 | Build, test | Through `dotnet`, as text output | window |

@@ -62,6 +62,9 @@ pub const LIVE: Shade = Shade(0x5fb865, 0x4e9d6c);
 /// innermost call, and in its callers.
 pub const STOP: Shade = Shade(0xdb5c5c, 0xdb3b4b);
 pub const STOP_LINE: Shade = Shade(0x4a2421, 0xfae6e6);
+/// Behind the name at the cursor wherever it is used, and where it gets a value.
+pub const SAME: Shade = Shade(0x373b39, 0xedebfc);
+pub const SAME_WRITTEN: Shade = Shade(0x402f33, 0xfce8f4);
 pub const AT: Shade = Shade(0xf2c55c, 0xffaf0f);
 pub const AT_LINE: Shade = Shade(0x6b4c1b, 0xffe8a8);
 pub const CALLER_LINE: Shade = Shade(0x2b3a4f, 0xd4e2ff);

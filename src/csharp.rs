@@ -22,7 +22,7 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, Task, Window, px};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
-    CompletionTriggerKind, Diagnostic, Documentation, Hover, InlayHint, InlayHintKind, InlayHintLabel, Location, LocationLink, ParameterLabel,
+    CompletionTriggerKind, Diagnostic, DocumentHighlight, DocumentHighlightKind, Documentation, Hover, InlayHint, InlayHintKind, InlayHintLabel, Location, LocationLink, ParameterLabel,
     Position, SemanticTokenType, SemanticTokens, SemanticTokensLegend, SignatureHelp,
     SignatureInformation, TextEdit,
 };
@@ -235,6 +235,27 @@ impl Buffer {
         }
     }
 
+    /// Every place in the file that is about the symbol at `offset`, and
+    /// whether it gets a value there.
+    pub fn same(
+        &self,
+        text: &Rope,
+        offset: usize,
+    ) -> impl Future<Output = Result<Vec<(Range<usize>, bool)>>> + use<> {
+        let answer = self.ask_at("textDocument/documentHighlight", text, offset);
+        let text = text.clone();
+        async move {
+            let found: Option<Vec<DocumentHighlight>> = serde_json::from_value(answer.await?)?;
+            let read = |place: DocumentHighlight| {
+                let written = place.kind == Some(DocumentHighlightKind::WRITE);
+                Ok((to_bytes(&text, place.range)?, written))
+            };
+            let mut found = found.unwrap_or_default().into_iter().map(read).collect::<Result<Vec<_>>>()?;
+            found.sort_by_key(|(place, _)| place.start);
+            Ok(found)
+        }
+    }
+
     /// Everything declared in the file, as nested `DocumentSymbol`s.
     pub fn members(&self, text: &Rope) -> impl Future<Output = Result<Value>> + use<> {
         self.ask("textDocument/documentSymbol", text, json!({}))
@@ -390,6 +411,9 @@ pub struct Edits {
     pub files: Vec<(PathBuf, Vec<TextEdit>)>,
     /// Those of `files` that are not there yet.
     pub new: Vec<PathBuf>,
+    /// Files that get another path, after their text has changed.
+    pub moves: Vec<(PathBuf, PathBuf)>,
+    pub gone: Vec<PathBuf>,
 }
 
 impl Edits {
@@ -400,27 +424,52 @@ impl Edits {
         }
         // One file can come more than once, as a part of several projects.
         let mut files = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
-        let mut new = Vec::new();
-        for change in edit["documentChanges"].as_array().context("an answer without changes")? {
-            let kind = change["kind"].as_str();
-            ensure!(matches!(kind, None | Some("create")), "moving and deleting files is not supported yet");
-            let uri = if kind.is_some() { &change["uri"] } else { &change["textDocument"]["uri"] };
+        let (mut new, mut gone) = (Vec::new(), Vec::new());
+        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let read = |uri: &Value| {
             let uri = uri.as_str().context("a change without a file")?;
-            let path = lsp::path(uri).with_context(|| format!("{uri} is not a file"))?;
-            let edits = files.entry(path.clone()).or_default();
-            if kind.is_some() {
-                new.push(path);
-            } else {
-                edits.extend(serde_json::from_value::<Vec<TextEdit>>(change["edits"].clone())?);
+            lsp::path(uri).with_context(|| format!("{uri} is not a file"))
+        };
+        for change in edit["documentChanges"].as_array().context("an answer without changes")? {
+            // What comes after a move calls the file by its new name.
+            let first = |path: PathBuf, moves: &[(PathBuf, PathBuf)]| {
+                moves.iter().find(|(_, to)| *to == path).map(|(from, _)| from.clone()).unwrap_or(path)
+            };
+            match change["kind"].as_str() {
+                None => {
+                    let path = first(read(&change["textDocument"]["uri"])?, &moves);
+                    let edits = serde_json::from_value::<Vec<TextEdit>>(change["edits"].clone())?;
+                    files.entry(path).or_default().extend(edits);
+                }
+                Some("create") => {
+                    let path = read(&change["uri"])?;
+                    files.entry(path.clone()).or_default();
+                    new.push(path);
+                }
+                Some("rename") => {
+                    let from = first(read(&change["oldUri"])?, &moves);
+                    let to = read(&change["newUri"])?;
+                    ensure!(!new.contains(&from), "a new file that moves at once");
+                    moves.retain(|(old, _)| *old != from);
+                    if from != to {
+                        moves.push((from, to));
+                    }
+                }
+                Some("delete") => gone.push(first(read(&change["uri"])?, &moves)),
+                Some(kind) => anyhow::bail!("the server wants to {kind} a file, which is not supported"),
             }
         }
-        files.retain(|path, edits| !edits.is_empty() || new.contains(path));
-        new.sort();
-        new.dedup();
-        if files.is_empty() {
+        files.retain(|path, edits| (!edits.is_empty() || new.contains(path)) && !gone.contains(path));
+        moves.retain(|(from, _)| !gone.contains(from));
+        for list in [&mut new, &mut gone] {
+            list.sort();
+            list.dedup();
+        }
+        new.retain(|path| files.contains_key(path));
+        if files.is_empty() && moves.is_empty() && gone.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self { files: files.into_iter().collect(), new }))
+        Ok(Some(Self { files: files.into_iter().collect(), new, moves, gone }))
     }
 }
 

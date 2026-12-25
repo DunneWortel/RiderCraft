@@ -96,6 +96,12 @@ pub struct Settings {
     pub changes: bool,
     pub update: Update,
     pub side_by_side: bool,
+    /// Shows what a rename or a fix changes before it does.
+    pub preview_refactorings: bool,
+    /// The light bulb, where something can be fixed or refactored.
+    pub bulb: bool,
+    /// Marks the other uses of the name at the cursor.
+    pub mark_same: bool,
     /// Lists the commits before they are pushed.
     pub ask_push: bool,
     pub show_output: bool,
@@ -131,6 +137,9 @@ impl Default for Settings {
             changes: true,
             update: Update::Ask,
             side_by_side: true,
+            preview_refactorings: false,
+            bulb: true,
+            mark_same: true,
             ask_push: true,
             show_output: true,
             show_problems: true,

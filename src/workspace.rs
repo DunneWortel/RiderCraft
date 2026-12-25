@@ -67,6 +67,8 @@ mod find;
 mod frame;
 mod graph;
 mod hint;
+mod refactor;
+mod rest;
 mod keymap;
 mod packages;
 mod page;
@@ -308,6 +310,7 @@ pub struct Workspace {
     /// What a program that is about to run waits for.
     starting: Option<gpui_kit::Task<()>>,
     hint: Option<Hint>,
+    rest: rest::Rest,
     job: Option<(Task, Job)>,
     notices: Notices,
     /// The settings, while they are open.
@@ -379,6 +382,7 @@ impl Workspace {
             running: None,
             starting: None,
             hint: None,
+            rest: Default::default(),
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),

@@ -110,6 +110,9 @@ const SECTIONS: &[Section] = &[
             row("Show indent guides", "", Kind::Flag(|s| &mut s.guides)),
             row("Show the right margin", "", Kind::Flag(|s| &mut s.margin)),
             row("Right margin, in columns:", "", Kind::Number(MARGIN)),
+            row("Mark the uses of the name at the cursor", "", Kind::Flag(|s| &mut s.mark_same)),
+            row("Show a light bulb where code can be fixed or refactored", "", Kind::Flag(|s| &mut s.bulb)),
+            row("Show what a refactoring changes before it does", "", Kind::Flag(|s| &mut s.preview_refactorings)),
         ],
     },
     Section {

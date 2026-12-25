@@ -138,7 +138,7 @@ impl Client {
                         "workspace": {
                             "configuration": true,
                             "workspaceFolders": true,
-                            "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create"] },
+                            "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] },
                             "diagnostics": { "refreshSupport": true },
                             "semanticTokens": { "refreshSupport": true },
                             "inlayHint": { "refreshSupport": true },
@@ -394,6 +394,33 @@ mod tests {
             assert_eq!(files.len(), 2);
             assert_eq!(after("Greeter.cs", code), code.replace("Greeter ", "Greeters "));
             assert_eq!(after("Use.cs", using), using.replace("Greeter", "Greeters"));
+
+            // What a rename breaks shows when the files have their new texts
+            // for a moment, one of them not open otherwise.
+            let old = ropey::Rope::from_str(code);
+            let passing = Buffer::open(client.clone(), uri(&dir.join("Greeter.cs")).unwrap(), &old);
+            let before = (passing.diagnostics(&old), buffer.diagnostics(&text));
+            let new = ropey::Rope::from_str(&code.replace("Greeter ", "Color "));
+            let used = ropey::Rope::from_str(&using.replace("Greeter", "Color"));
+            passing.sync(&new);
+            buffer.sync(&used);
+            let after = (passing.diagnostics(&new), buffer.diagnostics(&used));
+            passing.sync(&old);
+            buffer.sync(&text);
+            passing.close();
+            let errors = |found: Vec<lsp_types::Diagnostic>| {
+                let errors = found.into_iter().filter(|one| one.severity == Some(lsp_types::DiagnosticSeverity::ERROR));
+                errors.map(|one| one.message).collect::<Vec<_>>()
+            };
+            assert_eq!(errors(before.0.await.unwrap()), [""; 0]);
+            assert_eq!(errors(before.1.await.unwrap()), [""; 0]);
+            let found = [errors(after.0.await.unwrap()), errors(after.1.await.unwrap())].concat();
+            assert!(found.iter().any(|message| message.contains("already contains a definition for 'Color'")), "{found:?}");
+            assert_eq!(errors(buffer.diagnostics(&text).await.unwrap()), [""; 0]);
+
+            let other = using.rfind("Greeter").unwrap();
+            let same: Vec<_> = buffer.same(&text, at).await.unwrap().into_iter().map(|(place, _)| place).collect();
+            assert_eq!(same, [at..at + 7, other..other + 7]);
 
             let edits = buffer.format(&text).await.unwrap();
             let neat = csharp::apply(using, &csharp::changes(&text, &edits).unwrap());

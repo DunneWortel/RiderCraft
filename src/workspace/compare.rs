@@ -4,7 +4,7 @@ use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffFile, DiffHunkSeparator, DiffLinePosition, DiffMode, DiffSide, DiffState,
 };
 
-use super::*;
+use super::{refactor::Plan, *};
 use crate::git::{self, Change, Commit, Kind};
 
 actions!([NextChange, PreviousChange]);
@@ -19,12 +19,15 @@ pub(super) enum Source {
     Now(Change),
     /// The file in a commit, with the one before that.
     Then(Commit, Change),
+    /// Files as they are, with what a refactoring would make of them.
+    Planned(String),
 }
 
 impl Source {
-    fn change(&self) -> &Change {
+    fn change(&self) -> Option<&Change> {
         match self {
-            Self::Now(change) | Self::Then(_, change) => change,
+            Self::Now(change) | Self::Then(_, change) => Some(change),
+            Self::Planned(_) => None,
         }
     }
 }
@@ -37,15 +40,17 @@ pub(super) struct Compare {
     pub state: Entity<DiffState>,
     pub sides: Option<Sides>,
     pub folded: bool,
+    plan: Option<Plan>,
     _read: gpui_kit::Task<()>,
 }
 
 impl Compare {
     fn title(&self) -> String {
-        let name = self.source.change().path.file_name().unwrap_or_default().to_string_lossy();
+        let name = |change: &Change| change.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match &self.source {
-            Source::Now(_) => format!("Diff {name}"),
-            Source::Then(commit, _) => format!("{name} ({})", short(&commit.id)),
+            Source::Now(change) => format!("Diff {}", name(change)),
+            Source::Then(commit, change) => format!("{} ({})", name(change), short(&commit.id)),
+            Source::Planned(_) => "Preview".into(),
         }
     }
 }
@@ -72,10 +77,41 @@ impl Workspace {
             let lines = folded.then_some(AROUND);
             let state = cx.new(|cx| DiffState::new([], cx).with_mode(mode).with_context_lines(lines));
             let _read = gpui_kit::Task::ready(());
-            self.compare = Some(Compare { source, state, sides: None, folded, _read });
+            self.drop_plan(cx);
+            self.compare = Some(Compare { source, state, sides: None, folded, plan: None, _read });
             self.reread_change(cx);
         }
         self.activate(self.documents.len(), window, cx);
+    }
+
+    /// Shows what a refactoring would change, until it is applied or closed.
+    pub(super) fn compare_plan(
+        &mut self,
+        plan: Plan,
+        title: String,
+        files: Vec<DiffFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if Settings::of(cx).side_by_side { DiffMode::Split } else { DiffMode::Unified };
+        let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode).with_context_lines(Some(AROUND)));
+        let _read = gpui_kit::Task::ready(());
+        self.compare =
+            Some(Compare { source: Source::Planned(title), state, sides: None, folded: true, plan: Some(plan), _read });
+        self.activate(self.documents.len(), window, cx);
+    }
+
+    /// Says that a refactoring that was only shown will not happen.
+    fn drop_plan(&mut self, cx: &mut Context<Self>) {
+        if let Some(plan) = self.compare.as_mut().and_then(|compare| compare.plan.take()) {
+            self.set_status(plan.failed(), cx);
+        }
+    }
+
+    pub(super) fn apply_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.compare.as_mut().and_then(|compare| compare.plan.take()) else { return };
+        self.close_change(window, cx);
+        self.carry(plan, window, cx);
     }
 
     /// Reads both sides again, and leaves the tab alone if they are the same.
@@ -83,11 +119,11 @@ impl Workspace {
         let (Some(compare), Some(repo)) = (&mut self.compare, self.vcs.repo.clone()) else { return };
         let source = compare.source.clone();
         let old = compare.sides.clone();
+        let Some(change) = source.change().cloned() else { return };
         let read = cx.background_spawn(async move {
-            let change = source.change();
             let before = change.from.as_ref().unwrap_or(&change.path);
             let sides = match &source {
-                Source::Now(_) => [repo.text("HEAD", before), std::fs::read(&change.path).ok()],
+                Source::Now(_) | Source::Planned(_) => [repo.text("HEAD", before), std::fs::read(&change.path).ok()],
                 Source::Then(commit, _) => {
                     let parent = commit.parents.first();
                     [parent.and_then(|parent| repo.text(parent, before)), repo.text(&commit.id, &change.path)]
@@ -123,6 +159,7 @@ impl Workspace {
     pub(super) fn close_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.comparing();
         let active = self.leave(self.documents.len());
+        self.drop_plan(cx);
         self.compare = None;
         self.active = active;
         self.settle();
@@ -152,8 +189,8 @@ impl Workspace {
 
     /// Opens the file itself, at a line counted from 1.
     fn open_changed(&mut self, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(compare) = &self.compare else { return };
-        let path = compare.source.change().path.clone();
+        let Some(change) = self.compare.as_ref().and_then(|compare| compare.source.change()) else { return };
+        let path = change.path.clone();
         if !path.exists() {
             return self.set_status(format!("{} no longer exists", path.display()), cx);
         }
@@ -193,13 +230,19 @@ impl Workspace {
         let split = compare.state.read(cx).mode() == DiffMode::Split;
         let folded = compare.folded;
         let change = compare.source.change();
-        let (before, after) = match &compare.source {
-            Source::Now(_) => ("Last commit".to_string(), "Your version".to_string()),
+        let path = change.map(|change| self.within(&change.path)).unwrap_or_default();
+        let about = match &compare.source {
+            Source::Now(_) => format!("Last commit  →  Your version   {path}"),
             Source::Then(commit, _) => {
                 let parent = commit.parents.first().map(|parent| short(parent).to_string());
-                (parent.unwrap_or_default(), short(&commit.id).to_string())
+                format!("{}  →  {}   {path}", parent.unwrap_or_default(), short(&commit.id))
+            }
+            Source::Planned(title) => {
+                let count = compare.state.read(cx).files().len();
+                format!("{title}: {}", super::vcs::count(count, "file"))
             }
         };
+        let planned = change.is_none();
         let hunks = match &compare.sides {
             Some(Ok(_)) => {
                 let state = compare.state.read(cx);
@@ -207,6 +250,17 @@ impl Workspace {
             }
             _ => None,
         };
+        let decide = planned.then(|| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(Button::new("apply-plan").small().primary().label("Apply").on_click(
+                    cx.listener(|this, _, window, cx| this.apply_plan(window, cx)),
+                ))
+                .child(Button::new("cancel-plan").small().label("Cancel").on_click(
+                    cx.listener(|this, _, window, cx| this.close_change(window, cx)),
+                ))
+        });
         let step = |id, icon, tooltip, forward| {
             button(id, icon, tooltip)
                 .on_click(cx.listener(move |this, _, window, cx| this.step_change(forward, window, cx)))
@@ -223,10 +277,12 @@ impl Workspace {
             .border_color(look::FRAME.rgb())
             .child(step("change-before", icons::UP, keymap::tip("Previous difference", &PreviousChange, cx), false))
             .child(step("change-after", icons::DOWN, keymap::tip("Next difference", &NextChange, cx), true))
-            .child(
-                button("change-source", icons::EDIT, "Jump to source")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_changed(None, window, cx))),
-            )
+            .when(!planned, |bar| {
+                bar.child(
+                    button("change-source", icons::EDIT, "Jump to source")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_changed(None, window, cx))),
+                )
+            })
             .child(
                 button("change-split", icons::SPLIT, "Side by side").selected(split).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -255,8 +311,9 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_color(quiet)
-                    .child(format!("{before}  →  {after}   {}", self.within(&change.path))),
+                    .child(about),
             )
+            .children(decide)
             .children(hunks.map(|(added, removed)| {
                 div()
                     .flex()
@@ -269,6 +326,14 @@ impl Workspace {
             div().size_full().flex().items_center().justify_center().text_color(quiet).child(text).into_any_element()
         };
         let body = match &compare.sides {
+            None if planned => look::code(div(), cx)
+                .size_full()
+                .child(
+                    Diff::new(&compare.state)
+                        .hunk_separator(DiffHunkSeparator::LineInfo)
+                        .change_indicator(DiffChangeIndicator::Bars),
+                )
+                .into_any_element(),
             None => said("Reading…"),
             Some(Err(why)) => said(why),
             Some(Ok([None, None])) => said("The file does not exist here"),
@@ -277,7 +342,7 @@ impl Workspace {
             Some(Ok(_)) if compare.state.read(cx).files().is_empty() => said("The file is empty"),
             Some(Ok(_)) => {
                 let this = cx.entity().downgrade();
-                let there = change.kind != Kind::Deleted;
+                let there = change.is_some_and(|change| change.kind != Kind::Deleted);
                 look::code(div(), cx)
                     .size_full()
                     .child(

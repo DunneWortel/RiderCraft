@@ -109,6 +109,7 @@ glyphs! {
     READY = 16. "own/ready",
     // Running and debugging.
     RUN = 16. "own/run",
+    BULB = 16. "own/bulb",
     RERUN = 16. "expui/run/rerun",
     ERROR = 16. "expui/status/error",
     WARNING = 16. "own/warning",
