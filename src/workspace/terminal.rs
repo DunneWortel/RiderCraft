@@ -11,6 +11,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{Panel, View, Workspace, chosen_tab, frame, lit};
+// Coverage and the profiler look for it here.
+pub(super) use super::runs::How;
 use crate::{
     icons, look,
     terminal::{Event, Terminal},

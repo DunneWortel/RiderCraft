@@ -115,7 +115,8 @@ main menu.
 The list beside the run button has a configuration for each profile in `launchSettings.json`, or for
 each project that has none. **Edit Configurations…** in it changes their arguments, working directory,
 environment and framework, or makes your own. The program runs in a terminal, where it can ask you for
-input.
+input. Several can run beside each other: each has a tab in the Run panel, and Stop asks which one to
+end. Only one is debugged at a time.
 
 ### Packages
 

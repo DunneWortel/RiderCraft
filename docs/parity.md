@@ -43,11 +43,11 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Parameter info | Yes | window, test, server |
 | Go to implementation, file structure | Yes | window, test, server |
 | Build, test | Through `dotnet`, as text output | window |
-| Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; one at a time | window, test |
+| Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; several beside each other, each in a tab with stop, rerun and close; Stop asks which one; one configuration does not run twice at once, it asks to start again | test |
 | Run configurations | One for each launch profile, and own ones with arguments, folder, environment and framework; for .NET projects only, not for several at once or for steps before the start | window, test |
 | Test explorer | Tests of xUnit, NUnit, MSTest and TUnit, found in the code by their attributes; results by class, failures first; run, debug or cover from the list, the marks beside the code or the menu; by class only, no own test sessions, and no results with Microsoft.Testing.Platform | test, `dotnet test` |
 | Files changed by other programs | Reload when the window is used again, or ask which version to keep | window, test |
-| Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all | window, test, .NET 8, 10 and 11 |
+| Debugger | Breakpoints with conditions and hit counts, or that print instead of stopping; stepping, run to cursor, jump to cursor, threads, calls, values and changing them, also shown in the code; watches; stops at unhandled exceptions or at all; one debugged program at a time, beside any number of running ones | window, test, .NET 8, 10 and 11 |
 | Changing code while debugging | Changed and added methods, also in libraries; other changes need a restart | window, test |
 | Attach to process | .NET programs of this user, the solution's own first; stopping lets the program run on | window, test |
 | Debugging tests | All or selected, also with Microsoft.Testing.Platform; several test programs one after another; also from the editor | window, test |

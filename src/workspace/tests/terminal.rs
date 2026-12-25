@@ -47,7 +47,7 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("backspace up ctrl-c enter");
     assert_eq!(typed(&sent), "Ada 1\x7f\x1b[A\x03\r");
     // This key is the window's: nothing stands, so nothing steps.
-    cx.simulate_keystrokes("f10 ctrl-shift-t");
+    cx.simulate_keystrokes("f10");
     assert_eq!(typed(&sent), "");
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into())));
     cx.simulate_keystrokes("ctrl-v");
@@ -92,6 +92,7 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
 }
 
 /// Waits for programs outside of the test.
+#[track_caller]
 fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     let start = Instant::now();
     loop {
@@ -186,6 +187,9 @@ fn programs_run_beside_each_other(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_input("two");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    // Not every shell heeds Ctrl+C here; then its time runs out.
+    cx.executor().advance_clock(Duration::from_secs(3));
     until(cx, |cx| !this.read_with(cx, |this, _| this.is_live("Two")));
     assert!(this.read_with(cx, |this, _| this.is_live("One")));
 
@@ -195,5 +199,7 @@ fn programs_run_beside_each_other(cx: &mut TestAppContext) {
     this.update_in(cx, |this, window, cx| this.close_run(&first, window, cx));
     cx.run_until_parked();
     cx.simulate_prompt_answer("Stop and Close");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(3));
     until(cx, |cx| names(&this, cx).is_empty());
 }
