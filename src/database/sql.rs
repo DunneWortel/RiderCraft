@@ -246,9 +246,19 @@ pub fn statements(text: &str, kind: Option<Kind>) -> Vec<Range<usize>> {
     found
 }
 
+/// The statement that is meant with the cursor at `at`: the one it is in, or
+/// the last one before it on its line, or else the next one.
+pub fn statement_at(text: &str, kind: Option<Kind>, at: usize) -> Option<Range<usize>> {
+    let all = statements(text, kind);
+    let inside = all.iter().find(|range| (range.start..=range.end).contains(&at));
+    let before = || all.iter().rfind(|range| range.end <= at && !text[range.end..at].contains('\n'));
+    let next = || all.iter().find(|range| range.start > at);
+    inside.or_else(before).or_else(next).or(all.last()).cloned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{inks, statements};
+    use super::{inks, statement_at, statements};
     use crate::{database::Kind, paint::Ink};
 
     fn split(text: &str, kind: Kind) -> Vec<&str> {
@@ -261,6 +271,15 @@ mod tests {
         assert_eq!(split(text, Kind::Sqlite), ["select ';'", "select 2 /* ; */ from \"a;b\"", "select 3"]);
         assert_eq!(split("begin; select 1; end; select 2", Kind::Postgres), ["begin", "select 1", "end", "select 2"]);
         assert_eq!(split("", Kind::Sqlite), [""; 0]);
+    }
+
+    #[test]
+    fn the_cursor_means_a_statement() {
+        let text = "select 1;  \n\nselect 2;\n\n";
+        let at = |at: usize| statement_at(text, None, at).map(|range| &text[range]);
+        assert_eq!([at(0), at(8), at(10)], [Some("select 1"); 3]);
+        assert_eq!([at(12), at(13), at(text.len())], [Some("select 2"); 3]);
+        assert_eq!(statement_at(" \n", None, 1), None);
     }
 
     #[test]

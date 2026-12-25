@@ -36,7 +36,10 @@ struct Used<'a> {
 /// What fits at `at`, and what of the text it takes the place of.
 pub fn complete(text: &str, at: usize, kind: Kind, catalog: &Catalog) -> (Range<usize>, Vec<Offer>) {
     let nothing = (at..at, Vec::new());
-    let range = sql::statements(text, Some(kind)).into_iter().find(|range| (range.start..=range.end).contains(&at));
+    let range = sql::statements(text, Some(kind)).into_iter().rfind(|range| range.start <= at);
+    let ended = |end: usize| end < at && sql::tokens(&text[end..at], Some(kind)).iter().any(|(_, sort)| *sort != Sort::Comment);
+    // With what follows a statement that nothing ends yet.
+    let range = range.filter(|range| !ended(range.end)).map(|range| range.start..range.end.max(at));
     let start = range.as_ref().map_or(at, |range| range.start);
     let part = &text[range.unwrap_or(at..at)];
     let at = at - start;
@@ -55,7 +58,7 @@ pub fn complete(text: &str, at: usize, kind: Kind, catalog: &Catalog) -> (Range<
     if before.last().is_some_and(|token| &part[token.0.clone()] == ".") {
         let Some(owner) = before.len().checked_sub(2).map(|at| word(before[at])) else { return nothing };
         let same = |name: &str| name.eq_ignore_ascii_case(&owner);
-        match used.iter().find(|used| same(&used.called)) {
+        match used.iter().find(|used| used.entry.is_some() && same(&used.called)) {
             Some(used) => offers.extend(used.entry.into_iter().flat_map(|entry| columns(entry, kind))),
             None => {
                 let schema = catalog.schemas.iter().filter(|schema| same(&schema.name));

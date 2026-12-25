@@ -1,5 +1,7 @@
 //! Databases: where they are, what is in them, and what SQL gives back.
 
+#![allow(unused)]
+
 mod catalog;
 mod complete;
 mod drivers;
@@ -10,11 +12,11 @@ mod sql;
 
 pub use catalog::{Catalog, Entry, Key, KeySort, Schema, read_catalog};
 pub use complete::{Offer, Offered, complete};
-pub use drivers::{Session, Stopper, connect};
+pub use drivers::{Session, Stopper, connect, submit};
 pub use edits::{Change, page, statements as submitted, whole};
 pub use export::{csv, json};
 pub use secrets::{forget, keep, password, remembers};
-pub use sql::{inks, statements};
+pub use sql::{inks, statement_at, statements};
 
 use std::path::{Path, PathBuf};
 

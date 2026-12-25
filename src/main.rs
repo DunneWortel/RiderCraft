@@ -4,6 +4,7 @@ mod cleanup;
 mod configuration;
 mod coverage;
 mod csharp;
+mod database;
 mod debug;
 mod document;
 mod dotnet;
