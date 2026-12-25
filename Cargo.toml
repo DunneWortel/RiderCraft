@@ -17,6 +17,7 @@ anyhow = "1"
 dirs = "6"
 debugger = { package = "ridercraft-debugger", path = "debugger" }
 lsp-types = "0.97"
+flate2 = "1"
 miniz_oxide = "0.9"
 regex = "1"
 roxmltree = "0.21"

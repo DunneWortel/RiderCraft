@@ -180,9 +180,35 @@ impl Problem {
     }
 }
 
-/// Parses `path(line,col): error CS0103: message [project]`.
+/// Parses `path(line,col): error CS0103: message [project]`, and what has no
+/// place in a file: `CSC : error CS5001: message [project]`, which is shown
+/// at the start of the project.
 pub fn parse_problem(line: &str) -> Option<Problem> {
-    let line = line.trim();
+    placed(line.trim()).or_else(|| unplaced(line.trim()))
+}
+
+fn unplaced(line: &str) -> Option<Problem> {
+    let (from, severity, rest) = [(" : error ", Severity::Error), (" : warning ", Severity::Warning)]
+        .into_iter()
+        .find_map(|(mark, severity)| line.split_once(mark).map(|(from, rest)| (from, severity, rest)))?;
+    let (code, message) = rest.split_once(": ")?;
+    if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let owner = crate::build::owner(line).map(|(project, _)| project);
+    let path = owner.or_else(|| crate::solution::is_project(Path::new(from)).then(|| from.into()))?;
+    let (code, message) = (code.into(), without_project(message).into());
+    Some(Problem { severity, path, line: 1, column: 1, code, message })
+}
+
+fn without_project(message: &str) -> &str {
+    match message.rfind(" [") {
+        Some(end) if message.ends_with(']') => &message[..end],
+        _ => message,
+    }
+}
+
+fn placed(line: &str) -> Option<Problem> {
     let (at, severity, rest) = [("): error ", Severity::Error), ("): warning ", Severity::Warning)]
         .into_iter()
         .find_map(|(mark, severity)| {
@@ -192,10 +218,7 @@ pub fn parse_problem(line: &str) -> Option<Problem> {
     let (path, position) = line[..at].rsplit_once('(')?;
     let mut numbers = position.split(',').map(|n| n.trim().parse().ok());
     let (code, message) = rest.split_once(": ")?;
-    let message = match message.rfind(" [") {
-        Some(end) if message.ends_with(']') => &message[..end],
-        _ => message,
-    };
+    let message = without_project(message);
     Some(Problem {
         severity,
         path: path.into(),
@@ -225,5 +248,12 @@ mod tests {
             })
         );
         assert_eq!(parse_problem("Build succeeded."), None);
+        let line = "CSC : error CS5001: Program has no Main [/a/A.csproj::TargetFramework=net10.0]";
+        let found = parse_problem(line).unwrap();
+        assert_eq!((found.path, found.code.as_str(), found.line), ("/a/A.csproj".into(), "CS5001", 1));
+        assert_eq!(found.message, "Program has no Main");
+        let line = "/a/A.csproj : warning NU1701: An old package [/a/All.slnx]";
+        assert_eq!(parse_problem(line).unwrap().path, PathBuf::from("/a/A.csproj"));
+        assert_eq!(parse_problem("my program : error E1: of its own"), None);
     }
 }

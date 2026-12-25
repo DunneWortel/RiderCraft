@@ -12,13 +12,54 @@ use crate::{
     debug,
 };
 
-/// What `dotnet build` builds.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Verb {
+    #[default]
+    Build,
+    Rebuild,
+    Clean,
+}
+
+impl Verb {
+    pub const ALL: [Self; 3] = [Self::Build, Self::Rebuild, Self::Clean];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Rebuild => "Rebuild",
+            Self::Clean => "Clean",
+        }
+    }
+}
+
+/// What `dotnet` builds or cleans.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Build {
+    pub verb: Verb,
     /// A project or the solution.
     pub target: PathBuf,
     /// All of them if there is none here.
     pub framework: Option<String>,
+}
+
+impl Build {
+    /// What stands before the target.
+    pub fn args(&self) -> Vec<String> {
+        let mut args: Vec<_> = match self.verb {
+            Verb::Build => &["build"][..],
+            Verb::Rebuild => &["build", "--no-incremental"],
+            Verb::Clean => &["clean"],
+        }.iter().map(|arg| arg.to_string()).collect();
+        if let Some(framework) = &self.framework {
+            args.extend(["--framework".to_string(), framework.clone()]);
+        }
+        args
+    }
+
+    /// "Rebuild Shop.slnx".
+    pub fn title(&self) -> String {
+        format!("{} {}", self.verb.name(), self.target.file_name().unwrap_or_default().to_string_lossy())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,9 +148,9 @@ fn prepare<'a>(
     for before in &one.before {
         match before {
             Before::Project => {
-                build(Build { target: one.project.clone(), framework: one.framework.clone() }, steps);
+                build(Build { target: one.project.clone(), framework: one.framework.clone(), ..Build::default() }, steps);
             }
-            Before::Solution => build(Build { target: solution.to_path_buf(), framework: None }, steps),
+            Before::Solution => build(Build { target: solution.to_path_buf(), ..Build::default() }, steps),
             Before::Configuration(name) => {
                 let other = single(name, all)?;
                 prepare(other, all, solution, trail, steps)?;

@@ -42,7 +42,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Quick fixes and refactorings (Alt+Enter) | What Roslyn offers, also for a whole solution; a light bulb shows where there is something | window, test, server |
 | Parameter info | Yes | window, test, server |
 | Go to implementation, file structure | Yes | window, test, server |
-| Build, test | Through `dotnet`, as text output | window |
+| Build, test | Through `dotnet`. Build, rebuild and clean, for the solution or a project; a tree of projects and frameworks with their problems, result and time beside the text, whose places are links. Missing: a choice of Release or platform, and leaving out projects that did not change (ReSharper Build) | test |
 | Run | In a terminal, so programs can read keys and lines, use colours and move the cursor; several beside each other, each in a tab with stop, rerun and close; Stop asks which one; one configuration does not run twice at once, it asks to start again | test |
 | Run configurations | One for each launch profile, and own ones with arguments, folder, environment and framework; compounds that start several together (with Debug, the first is debugged and the others run); steps before the start (build the project or the solution, run another configuration, run a program), in order, up to the first that fails. For .NET projects only | test |
 | Test explorer | Tests of xUnit, NUnit, MSTest and TUnit, found in the code by their attributes; results by class, failures first; run, debug or cover from the list, the marks beside the code or the menu; by class only, no own test sessions, and no results with Microsoft.Testing.Platform | test, `dotnet test` |

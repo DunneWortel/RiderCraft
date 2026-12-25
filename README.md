@@ -122,6 +122,11 @@ end. Only one is debugged at a time.
 solution, run another configuration and wait for it, or run any program. If one fails, nothing starts.
 A **compound** (in the menu of the + button) starts several configurations together.
 
+**Build**, **Rebuild** and **Clean** are in the menu of the solution and of each project in the explorer;
+Shift+F6 builds the project of the file you are in. The Output panel shows each project, and each
+framework of it, with its errors, warnings and time, and beside it the text that `dotnet` printed, in
+which a click on a place opens it.
+
 ### Packages
 
 The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with
@@ -222,6 +227,8 @@ Rider do not work.
 | Ctrl+F5 | Run without the debugger |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
+| Ctrl+Shift+B | Build the solution |
+| Shift+F6 | Build the project of the open or selected file |
 | Alt+F12 | Show the terminal and type there, or hide it |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |

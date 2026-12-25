@@ -62,7 +62,7 @@ impl Workspace {
     }
 
     /// The project that a folder belongs to.
-    fn project_of(&self, dir: &Path) -> Option<&Project> {
+    pub(super) fn project_of(&self, dir: &Path) -> Option<&Project> {
         let projects = self.scan.as_ref()?.solution.projects.iter();
         projects.filter(|project| dir.starts_with(project.dir())).max_by_key(|project| project.dir().as_os_str().len())
     }
@@ -136,7 +136,13 @@ impl Workspace {
             item(label, Rc::new(move |this, window, cx| act(this, path.clone(), window, cx)))
         };
         let more = match row {
-            Row::Solution => about(self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default()),
+            Row::Solution => {
+                let path = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
+                let mut items = self.build_items(&path, this);
+                items.push(None);
+                items.extend(about(path));
+                items
+            }
             Row::Need { kind, project, name: Some(name) } if kind == "project" => {
                 let remove = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
                     this.remove_reference(project.clone(), &name, w, cx)
@@ -166,14 +172,16 @@ impl Workspace {
                     cx.notify();
                 }));
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let mut items = vec![
+                let mut items = self.build_items(&path, this);
+                items.extend([
+                    None,
                     Some(first.disabled(startup.is_none()).checked(starts)),
                     Some(act(&format!("Edit {name}"), &path, |this, path, w, cx| this.open_file(&path, None, w, cx))),
                     None,
                     Some(act("Rename…", &path, Self::ask_rename)),
                     Some(act("Remove from Solution…", &path, Self::remove_project).disabled(!real)),
                     None,
-                ];
+                ]);
                 items.extend(about(path));
                 items
             }
@@ -234,7 +242,7 @@ impl Workspace {
         self.scan.as_ref().is_some_and(|scan| scan.solution.path.starts_with(path))
     }
 
-    fn chosen_row(&self, cx: &App) -> Option<Row> {
+    pub(super) fn chosen_row(&self, cx: &App) -> Option<Row> {
         let tree = if self.disk.shown { &self.disk.tree } else { &self.tree }.read(cx);
         let entry = tree.selected_entry()?;
         self.row(&entry.item().id, entry.is_folder())

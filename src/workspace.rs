@@ -58,6 +58,7 @@ mod attach;
 mod cleanup;
 mod blame;
 mod breakpoints;
+mod build;
 mod changes;
 mod code;
 mod commit;
@@ -100,6 +101,7 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use build::{BuildProject, Builds, CleanSolution, RebuildSolution};
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
@@ -292,8 +294,8 @@ enum Work {
 struct Doing {
     task: Task,
     label: SharedString,
-    /// Whether it is a build, and no tests or other program.
-    builds: bool,
+    /// If it is a build, the log that MSBuild writes.
+    log: Option<PathBuf>,
     run: Option<TestRun>,
     covers: Option<PathBuf>,
 }
@@ -302,6 +304,7 @@ pub struct Workspace {
     focus: FocusHandle,
     scan: Option<Scan>,
     configurations: Configurations,
+    builds: Builds,
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
@@ -388,6 +391,7 @@ impl Workspace {
             focus,
             scan: None,
             configurations: Configurations::default(),
+            builds: Builds::default(),
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
             left: Some(Left::Explorer),
@@ -1438,7 +1442,7 @@ impl Workspace {
         if !task.runs() {
             let solution = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
             let work = match task {
-                Task::Build => Work::Build(steps::Build { target: solution, framework: None }),
+                Task::Build => Work::Build(steps::Build { target: solution, ..Default::default() }),
                 _ => Work::Tests(filter),
             };
             self.start_job(task, work, window, cx);
@@ -1456,15 +1460,16 @@ impl Workspace {
         let (mut run, mut switches) = (None, Vec::new());
         let (mut covers, mut other) = (None, None);
         let mut label: SharedString = task.label().into();
-        let builds = matches!(work, Work::Build(_));
-        let (args, target, dir) = match work {
+        let (mut log, mut title) = (None, String::new());
+        let (mut args, target, dir) = match work {
             Work::Build(build) => {
-                let mut args = vec!["build".to_string()];
-                if let Some(framework) = build.framework {
-                    args.extend(["--framework".to_string(), framework]);
+                if task == Task::Build {
+                    label = build.verb.name().into();
                 }
+                log = Some(crate::build::place());
+                title = build.title();
                 let dir = build.target.parent().unwrap_or(&build.target).to_path_buf();
-                (args, build.target, dir)
+                (build.args(), build.target, dir)
             }
             Work::Tool(tool) => {
                 other = Some(steps::command(&tool, &solution.path));
@@ -1504,6 +1509,7 @@ impl Workspace {
             }
             None => {
                 let said = format!("> dotnet {} {}", args.join(" "), target.display());
+                args.extend(log.as_deref().map(crate::build::switch));
                 (said, Job::start(&args, &target, &dir, &switches))
             }
         };
@@ -1514,7 +1520,9 @@ impl Workspace {
                 return false;
             }
         };
-        if self.runs.goes_on() {
+        let goes_on = self.runs.goes_on();
+        self.builds.start(log.is_some().then_some(title), goes_on, self.scan.as_ref());
+        if goes_on {
             // It adds to what the steps before it said.
             Rc::make_mut(&mut self.output).extend([SharedString::default(), said.into()]);
         } else {
@@ -1537,7 +1545,7 @@ impl Workspace {
         }
         self.stopped = false;
         self.set_status(format!("{label}…"), cx);
-        let mut doing = Doing { task, label, builds, run, covers };
+        let mut doing = Doing { task, label, log, run, covers };
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Take what else has arrived, so a flood costs one repaint.
@@ -1560,13 +1568,16 @@ impl Workspace {
     }
 
     fn receive(&mut self, doing: &mut Doing, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
-        let Doing { task, label, builds, run, covers } = doing;
-        let (task, builds) = (*task, *builds);
+        let Doing { task, label, log, run, covers } = doing;
+        let (task, builds) = (*task, log.is_some());
         let output = Rc::make_mut(&mut self.output);
         let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
             match event {
                 Event::Line(line) => {
+                    if builds {
+                        self.builds.read(&line);
+                    }
                     if let Some(problem) = dotnet::parse_problem(&line) {
                         // MSBuild repeats every diagnostic in its summary.
                         let key = (
@@ -1604,7 +1615,8 @@ impl Workspace {
                 Some(code) => format!("{label} failed (exit code {code})"),
                 None => format!("{label} was ended by a signal"),
             };
-            if builds {
+            if let Some(log) = log.take() {
+                self.build_ended(log, code == Some(0), cx);
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
@@ -1769,10 +1781,6 @@ impl Workspace {
             })))
     }
 
-    fn render_output(&self) -> UniformList {
-        lines("output", self.output.clone()).track_scroll(&self.output_scroll)
-    }
-
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
             chosen_tab(shown == panel)
@@ -1805,7 +1813,7 @@ impl Workspace {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins => self.render_output(),
+            | Panel::Profiler | Panel::Plugins => self.render_output(cx),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1857,7 +1865,7 @@ impl Workspace {
             }
         };
         let list = list.flex_1().min_w_0().h_full().text_sm();
-        let list = if shown == Panel::Output { look::code(list, cx) } else { list };
+
         card(cx)
             .child(
                 header()
@@ -1907,6 +1915,7 @@ impl Workspace {
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
+                        _ if shown == Panel::Output => row.child(self.render_build(look::code(list, cx), cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -1940,6 +1949,9 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::clean_up))
+            .on_action(cx.listener(Self::build_project))
+            .on_action(cx.listener(Self::rebuild_solution))
+            .on_action(cx.listener(Self::clean_solution))
             .on_action(cx.listener(Self::next_error))
             .on_action(cx.listener(Self::previous_error))
             .on_action(cx.listener(Self::open_solution))
@@ -2244,6 +2256,7 @@ fn keep_expanded(old: &TreeItem, new: &TreeItem) {
 }
 
 /// A list of printed lines.
+
 fn lines(id: &'static str, lines: Rc<Vec<SharedString>>) -> UniformList {
     uniform_list(id, lines.len(), move |range, _, _| {
         range.map(|i| div().px_3().whitespace_nowrap().child(lines[i].clone())).collect()

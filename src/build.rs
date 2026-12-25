@@ -6,7 +6,10 @@ use std::{
     io::{BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -44,11 +47,18 @@ pub struct Report {
     pub done: Option<bool>,
     pub stopped: bool,
     pub took: Option<Duration>,
+    /// What the solution has.
+    projects: Vec<PathBuf>,
 }
 
 impl Report {
-    pub fn new(title: String) -> Self {
-        Self { title, ..Self::default() }
+    pub fn new(title: String, projects: Vec<PathBuf>) -> Self {
+        Self { title, projects, ..Self::default() }
+    }
+
+    /// Goes on with another build, as a step of the same start.
+    pub fn go_on(&mut self, title: String) {
+        (self.title, self.done, self.took) = (title, None, None);
     }
 
     fn part(&mut self, project: &Path, framework: Option<&str>) -> &mut Part {
@@ -63,6 +73,13 @@ impl Report {
 
     /// Takes over a line that MSBuild printed.
     pub fn read(&mut self, line: &str) {
+        // "  Lib -> /src/Lib/bin/Debug/net10.0/Lib.dll"
+        if let Some((made, _)) = line.split_once(" -> ")
+            && let Some(project) = self.projects.iter().find(|path| name(path) == made.trim()).cloned()
+        {
+            self.part(&project, None).done = Some(true);
+            return;
+        }
         let Some(problem) = dotnet::parse_problem(line) else { return };
         let list = match owner(line) {
             Some((project, framework)) => &mut self.part(&project, framework.as_deref()).problems,
@@ -74,10 +91,28 @@ impl Report {
         }
     }
 
-    /// Takes over the end: what the log says about each project.
-    pub fn finish(&mut self, succeeded: bool, took: Duration, built: Vec<Built>) {
-        (self.done, self.took) = (Some(succeeded), Some(took));
-        for one in &built {
+    pub fn finish(&mut self, succeeded: bool, stopped: bool, took: Duration) {
+        (self.done, self.stopped, self.took) = (Some(succeeded), stopped, Some(took));
+        for part in &mut self.parts {
+            if part.count(Severity::Error) > 0 {
+                part.done = Some(false);
+            }
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.parts.sort_by_cached_key(|part| (name(&part.project).to_lowercase(), part.framework.clone()));
+    }
+
+    /// Takes over what the log says about each project.
+    pub fn know(&mut self, built: &[Built]) {
+        // The log knows the frameworks of what was one so far.
+        self.parts.retain(|part| {
+            let split = built.iter().any(|one| one.project == part.project && one.framework != part.framework);
+            !(split && part.framework.is_none() && part.problems.is_empty())
+        });
+        for one in built {
             // The project as a whole only stands for its frameworks.
             let whole = one.framework.is_none();
             if whole && built.iter().any(|other| other.project == one.project && other.framework.is_some()) {
@@ -87,13 +122,7 @@ impl Report {
             let part = self.part(&one.project, one.framework.as_deref());
             (part.done, part.took) = (Some(one.succeeded), Some(one.took));
         }
-        // An error is an answer too.
-        for part in &mut self.parts {
-            if part.done.is_none() && part.count(Severity::Error) > 0 {
-                part.done = Some(false);
-            }
-        }
-        self.parts.sort_by_cached_key(|part| (name(&part.project).to_lowercase(), part.framework.clone()));
+        self.sort();
     }
 
     pub fn count(&self, severity: Severity) -> usize {
@@ -207,6 +236,19 @@ const FIRST: usize = 10;
 
 /// No record that matters is longer than this.
 const LONGEST: u32 = 64 << 20;
+
+/// Where a build will leave its log. It may hold what the environment has, so
+/// it is removed once it is read.
+pub fn place() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("ridercraft-build-{}-{number}.binlog", std::process::id()))
+}
+
+/// What has MSBuild write its log there, without the files it read.
+pub fn switch(log: &Path) -> String {
+    format!("-bl:LogFile={};ProjectImports=None", log.display())
+}
 
 /// Reads which projects were built from a file that `-bl` made.
 pub fn read_log(file: &Path) -> Result<Vec<Built>> {
@@ -432,17 +474,20 @@ mod tests {
         let all = [built(Some("net11.0"), true, 500), built(Some("net10.0"), false, 1500), built(None, false, 1800)];
         assert_eq!(read_records(&log()[..]).unwrap(), all);
         // What a stopped build leaves counts as far as it goes.
-        let cut = log().len() - 40;
+        let cut = log().len() - 60;
         assert_eq!(read_records(&log()[..cut]).unwrap(), all[..1]);
         assert!(read_records(&[17, 0, 0, 0, 17, 0, 0, 0][..]).unwrap_err().to_string().contains("too old"));
     }
 
     #[test]
     fn a_report_puts_problems_under_their_projects() {
-        let mut report = Report::new("Build All.slnx".into());
+        let mut report = Report::new("Build All.slnx".into(), vec!["src/Lib.csproj".into(), "src/Tool.csproj".into()]);
         let unused = "/src/L.cs(1,46): warning CS0168: Never used [src/Lib.csproj::TargetFramework=net10.0]";
         for line in [
             "  Determining projects to restore...",
+            "  Lib -> /src/bin/Debug/net11.0/Lib.dll",
+            "  Tool -> /src/bin/Debug/net11.0/Tool.dll",
+            "  Other -> /src/bin/Debug/net11.0/Other.dll",
             unused,
             "/src/P.cs(1,34): error CS0103: No nope [src/App.csproj]",
             "CSC : error CS5001: No Main [src/App.csproj]",
@@ -450,7 +495,8 @@ mod tests {
         ] {
             report.read(line);
         }
-        report.finish(false, Duration::from_secs(3), read_records(&log()[..]).unwrap());
+        report.finish(false, false, Duration::from_secs(3));
+        report.know(&read_records(&log()[..]).unwrap());
         let told: Vec<_> = report.parts.iter().map(|part| {
             let framework = part.framework.as_deref().unwrap_or_default();
             (super::name(&part.project), framework, part.problems.len(), part.done, part.took.map(|took| took.as_millis()))
@@ -459,6 +505,7 @@ mod tests {
             ("App".into(), "", 2, Some(false), None),
             ("Lib".into(), "net10.0", 1, Some(false), Some(1500)),
             ("Lib".into(), "net11.0", 0, Some(true), Some(500)),
+            ("Tool".into(), "", 0, Some(true), None),
         ]);
         assert_eq!((report.count(Severity::Error), report.count(Severity::Warning)), (2, 1));
     }
@@ -467,7 +514,7 @@ mod tests {
     fn places_in_the_output_are_links() {
         let link = |range, path: &str, line, column| Link { range, path: path.into(), line, column };
         let text = r"C:\a b\P.cs(3,9): error CS1: x(1) [C:\a b\A.csproj::TargetFramework=net8.0]";
-        assert_eq!(links(text), [link(0..16, r"C:\a b\P.cs", 3, 9), link(38..53, r"C:\a b\A.csproj", 1, 1)]);
+        assert_eq!(links(text), [link(0..16, r"C:\a b\P.cs", 3, 9), link(35..50, r"C:\a b\A.csproj", 1, 1)]);
         assert_eq!(links("   at A.B() in /src/P.cs:line 12"), [link(15..32, "/src/P.cs", 12, 1)]);
         assert_eq!(links("see src/P.cs(4) and Q.cs(5,1,5,9)"), [link(4..15, "src/P.cs", 4, 1), link(20..33, "Q.cs", 5, 1)]);
         assert_eq!(links("Restored App (in 69 ms). f(2) 1.5 (3)"), []);

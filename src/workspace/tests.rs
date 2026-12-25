@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod analysis;
+mod build;
 mod configurations;
 mod coverage;
 mod editing;

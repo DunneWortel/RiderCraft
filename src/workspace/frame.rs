@@ -229,6 +229,10 @@ impl Workspace {
                 tool("build-more", icons::CHEVRON_DOWN, 20., "Build and test", loaded).ml(px(5.)).dropdown_menu(
                     move |menu, _, _| {
                         menu.menu_with_disabled("Build solution", Box::new(Build), !idle)
+                            .menu_with_disabled("Rebuild solution", Box::new(RebuildSolution), !idle)
+                            .menu_with_disabled("Clean solution", Box::new(CleanSolution), !idle)
+                            .menu_with_disabled("Build this project", Box::new(BuildProject), !idle)
+                            .separator()
                             .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                     },
                 ),
