@@ -25,7 +25,7 @@ use ropey::Rope;
 use serde_json::Value;
 
 use super::{
-    Panel, Workspace,
+    Annotate, Panel, Workspace,
     debug::{JumpToCursor, RunToCursor},
     refactor::{Preview, Report},
     testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
@@ -421,6 +421,7 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .separator()
         .menu("Run to Cursor", Box::new(RunToCursor))
         .menu("Jump to Cursor", Box::new(JumpToCursor))
+        .menu("Annotate with Git Blame", Box::new(Annotate))
         .separator()
         .menu_with_disabled("Cut", readonly || !can.is_copyable(), Box::new(Cut))
         .menu_with_disabled("Copy", !can.is_copyable(), Box::new(Copy))

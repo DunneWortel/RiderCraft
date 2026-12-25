@@ -76,8 +76,8 @@
   Microsoft's Roslyn language server.
 - **Its own debugger.** Written in Rust on .NET's debugging interface: breakpoints with conditions,
   changing code while it runs, parallel stacks, memory, modules and tasks.
-- **Git built in.** Commit, branch, merge, rebase, push, read the log and take back single changes
-  from the edge of the editor.
+- **Git built in.** Commit, stash, branch, merge, rebase, push, resolve conflicts, read the log, see
+  who changed each line and take back single changes from the edge of the editor.
 - **Honest about gaps.** [docs/parity.md](docs/parity.md) compares it with Rider job by job, and says
   how each part was checked.
 
@@ -157,7 +157,12 @@ out until you ask for it with Waiting. Nothing has to be installed for it.
 Version control is git, through the `git` command. The button with the branch in the title bar has
 the branches and what can be done with them; the Commit panel stands where the explorer is. Coloured
 marks beside the line numbers show what changed since the last commit; click one to see what was
-there, or to take it back.
+there, or to take it back. **Annotate with Git Blame** in the menu of the code or a tab shows who
+changed each line; click there to see that change.
+
+The files of the Commit panel can be put in change lists from their menu. Only the active list is
+chosen for a commit at first. Files put aside with **Stash changes…** are at the end of the panel.
+Double-click a file with conflicts to choose a side for each.
 
 ### Editor
 
@@ -239,7 +244,7 @@ Rider do not work.
 
 ## Status
 
-RiderCraft is early work in progress. Parts of git such as stash and blame are missing.
+RiderCraft is early work in progress.
 
 | Platform | State |
 | --- | --- |

@@ -73,6 +73,8 @@ glyphs! {
     UPDATE = 16. "expui/vcs/update",
     PUSH = 16. "expui/vcs/push",
     MERGE = 16. "expui/vcs/merge",
+    STASH = 16. "own/stash",
+    UNSTASH = 16. "own/unstash",
     REVERT = 16. "expui/vcs/revert",
     ABORT = 16. "expui/vcs/abort",
     DIFF = 16. "expui/vcs/diff",

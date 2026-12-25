@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod attach;
+mod blame;
 mod breakpoints;
 mod changes;
 mod code;
@@ -70,6 +71,7 @@ mod hint;
 mod refactor;
 mod rest;
 mod keymap;
+mod lists;
 mod packages;
 mod page;
 mod plugins;
@@ -77,6 +79,7 @@ mod preferences;
 mod profiler;
 mod snippets;
 mod split;
+mod stash;
 mod terminal;
 mod testing;
 mod heap;
@@ -89,6 +92,7 @@ mod views;
 mod tests;
 
 use attach::AttachToProcess;
+use blame::Annotate;
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
@@ -117,6 +121,7 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
+use stash::{StashChanges, Stashes, Unstash};
 use terminal::{How, Running, Shells, ShowTerminal};
 use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
 use vcs::Vcs;
@@ -148,6 +153,7 @@ struct Document {
     base: Option<Arc<str>>,
     hunks: Rc<Vec<git::Hunk>>,
     _hunks: gpui_kit::Task<()>,
+    _blame: gpui_kit::Task<()>,
     _tests: gpui_kit::Task<()>,
     _check: gpui_kit::Task<()>,
     _events: Vec<Subscription>,
@@ -280,6 +286,9 @@ pub struct Workspace {
     compare: Option<Compare>,
     vcs: Vcs,
     committing: Committing,
+    stashes: Stashes,
+    /// The commit whose menu is open beside the code.
+    asked: Option<Arc<git::Blame>>,
     log: Log,
     packages: Packages,
     peek: Option<Peek>,
@@ -356,6 +365,8 @@ impl Workspace {
             compare: None,
             vcs: Vcs::new(window, cx),
             committing: Committing::new(window, cx),
+            stashes: Stashes::default(),
+            asked: None,
             log: Log::new(window, cx),
             packages: Packages::new(window, cx),
             peek: None,
@@ -848,6 +859,7 @@ impl Workspace {
                     cx.notify();
                     this.check(index, CHECK_DELAY, cx);
                     this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.read_blame(index, blame::DELAY, cx);
                     this.find_tests(index, testing::FIND_DELAY, cx);
                     this.peek = None;
                 }
@@ -856,7 +868,11 @@ impl Workspace {
         });
         let mut events = vec![changes, typed, moved];
         let page = Rc::<Page>::default();
-        let marked = self.open_at(path).map(|index| self.documents[index].page.covered());
+        let marked = self.open_at(path).map(|index| {
+            let other = &self.documents[index].page;
+            page.blame.replace(other.blame.borrow().clone());
+            other.covered()
+        });
         let stops = self.show_breakpoints(path, &editor, cx).map(|edits| {
             events.push(edits);
             editor.update(cx, page::stops)
@@ -886,6 +902,7 @@ impl Workspace {
             base: None,
             hunks: Rc::default(),
             _hunks: gpui_kit::Task::ready(()),
+            _blame: gpui_kit::Task::ready(()),
             _tests: gpui_kit::Task::ready(()),
             _check: gpui_kit::Task::ready(()),
             _events: events,
@@ -949,6 +966,7 @@ impl Workspace {
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
+        self.read_blame(index, Duration::ZERO, cx);
         self.find_tests(index, Duration::ZERO, cx);
         self.mark_coverage(index);
         let document = &self.documents[index];
@@ -1813,6 +1831,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_terminal))
             .on_action(cx.listener(Self::create_repository))
             .on_action(cx.listener(Self::show_commit))
+            .on_action(cx.listener(Self::stash_changes))
+            .on_action(cx.listener(Self::show_stashes))
+            .on_action(cx.listener(Self::annotate))
             .on_action(cx.listener(Self::show_log))
             .on_action(cx.listener(Self::show_packages))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))

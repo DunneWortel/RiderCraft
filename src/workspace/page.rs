@@ -1,7 +1,7 @@
 //! What surrounds the code in an editor, as in Rider: marks and buttons in the
 //! gutter, guides, how often a member is used, and where the problems are.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use gpui_kit::base::input::InlayHintChip;
 use gpui_kit::component::{
@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{Document, Task, Workspace, breakpoints, code::Place, frame, testing};
-use crate::{coverage::State, csharp::Buffer, dotnet::Severity, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -49,6 +49,8 @@ pub(super) struct Page {
     /// The rows with code that was measured.
     covered: RefCell<Vec<(usize, State)>>,
     pub tests: RefCell<Vec<Written>>,
+    /// Who last changed each row, when that is shown.
+    pub blame: RefCell<Option<Vec<(usize, Arc<Blame>)>>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -85,6 +87,9 @@ impl Page {
         let old = std::mem::take(&mut *found);
         let moved = |row| breakpoints::moved(row, edit, text);
         self.covered.borrow_mut().retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
+        if let Some(blame) = &mut *self.blame.borrow_mut() {
+            blame.retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
+        }
         found.used = old.used.into_iter().filter_map(|(row, used)| Some((moved(row)?, used))).collect();
         found.entry = old.entry.and_then(moved);
         let ends = |rows: Range<usize>| Some(moved(rows.start)?..moved(rows.end - 1)? + 1);

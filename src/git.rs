@@ -2,11 +2,12 @@
 //! Everything here waits for git, and so belongs in the background.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Write as _,
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -102,6 +103,26 @@ pub struct Commit {
     /// The branches and tags at it, and whether each is checked out.
     pub refs: Vec<(Place, String, bool)>,
 }
+
+/// The commit that last changed a line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Blame {
+    pub id: String,
+    pub author: String,
+    /// In seconds since 1970.
+    pub time: i64,
+    pub subject: String,
+}
+
+impl Blame {
+    /// Whether the line was changed since the last commit.
+    pub fn is_new(&self) -> bool {
+        self.id.bytes().all(|digit| digit == b'0')
+    }
+}
+
+/// How git writes a commit for `parse_commit`.
+const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s";
 
 /// Lines that differ, in the old text and the new one.
 #[derive(Clone, Debug, PartialEq)]
@@ -360,6 +381,99 @@ impl Repo {
         self.git(&["add", "--", &name]).map(drop)
     }
 
+    /// Ends a conflict in a file with what is in it now.
+    pub fn resolved(&self, path: &Path) -> Result<()> {
+        self.git(&["add", "--", &self.name(path)]).map(drop)
+    }
+
+    /// Who last changed each line of a file, given what it holds now.
+    pub fn blame(&self, path: &Path, now: &[u8]) -> Result<Vec<Arc<Blame>>> {
+        let name = self.name(path);
+        Ok(parse_blame(&self.feed(&["blame", "--porcelain", "--contents", "-", "--", &name], Some(now))?))
+    }
+
+    /// What was put aside, the latest first.
+    pub fn stashes(&self) -> Result<Vec<Commit>> {
+        Ok(self.git(&["stash", "list", "-z", FORMAT])?.split('\0').filter_map(parse_commit).collect())
+    }
+
+    /// Puts changes aside, those in `only` or all of them.
+    pub fn stash(&self, message: &str, only: Option<&[Change]>) -> Result<()> {
+        let from_input = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+        let all = self.state()?.changes;
+        if all.iter().any(|change| change.kind == Kind::Conflict) {
+            bail!("Resolve the conflicts first");
+        }
+        // Git also puts aside whatever is staged, chosen or not, so nothing else may be.
+        let is_chosen = |change: &Change| only.is_none_or(|only| only.iter().any(|other| other.path == change.path));
+        let (chosen, others): (Vec<_>, Vec<_>) =
+            all.into_iter().filter(|change| change.kind != Kind::Unversioned).partition(is_chosen);
+        let paths = |change: &Change| change.from.iter().chain([&change.path]).cloned().collect::<Vec<_>>();
+        if !others.is_empty() {
+            let names = self.names(&others.iter().flat_map(paths).collect::<Vec<_>>());
+            self.feed(&[&["reset", "--quiet"][..], &from_input].concat(), Some(&names))?;
+        }
+        let stashed = self.stash_only(message, only, &chosen);
+        let new = others.into_iter().filter(|change| matches!(change.kind, Kind::Added | Kind::Renamed));
+        let new: Vec<_> = new.map(|change| change.path).collect();
+        if !new.is_empty() {
+            self.add(&new)?;
+        }
+        stashed
+    }
+
+    fn stash_only(&self, message: &str, only: Option<&[Change]>, tracked: &[Change]) -> Result<()> {
+        let from_input = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        self.stage_new(tracked)?;
+        let mut args = vec!["stash", "push", "--quiet", "--include-untracked"];
+        if !message.is_empty() {
+            args.extend(["-m", message]);
+        }
+        let Some(changes) = only else { return self.git(&args).map(drop) };
+        args.extend(from_input);
+        let paths = changes.iter().flat_map(|change| change.from.iter().chain([&change.path]));
+        let names: String = paths.map(|path| format!(":(literal){}\0", self.name(path))).collect();
+        self.feed(&args, Some(names.as_bytes())).map(drop)
+    }
+
+    /// Stages new files with their text, as git stashes nothing and brings
+    /// nothing back while a file is only followed.
+    fn stage_new(&self, changes: &[Change]) -> Result<()> {
+        let new = changes.iter().filter(|change| matches!(change.kind, Kind::Added | Kind::Renamed));
+        let new = self.names(new.map(|change| &change.path));
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.feed(&["add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&new)).map(drop)
+    }
+
+    /// Brings back what was put aside, and forgets it when `forget` is set.
+    pub fn unstash(&self, id: &str, forget: bool) -> Result<()> {
+        self.stage_new(&self.state()?.changes)?;
+        self.git(&["stash", "apply", "--quiet", id])?;
+        if forget { self.drop_stash(id) } else { Ok(()) }
+    }
+
+    pub fn drop_stash(&self, id: &str) -> Result<()> {
+        // Only its place in the list says which one, and that may have changed.
+        let at = self.stashes()?.iter().position(|stash| stash.id == id);
+        let at = at.context("This stash is gone")?;
+        self.git(&["stash", "drop", "--quiet", &format!("stash@{{{at}}}")]).map(drop)
+    }
+
+    /// The files that were put aside, each with the commit that holds it.
+    pub fn stashed(&self, stash: &Commit) -> Result<Vec<(Commit, Change)>> {
+        let mut files: Vec<_> = self.changes(stash)?.into_iter().map(|change| (stash.clone(), change)).collect();
+        // Files that git did not follow are in a commit of their own.
+        if let Some(id) = stash.parents.get(2) {
+            let new = Commit { id: id.clone(), parents: Vec::new(), ..stash.clone() };
+            files.extend(self.changes(&new)?.into_iter().map(|change| (new.clone(), change)));
+        }
+        files.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        Ok(files)
+    }
+
     pub fn fetch(&self) -> Result<()> {
         self.git(&["fetch", "--quiet", "--all"]).map(drop)
     }
@@ -409,8 +523,7 @@ impl Repo {
     }
 
     fn commits(&self, which: &[&str]) -> Result<Vec<Commit>> {
-        let format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s";
-        let mut args = vec!["log", "-z", "--date-order", "--decorate=full", format];
+        let mut args = vec!["log", "-z", "--date-order", "--decorate=full", FORMAT];
         args.extend(which);
         args.push("--");
         Ok(self.git(&args)?.split('\0').filter_map(parse_commit).collect())
@@ -458,7 +571,8 @@ fn run(folder: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
         .current_dir(folder)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
-        .env("GIT_LITERAL_PATHSPECS", "1")
+        // Stashing leaves new files behind if patterns don't work, as it uses one itself.
+        .env("GIT_LITERAL_PATHSPECS", if args.first() == Some(&"stash") { "0" } else { "1" })
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -500,6 +614,27 @@ fn parse_branch(line: &str) -> Option<Branch> {
     let (ahead, behind) = (count("ahead").unwrap_or(0), count("behind").unwrap_or(0));
     let (place, name) = parse_ref(full)?;
     Some(Branch { name, place, upstream, ahead, behind, current })
+}
+
+fn parse_blame(out: &str) -> Vec<Arc<Blame>> {
+    let mut known = HashMap::<String, Arc<Blame>>::new();
+    let mut lines = out.lines();
+    let mut rows = Vec::new();
+    while let Some(id) = lines.next().and_then(|line| line.split(' ').next()) {
+        let mut blame = Blame { id: id.into(), ..Blame::default() };
+        // What is known of a commit is only said the first time.
+        for line in lines.by_ref().take_while(|line| !line.starts_with('\t')) {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "author" => blame.author = value.into(),
+                "author-time" => blame.time = value.parse().unwrap_or(0),
+                "summary" => blame.subject = value.into(),
+                _ => {}
+            }
+        }
+        rows.push(known.entry(id.into()).or_insert_with(|| Arc::new(blame)).clone());
+    }
+    rows
 }
 
 fn parse_ref(full: &str) -> Option<(Place, String)> {
@@ -796,6 +931,60 @@ pub mod tests {
         repo.commit(&repo.state().unwrap().changes, "Merged", false).unwrap();
         assert_eq!(repo.log(None, 1).unwrap()[0].parents.len(), 2);
         assert_eq!(repo.state().unwrap().unfinished, None);
+    }
+
+    #[test]
+    fn blame_names_the_commit_of_each_line() {
+        let folder = Folder::new();
+        let path = folder.write("a.cs", "one\ntwo\n");
+        let repo = start(&folder.work());
+        folder.write("a.cs", "one\nTWO\n");
+        repo.commit(&repo.state().unwrap().changes, "Louder", false).unwrap();
+        let blame = repo.blame(&path, b"zero\none\nTWO\none more\n").unwrap();
+        let said: Vec<_> = blame.iter().map(|line| (line.is_new(), &line.subject[..])).collect();
+        assert_eq!([said[1], said[2]], [(false, "First"), (false, "Louder")]);
+        assert!(said[0].0 && said[3].0 && said.len() == 4);
+        assert_eq!((&blame[1].author[..], blame[1].time > 0), ("Test", true));
+        assert!(repo.blame(&folder.work().join("none.cs"), b"").is_err());
+    }
+
+    #[test]
+    fn changes_are_put_aside_and_brought_back() {
+        let folder = Folder::new();
+        folder.write("a.cs", "a\n");
+        folder.write("b.cs", "b\n");
+        let repo = start(&folder.work());
+        assert_eq!(repo.stashes().unwrap(), []);
+        folder.write("a.cs", "changed\n");
+        folder.write("b.cs", "changed\n");
+        folder.write("new[1].cs", "new\n");
+        let added = folder.write("added.cs", "added\n");
+        repo.add(&[added]).unwrap();
+        let changes = repo.state().unwrap().changes;
+
+        // Only one of them.
+        repo.stash("Just b", Some(&changes[2..3])).unwrap();
+        repo.stash("New", Some(&changes[3..4])).unwrap();
+        assert_eq!(kinds(&repo).len(), 2);
+        repo.unstash(&repo.stashes().unwrap()[0].id, true).unwrap();
+        assert_eq!(kinds(&repo).len(), 3);
+        repo.stash("", None).unwrap();
+        assert_eq!(kinds(&repo), []);
+        let stashes = repo.stashes().unwrap();
+        assert_eq!(stashes[1].subject, "On main: Just b");
+        let files = repo.stashed(&stashes[0]).unwrap();
+        let names: Vec<_> = files.iter().map(|(_, change)| (repo.name(&change.path), change.kind)).collect();
+        let all = [("a.cs", Kind::Modified), ("added.cs", Kind::Added), ("new[1].cs", Kind::Added)];
+        assert_eq!(names, all.map(|(name, kind)| (name.to_string(), kind)));
+        assert_eq!(repo.text(&files[2].0.id, &files[2].1.path).unwrap(), b"new\n");
+
+        repo.unstash(&stashes[1].id, true).unwrap();
+        assert_eq!(kinds(&repo), [("b.cs".into(), Kind::Modified)]);
+        repo.unstash(&stashes[0].id, false).unwrap();
+        assert_eq!((kinds(&repo).len(), repo.stashes().unwrap().len()), (4, 1));
+        repo.drop_stash(&stashes[0].id).unwrap();
+        assert!(repo.drop_stash(&stashes[0].id).is_err());
+        assert_eq!(repo.stashes().unwrap(), []);
     }
 
     #[test]

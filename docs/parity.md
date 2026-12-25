@@ -47,7 +47,8 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Parallel stacks, memory, modules, tasks | Yes; memory counts the objects by class like Rider, and bytes can be read and changed by address or C#; symbols load from the modules list; tasks also as a graph; graphs zoom; no column for decompiled sources | window, test |
 | Console of a debugged program | A terminal too | window, test |
 | Terminal | Tabs with any shell of this computer, colours, mouse, selection, history; no search, split or links to files | window, test |
-| Git | Commit with amend, rollback, branches, tags, merge, rebase, conflicts by whole file, fetch, update, push, the log, differences, marks beside the code; no stash, blame, change lists, or merging within a file | window, test |
+| Git | Commit with amend, rollback, branches, tags, merge, rebase, fetch, update, push, the log, differences, marks beside the code | window, test |
+| Git: change lists, stash, blame, merging | Files in lists of their own, of which the active one is committed; stash all or some files, look into a stash, apply, pop and drop it; who changed each line, beside the code; conflicts resolved one by one. Lists hold whole files, not parts of one; a merge shows both sides in one text, not three panes to type in | test |
 | Files tab | The folder as it is on disk, with the colours of version control | window, test |
 | Notifications | Over the window and in a list; what appears where can be chosen | window, test |
 | Debug Output | What the program writes for the debugger, and what the debugger tells of modules, symbols and threads | window, test |
