@@ -28,7 +28,7 @@ use super::{
     Annotate, Panel, Workspace, analysis,
     cleanup::CleanUp,
     debug::{JumpToCursor, RunToCursor},
-    hierarchy::CallHierarchy,
+    hierarchy::{CallHierarchy, TypeHierarchy},
     refactor::{Preview, Report},
     testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
 };
@@ -443,6 +443,7 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .menu("Go to Implementation", Box::new(GoToImplementation))
         .menu("Find Usages", Box::new(FindUsages))
         .menu("Call Hierarchy", Box::new(CallHierarchy))
+        .menu("Type Hierarchy", Box::new(TypeHierarchy))
         .menu("Members of This File…", Box::new(FileMembers))
         .menu_with_disabled("Rename…", readonly, Box::new(Rename))
         .menu_with_disabled("Format File", readonly, Box::new(FormatFile))

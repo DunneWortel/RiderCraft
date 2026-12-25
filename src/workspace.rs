@@ -118,7 +118,7 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
-use hierarchy::CallHierarchy;
+use hierarchy::{CallHierarchy, TypeHierarchy};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
@@ -1931,6 +1931,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::call_hierarchy))
+            .on_action(cx.listener(Self::type_hierarchy))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))

@@ -1,4 +1,4 @@
-//! The panel with who calls what.
+//! The panel with who calls what, or which types come from which.
 
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ use crate::{
     icons,
 };
 
-actions!([CallHierarchy]);
+actions!([CallHierarchy, TypeHierarchy]);
 
 /// The tree that is shown, and what is chosen in it.
 pub(super) struct Shown {
@@ -29,17 +29,23 @@ pub(super) struct Shown {
 
 impl Workspace {
     pub(super) fn call_hierarchy(&mut self, _: &CallHierarchy, _: &mut Window, cx: &mut Context<Self>) {
-        let way = match &self.hierarchy {
-            Some(shown) => shown.tree.way,
-            _ => Way::Callers,
-        };
-        self.start_hierarchy(way, cx);
+        self.start_hierarchy(self.last_way(Way::Callers), cx);
+    }
+
+    pub(super) fn type_hierarchy(&mut self, _: &TypeHierarchy, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_hierarchy(self.last_way(Way::Derived), cx);
+    }
+
+    /// The way that was looked at last, if it is of the same sort as `usual`.
+    fn last_way(&self, usual: Way) -> Way {
+        let last = self.hierarchy.as_ref().map(|shown| shown.tree.way);
+        last.filter(|way| way.of_types() == usual.of_types()).unwrap_or(usual)
     }
 
     fn start_hierarchy(&mut self, way: Way, cx: &mut Context<Self>) {
         let Some(place) = self.place(cx) else { return };
         let name = csharp::name_at(&place.text, place.offset);
-        let what = "method or property";
+        let what = if way.of_types() { "type" } else { "method or property" };
         if name.is_empty() {
             return self.set_status(format!("Put the cursor on a {what} first"), cx);
         }
@@ -117,8 +123,11 @@ impl Workspace {
     }
 
     pub(super) fn render_hierarchy_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let ways = [("Callers", Way::Callers), ("Callees", Way::Callees)];
         let now = self.hierarchy.as_ref().map(|shown| shown.tree.way);
+        let ways = match now.is_some_and(Way::of_types) {
+            true => [("Derived Types", Way::Derived), ("Base Types", Way::Bases)],
+            false => [("Callers", Way::Callers), ("Callees", Way::Callees)],
+        };
         let ways = ways.map(|(name, way)| {
             Button::new(name)
                 .ghost()
@@ -142,7 +151,7 @@ impl Workspace {
     pub(super) fn render_hierarchy(&self, cx: &Context<Self>) -> AnyElement {
         let quiet = cx.theme().muted_foreground;
         let Some(shown) = &self.hierarchy else {
-            let text = "Who calls a member appears here after Call Hierarchy in the menu of the editor";
+            let text = "Calls and types appear here after Call Hierarchy or Type Hierarchy in the menu of the editor";
             return div().p_3().text_sm().text_color(quiet).child(text).into_any_element();
         };
         let rows: Rc<[_]> = shown.tree.rows().into();
@@ -157,7 +166,7 @@ impl Workspace {
                 let arrow = if node.open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
                 let note = match node.calls.len() {
                     _ if node.waiting => "Reading…".to_string(),
-                    _ if node.again => "calls itself, see above".to_string(),
+                    _ if node.again => "see above".to_string(),
                     0 | 1 => String::new(),
                     several => format!("{several} calls"),
                 };

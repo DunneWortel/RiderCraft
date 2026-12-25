@@ -30,6 +30,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Search everywhere | Types, members and files; no actions or settings | window, test, server |
 | Find usages | Yes; not grouped by kind of use | window, test, server |
 | Call hierarchy | Callers or callees of a member as a tree that opens step by step, with a jump to each call; no filters by solution or project, and the tree is used with the mouse only | test, server |
+| Type hierarchy | Base types or derived types as a tree that opens step by step; types without source, such as `object`, are left out, and both ways are not shown in one tree | test, server |
 | Rename | Whole solution, with the files named after the type; warns if it brings new errors, but not if a name silently comes to mean something else | window, test, server |
 | Preview of a refactoring | All changes in one comparison, to apply or give up as a whole; from the rename window, or always by a setting | test |
 | Uses of the name at the cursor | Marked in the file, with assignments in another colour | test, server |

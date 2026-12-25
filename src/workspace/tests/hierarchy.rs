@@ -1,7 +1,7 @@
 //! Who calls what, in the workspace.
 
 use super::*;
-use crate::hierarchy::Way;
+use crate::{hierarchy::Way, workspace::{CallHierarchy, TypeHierarchy}};
 
 /// What the server says about a member whose name starts at `line`.
 fn member(sample: &Sample, name: &str, file: &str, line: u32) -> Value {
@@ -58,6 +58,30 @@ fn callers_open_one_by_one(cx: &mut TestAppContext) {
     let calls = json!([{ "to": member(&sample, "three", "App/Program.cs", 2), "fromRanges": [range(0, 1, 2)] }]);
     server.answer("callHierarchy/outgoingCalls", calls, cx);
     assert_eq!(names(&this, cx), ["one", " three"]);
+}
+
+#[gpui_kit::test]
+fn types_go_both_ways(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let server = Server::connect(&this, cx);
+
+    cx.dispatch_action(TypeHierarchy);
+    server.answer("textDocument/prepareTypeHierarchy", json!([member(&sample, "one", "App/Program.cs", 0)]), cx);
+    server.answer("typeHierarchy/subtypes", json!([member(&sample, "User", "App/Models/User.cs", 0)]), cx);
+    assert_eq!(names(&this, cx), ["one", " User"]);
+    this.update(cx, |this, cx| this.turn_hierarchy(Way::Bases, cx));
+    server.answer("typeHierarchy/supertypes", json!([]), cx);
+    assert_eq!(names(&this, cx), ["one"]);
+    this.update(cx, |this, cx| this.turn_hierarchy(Way::Derived, cx));
+    server.answer("typeHierarchy/subtypes", json!([member(&sample, "User", "App/Models/User.cs", 0)]), cx);
+    click("hierarchy-row-1", cx);
+    this.read_with(cx, |this, _| assert_eq!(this.documents[this.active].path, sample.path("App/Models/User.cs")));
+
+    // Calls are asked for again after types.
+    cx.dispatch_action(CallHierarchy);
+    server.answer("textDocument/prepareCallHierarchy", Value::Null, cx);
 }
 
 #[gpui_kit::test]

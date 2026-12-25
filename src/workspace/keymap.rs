@@ -177,6 +177,7 @@ fn commands() -> Vec<Command> {
         row(Editor, GoToImplementation, &["ctrl-f12"]),
         row(Editor, FindUsages, &["shift-f12"]),
         row(Editor, CallHierarchy, &["ctrl-k ctrl-t"]),
+        row(Editor, TypeHierarchy, &[]),
         row(Editor, FileMembers, &["alt-\\"]),
         row(Editor, ToggleCodeActions, &["alt-enter"]),
         row(Editor, Rename, &["f2", "ctrl-r ctrl-r"]),

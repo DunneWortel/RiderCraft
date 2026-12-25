@@ -1,4 +1,4 @@
-//! Who calls a member and what it calls, as a tree that is asked for bit by bit.
+//! Who calls a member, or which types a type comes from, as a tree that is asked for bit by bit.
 
 use std::path::PathBuf;
 
@@ -12,12 +12,24 @@ use crate::lsp;
 pub enum Way {
     Callers,
     Callees,
+    /// What a type is made from.
+    Bases,
+    /// What is made from a type.
+    Derived,
 }
 
 impl Way {
+    /// Whether it goes through types and not through calls.
+    pub fn of_types(self) -> bool {
+        matches!(self, Self::Bases | Self::Derived)
+    }
+
     /// What the server is asked for the item at the start.
     pub fn start(self) -> &'static str {
-        "textDocument/prepareCallHierarchy"
+        match self.of_types() {
+            true => "textDocument/prepareTypeHierarchy",
+            false => "textDocument/prepareCallHierarchy",
+        }
     }
 
     /// What the server is asked for what is below an item.
@@ -25,6 +37,8 @@ impl Way {
         match self {
             Self::Callers => "callHierarchy/incomingCalls",
             Self::Callees => "callHierarchy/outgoingCalls",
+            Self::Bases => "typeHierarchy/supertypes",
+            Self::Derived => "typeHierarchy/subtypes",
         }
     }
 
@@ -33,6 +47,7 @@ impl Way {
         match self {
             Self::Callers => Some("from"),
             Self::Callees => Some("to"),
+            Self::Bases | Self::Derived => None,
         }
     }
 }
@@ -257,6 +272,16 @@ mod tests {
         assert_eq!((tree.nodes[1].path.clone(), tree.nodes[1].at), (file("Side.cs"), Position::new(1, 4)));
         assert!(Hierarchy::new(Way::Callees, &Value::Null).is_none());
     }
+
+    #[test]
+    fn types_are_answered_without_calls() {
+        let mut tree = Hierarchy::new(Way::Bases, &json!([item("Dot", 1)])).unwrap();
+        assert_eq!(tree.ask(0).unwrap().0, "typeHierarchy/supertypes");
+        tree.fill(0, &json!([item("Shape", 2), item("IShape", 3)]));
+        assert_eq!(shown(&tree), ["Dot", " Shape", " IShape"]);
+        assert_eq!(tree.go(2), (file("IShape.cs"), Position::new(3, 4)));
+        assert_eq!(tree.again(Way::Derived).ask(0).unwrap().0, "typeHierarchy/subtypes");
+    }
 }
 
 /// What Roslyn really answers.
@@ -315,6 +340,9 @@ class Fat : Dot { int M() => Area(); }
             assert_eq!(callers, named(&[("Dot.Twice(int)", 0), ("Dot.Area()", 2), ("Dot.Dot()", 1), ("Dot.Side", 1)]));
             let callees = below(Way::Callees, "Area() =>").await;
             assert_eq!(callees, named(&[("Dot.Area()", 0), ("Dot.Twice(int)", 2)]));
+            // Inside a member the type around it is meant.
+            assert_eq!(below(Way::Bases, "Area() =>").await, named(&[("Dot", 0), ("IShape", 0)]));
+            assert_eq!(below(Way::Derived, "Dot :").await, named(&[("Dot", 0), ("Fat", 0)]));
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

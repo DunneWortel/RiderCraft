@@ -228,6 +228,7 @@ impl Client {
                             }},
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "callHierarchy": {},
+                            "typeHierarchy": {},
                             "codeAction": {
                                 "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } },
                                 "resolveSupport": { "properties": ["edit"] },
