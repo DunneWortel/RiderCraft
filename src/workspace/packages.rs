@@ -6,7 +6,10 @@ use gpui_kit::component::{
 };
 
 use super::{files::step, *};
-use crate::packages::{self, Found, Installed, order};
+use crate::{
+    packages::{self, Found, Installed, Query, order},
+    sources::{self, Places},
+};
 
 actions!([ShowPackages]);
 
@@ -17,6 +20,10 @@ const ROW: f32 = 26.;
 pub(super) struct Packages {
     typed: Entity<InputState>,
     prerelease: bool,
+    /// The names of the sources that are on, and the one to look in; without
+    /// one, all of them.
+    pub sources: Rc<Vec<String>>,
+    pub source: Option<String>,
     /// Without a project, all of them.
     of: Option<PathBuf>,
     pub installed: Rc<Vec<Installed>>,
@@ -54,6 +61,8 @@ impl Packages {
         Self {
             typed,
             prerelease: false,
+            sources: Rc::default(),
+            source: None,
             of: None,
             installed: Rc::default(),
             stale: true,
@@ -78,6 +87,7 @@ impl Packages {
     /// Forgets the packages of the solution that was open.
     pub fn clear(&mut self) {
         (self.of, self.selected, self.detail, self.version) = (None, None, None, None);
+        (self.sources, self.source) = (Rc::default(), None);
         (self.installed, self.stale, self.reading, self.unread) = (Rc::default(), true, false, None);
         self._read = gpui_kit::Task::ready(());
     }
@@ -119,7 +129,18 @@ impl Workspace {
         let (solution, prerelease) = (scan.solution.path.clone(), self.packages.prerelease);
         (self.packages.stale, self.packages.reading) = (false, true);
         cx.notify();
+        let places = Places::real(self.packages_dir());
         self.packages._read = cx.spawn(async move |this, cx| {
+            let sources = cx.background_spawn(async move { sources::read(&places).0 }).await;
+            let there = this.update(cx, |this, cx| {
+                let on: Vec<_> = sources.into_iter().filter(|one| one.on).map(|one| one.name).collect();
+                this.packages.source.take_if(|name| !on.contains(name));
+                this.packages.sources = Rc::new(on);
+                cx.notify();
+            });
+            if there.is_err() {
+                return;
+            }
             let from = solution.clone();
             let read = cx.background_spawn(async move { packages::installed(&from) }).await;
             let known = read.as_ref().map(Vec::clone).unwrap_or_default();
@@ -145,13 +166,24 @@ impl Workspace {
     }
 
     /// Where `dotnet` looks for `nuget.config`.
-    fn packages_dir(&self) -> Option<PathBuf> {
+    pub(super) fn packages_dir(&self) -> Option<PathBuf> {
         self.scan.as_ref().map(|scan| scan.solution.dir().to_path_buf())
+    }
+
+    fn query(&self, text: String, dir: PathBuf) -> Query {
+        Query { text, prerelease: self.packages.prerelease, source: self.packages.source.clone(), dir }
+    }
+
+    /// Asks the sources again, after another choice of what to look for.
+    pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
+        self.search_packages(Duration::ZERO, cx);
+        if let Some(id) = self.packages.selected.clone() {
+            self.select_package(id, cx);
+        }
     }
 
     pub(super) fn search_packages(&mut self, wait: Duration, cx: &mut Context<Self>) {
         let text = self.packages.typed.read(cx).value().trim().to_string();
-        let prerelease = self.packages.prerelease;
         self.packages.unfound = None;
         cx.notify();
         let dir = self.packages_dir().filter(|_| !text.is_empty() && !text.starts_with('-'));
@@ -160,10 +192,11 @@ impl Workspace {
             self.packages._search = gpui_kit::Task::ready(());
             return;
         };
+        let query = self.query(text, dir);
         self.packages.searching = true;
         self.packages._search = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            let found = cx.background_spawn(async move { packages::search(&text, prerelease, &dir) }).await;
+            let found = cx.background_spawn(async move { packages::search(&query) }).await;
             this.update(cx, |this, cx| {
                 this.packages.searching = false;
                 this.packages.unfound = match &found {
@@ -180,12 +213,12 @@ impl Workspace {
 
     pub(super) fn select_package(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(dir) = self.packages_dir() else { return };
-        let prerelease = self.packages.prerelease;
-        self.packages.selected = Some(id.clone());
+        let query = self.query(id.clone(), dir);
+        self.packages.selected = Some(id);
         (self.packages.detail, self.packages.version, self.packages.undetailed) = (None, None, None);
         cx.notify();
         self.packages._detail = cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { packages::versions(&id, prerelease, &dir) }).await;
+            let read = cx.background_spawn(async move { packages::versions(&query) }).await;
             this.update(cx, |this, cx| {
                 match read {
                     Ok((versions, newest)) => this.packages.detail = Some((Rc::new(versions), newest)),
@@ -292,6 +325,27 @@ impl Workspace {
                 })
             },
         );
+        let (sources, chosen, this) = (self.packages.sources.clone(), self.packages.source.clone(), cx.entity());
+        let label = chosen.clone().unwrap_or_else(|| "All sources".into());
+        let source = Button::new("packages-source").outline().small().label(label).dropdown_caret(true).dropdown_menu(
+            move |menu, _, _| {
+                let all = std::iter::once(("All sources".to_string(), None));
+                let each = sources.iter().map(|name| (name.clone(), Some(name.clone())));
+                let menu = all.chain(each).fold(menu.scrollable(true).max_h(px(420.)), |menu, (name, source)| {
+                    let (this, now) = (this.clone(), source == chosen);
+                    menu.item(PopupMenuItem::new(name).checked(now).on_click(move |_, _, cx| {
+                        this.update(cx, |this, cx| {
+                            this.packages.source = source.clone();
+                            this.look_again(cx);
+                        })
+                    }))
+                });
+                let this = this.clone();
+                menu.separator().item(PopupMenuItem::new("Package Sources…").on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.show_settings_page(preferences::NUGET, window, cx))
+                }))
+            },
+        );
         let old = self.outdated().len();
         let doing = match (self.packages.searching, self.packages.reading) {
             (true, _) => "Searching…",
@@ -307,14 +361,12 @@ impl Workspace {
             .gap(px(8.))
             .child(div().w(px(260.)).child(Input::new(&self.packages.typed).small().prefix(icons::SEARCH)))
             .child(scope)
+            .child(source)
             .child(Checkbox::new("prerelease").label("Prerelease").checked(self.packages.prerelease).on_click(cx.listener(
                 |this, on, _, cx| {
                     this.packages.prerelease = *on;
-                    this.search_packages(Duration::ZERO, cx);
                     this.read_packages(cx);
-                    if let Some(id) = this.packages.selected.clone() {
-                        this.select_package(id, cx);
-                    }
+                    this.look_again(cx);
                 },
             )))
             .child(div().flex_1().min_w_0().truncate().text_color(quiet).child(doing))

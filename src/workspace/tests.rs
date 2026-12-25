@@ -35,6 +35,7 @@ mod refactor;
 mod search;
 mod settings;
 mod snippets;
+mod sources;
 mod split;
 mod terminal;
 mod testing;

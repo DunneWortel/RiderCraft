@@ -77,7 +77,9 @@ impl Places {
     /// The files there are. The first one goes first.
     fn files(&self) -> Vec<(PathBuf, Scope)> {
         let mut all = Vec::new();
-        let above = self.solution.iter().flat_map(|dir| dir.ancestors());
+        // Tests keep to their own folder.
+        let far = if cfg!(test) { 1 } else { usize::MAX };
+        let above = self.solution.iter().flat_map(|dir| dir.ancestors().take(far));
         all.extend(above.filter_map(config_in).map(|file| (file, Scope::Solution)));
         all.extend(self.user.iter().filter(|file| file.is_file()).map(|file| (file.clone(), Scope::User)));
         let machine = self.machine.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten();
@@ -298,6 +300,12 @@ pub fn remove(places: &Places, source: &Source) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Removes the login of a source.
+pub fn forget_login(places: &Places, name: &str) -> Result<()> {
+    let files = places.files().into_iter().filter(|(_, scope)| *scope != Scope::Machine);
+    files.map(|(file, _)| change(&file, |text| take(text, LOGINS, name))).collect()
 }
 
 /// Changes a file's text, if that makes a difference.
@@ -601,12 +609,14 @@ impl Cache {
 
     /// Deletes what is in it.
     pub fn clear(&self) -> Result<()> {
+        ensure!(!cfg!(test), "tests do not clear what the user has");
         crate::dotnet::ask(&["nuget", "locals", &self.name, "--clear"], &std::env::temp_dir()).map(drop)
     }
 }
 
 /// The caches there are, with their sizes. Takes a while.
 pub fn caches() -> Result<Vec<Cache>> {
+    ensure!(!cfg!(test), "tests do not look at what the user has");
     let mut all = read_caches(&crate::dotnet::ask(&["nuget", "locals", "all", "--list"], &std::env::temp_dir())?);
     for one in &mut all {
         one.size = Some(size(&one.path));
@@ -645,7 +655,10 @@ pub fn bytes(count: u64) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Cache, Login, Places, Scope, Source, add, bytes, decoded, edit, encoded, read, read_caches, remove, turn};
+    use super::{
+        Cache, Login, Places, Scope, Source, add, bytes, decoded, edit, encoded, forget_login, read, read_caches, remove,
+        turn,
+    };
 
     const USER: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -740,6 +753,8 @@ mod tests {
         assert_eq!(sample.user(), new.replace("Our_x0020_feed", "Feed_x0020_2"));
         assert_eq!(one(&places, "Feed 2").user.as_deref(), Some("ada"));
 
+        forget_login(&places, "feed 2").unwrap();
+        assert_eq!(one(&places, "Feed 2").user, None);
         remove(&places, &one(&places, "Feed 2")).unwrap();
         let text = sample.user();
         assert!(!text.contains("Feed") && !text.contains("open") && text.contains("<!-- Ours. -->") && text.contains("globalPackagesFolder"));

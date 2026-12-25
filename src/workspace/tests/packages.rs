@@ -81,6 +81,16 @@ fn packages_are_installed_updated_and_removed(cx: &mut TestAppContext) {
         let found: Vec<_> = this.packages.found.iter().map(|one| (one.id.as_str(), one.latest.as_str())).collect();
         assert_eq!(found, [("Tiny.Lib", "1.1.0")]);
     });
+    // Also in that source alone, and not in one that is not there.
+    for (source, count) in [("nowhere", 0), ("feed", 1)] {
+        this.update(cx, |this, cx| {
+            this.packages.source = Some(source.into());
+            this.look_again(cx);
+        });
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        this.read_with(cx, |this, _| assert_eq!(this.packages.found.len(), count, "{source}"));
+    }
     this.update(cx, |this, cx| this.select_package("Tiny.Lib".into(), cx));
     cx.run_until_parked();
     this.read_with(cx, |this, _| assert_eq!(*this.packages.detail.as_ref().unwrap().0, ["1.1.0", "1.0.0"]));

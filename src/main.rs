@@ -32,6 +32,7 @@ mod search;
 mod settings;
 mod snippets;
 mod solution;
+mod sources;
 mod steps;
 mod symbols;
 mod terminal;

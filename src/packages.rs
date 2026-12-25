@@ -310,19 +310,34 @@ fn read_search(text: &str) -> Result<Vec<Found>> {
     Ok(found)
 }
 
-fn ask(text: &str, prerelease: bool, more: &[&str], dir: &Path) -> Result<Vec<Found>> {
+/// Where to look, and for what.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub text: String,
+    pub prerelease: bool,
+    /// The name of a source; without one, all that are on.
+    pub source: Option<String>,
+    /// Where `dotnet` looks for `nuget.config`.
+    pub dir: PathBuf,
+}
+
+fn ask(query: &Query, more: &[&str]) -> Result<Vec<Found>> {
+    let Query { text, prerelease, source, dir } = query;
     let mut args = vec!["package", "search", text, "--format", "json", "--verbosity", "detailed"];
     args.extend(more);
-    if prerelease {
+    if let Some(source) = source {
+        args.extend(["--source", source]);
+    }
+    if *prerelease {
         args.push("--prerelease");
     }
     read_search(&dotnet::ask(&args, dir)?)
 }
 
 /// Packages that fit a text; one that several sources have only once.
-pub fn search(text: &str, prerelease: bool, dir: &Path) -> Result<Vec<Found>> {
+pub fn search(query: &Query) -> Result<Vec<Found>> {
     let mut all: Vec<Found> = Vec::new();
-    for one in ask(text, prerelease, &["--take", FOUND], dir)? {
+    for one in ask(query, &["--take", FOUND])? {
         match all.iter_mut().find(|old| old.id.eq_ignore_ascii_case(&one.id)) {
             Some(old) if order(&one.latest, &old.latest).is_gt() => *old = one,
             Some(_) => {}
@@ -333,8 +348,8 @@ pub fn search(text: &str, prerelease: bool, dir: &Path) -> Result<Vec<Found>> {
 }
 
 /// All versions of a package, the newest first, and what the newest says of it.
-pub fn versions(id: &str, prerelease: bool, dir: &Path) -> Result<(Vec<String>, Found)> {
-    newest_first(ask(id, prerelease, &["--exact-match"], dir)?).with_context(|| format!("No source has {id}"))
+pub fn versions(query: &Query) -> Result<(Vec<String>, Found)> {
+    newest_first(ask(query, &["--exact-match"])?).with_context(|| format!("No source has {}", query.text))
 }
 
 fn newest_first(mut all: Vec<Found>) -> Option<(Vec<String>, Found)> {

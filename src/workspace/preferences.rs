@@ -6,7 +6,9 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
 };
 
-use super::{keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, terminal::kinds, *};
+use super::{
+    keymap::KeymapEditor, plugins::PluginEditor, snippets::TemplateEditor, sources::SourceEditor, terminal::kinds, *,
+};
 use crate::{
     inspections::{RULES, Strength},
     offers::{Goal, Offer},
@@ -85,6 +87,7 @@ const TOOLS: &str = "Tools";
 const KEYMAP: usize = 3;
 const TEMPLATES: usize = 7;
 const PLUGINS: usize = 12;
+pub(super) const NUGET: usize = SECTIONS.len() - 1;
 
 /// The switch for the whole solution, then each inspection.
 const INSPECTIONS: [Row; RULES.len() + 1] = {
@@ -244,6 +247,8 @@ const SECTIONS: &[Section] = &[
         name: "Terminal",
         rows: &[row("Shell:", "", Kind::Shell), row("Font size:", "", Kind::Number(TERMINAL))],
     },
+    // Last, as `NUGET` says.
+    Section { under: TOOLS, name: "NuGet Sources and Caches", rows: &[] },
 ];
 
 pub(super) struct Preferences {
@@ -254,12 +259,13 @@ pub(super) struct Preferences {
     pub(super) keys: Entity<KeymapEditor>,
     pub(super) templates: Entity<TemplateEditor>,
     pub(super) plugins: Entity<PluginEditor>,
+    pub(super) sources: Entity<SourceEditor>,
     workspace: WeakEntity<Workspace>,
     _typing: Vec<Subscription>,
 }
 
 impl Preferences {
-    fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(workspace: WeakEntity<Workspace>, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = Settings::of(cx).clone();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         let numbers = NUMBERS.each_ref().map(|number| {
@@ -289,7 +295,8 @@ impl Preferences {
         let templates = cx.new(|cx| TemplateEditor::new(&draft.snippets, window, cx));
         let keys = cx.new(|cx| KeymapEditor::new(&draft.keys, cx));
         let plugins = cx.new(|cx| PluginEditor::new(&draft.plugins, workspace.clone(), cx));
-        Self { draft, shown: 0, search, numbers, keys, templates, plugins, workspace, _typing: typing }
+        let sources = cx.new(|cx| SourceEditor::new(workspace.clone(), dir, window, cx));
+        Self { draft, shown: 0, search, numbers, keys, templates, plugins, sources, workspace, _typing: typing }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -304,6 +311,7 @@ impl Preferences {
             || section.rows.iter().any(|row| has(row.label) || has(row.note))
             || at == KEYMAP && self.keys.read(cx).finds(query, cx)
             || at == PLUGINS && self.plugins.read(cx).finds(query, cx)
+            || at == NUGET && self.sources.read(cx).finds(query)
     }
 
     #[cfg(test)]
@@ -586,6 +594,8 @@ impl Render for Preferences {
                             div().flex_1().min_h_0().child(self.templates.clone()).into_any_element()
                         } else if self.shown == PLUGINS {
                             div().flex_1().min_h_0().child(self.plugins.clone()).into_any_element()
+                        } else if self.shown == NUGET {
+                            div().flex_1().min_h_0().child(self.sources.clone()).into_any_element()
                         } else {
                             page.into_any_element()
                         }),
@@ -642,8 +652,8 @@ impl Workspace {
         if window.has_active_dialog(cx) {
             return;
         }
-        let this = cx.entity().downgrade();
-        let shown = cx.new(|cx| Preferences { shown: page, ..Preferences::new(this, window, cx) });
+        let (this, dir) = (cx.entity().downgrade(), self.packages_dir());
+        let shown = cx.new(|cx| Preferences { shown: page, ..Preferences::new(this, dir, window, cx) });
         self.preferences = shown.downgrade();
         let opening = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -709,12 +719,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not everything: `test` is something else there.
-    use super::{KEYMAP, PLUGINS, SECTIONS, TEMPLATES};
+    use super::{KEYMAP, NUGET, PLUGINS, SECTIONS, TEMPLATES};
 
     #[test]
     fn the_keymap_has_its_place() {
         assert_eq!(SECTIONS[KEYMAP].name, "Keymap");
         assert_eq!(SECTIONS[TEMPLATES].name, "Live Templates");
         assert_eq!(SECTIONS[PLUGINS].name, "Plugins");
+        assert_eq!(SECTIONS[NUGET].name, "NuGet Sources and Caches");
     }
 }

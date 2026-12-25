@@ -86,6 +86,7 @@ mod preferences;
 mod profiler;
 mod runs;
 mod snippets;
+mod sources;
 mod split;
 mod stash;
 mod terminal;

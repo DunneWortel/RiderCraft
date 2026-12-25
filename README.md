@@ -131,7 +131,13 @@ which a click on a place opens it.
 
 The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with
 their newer versions and known vulnerabilities. Search in it to install another, in one project or in
-all of them. It uses the package sources that `dotnet` is set up with.
+all of them, and choose there which source to look in.
+
+**Settings | Tools | NuGet Sources and Caches** lists the package sources of the solution's
+`nuget.config`, the user's and the computer's, and adds, changes, turns off and removes those of the
+first two. On Windows a password is locked up in the file, so that only the same user can read it;
+elsewhere, name an environment variable as `%NAME%`. The same page shows how large NuGet's caches are
+and clears them.
 
 ### Debugging
 
