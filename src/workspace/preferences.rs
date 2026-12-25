@@ -464,6 +464,7 @@ impl Workspace {
         for document in &self.documents {
             document.editor.update(cx, |editor, cx| page::tint(editor, cx));
             self.show_stops(document, cx);
+            self.paint(document, cx);
         }
         window.refresh();
     }

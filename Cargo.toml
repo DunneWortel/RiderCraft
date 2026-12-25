@@ -27,9 +27,28 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 similar = "2.7"
 url = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip", "cookies"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+uuid = { version = "1", features = ["v4"] }
+# Databases.
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+postgres = "0.19"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
 trash = "5"
 alacritty_terminal = "0.26.0"
+
+# Windows' own TLS, as `rustls` there would need a second library for its ciphers.
+[target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "winauth", "native-tls", "sql-browser-tokio"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

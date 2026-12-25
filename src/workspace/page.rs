@@ -48,6 +48,10 @@ pub(super) struct Page {
     found: RefCell<Found>,
     /// The rows with code that was measured.
     covered: RefCell<Vec<(usize, State)>>,
+    /// The rows where something starts that can be run by itself, as a request does.
+    runs: RefCell<Vec<usize>>,
+    /// Colours from `ink`.
+    inks: RefCell<Option<TextDecorationCollection>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -78,12 +82,27 @@ impl Page {
         self.covered.borrow().clone()
     }
 
+    pub fn set_runs(&self, rows: Vec<usize>) {
+        *self.runs.borrow_mut() = rows;
+    }
+
+    pub fn runs(&self) -> Vec<usize> {
+        self.runs.borrow().clone()
+    }
+
+    /// Colours parts of the text, in place of those that were coloured before.
+    pub fn paint(&self, editor: &mut EditorState, inks: Vec<TextDecoration>, cx: &mut Context<EditorState>) {
+        let mut kept = self.inks.borrow_mut();
+        kept.get_or_insert_with(|| editor.create_decorations_collection(Vec::new(), cx)).set(inks, cx);
+    }
+
     /// Keeps what is known with its lines.
     pub fn follow(&self, edit: &InputEdit, text: &Rope) {
         let mut found = self.found.borrow_mut();
         let old = std::mem::take(&mut *found);
         let moved = |row| breakpoints::moved(row, edit, text);
         self.covered.borrow_mut().retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
+        self.runs.borrow_mut().retain_mut(|row| moved(*row).map(|new| *row = new).is_some());
         found.used = old.used.into_iter().filter_map(|(row, used)| Some((moved(row)?, used))).collect();
         found.entry = old.entry.and_then(moved);
         let ends = |rows: Range<usize>| Some(moved(rows.start)?..moved(rows.end - 1)? + 1);
@@ -358,8 +377,12 @@ impl Workspace {
                 let Some(document) = self.documents.get(self.active) else { return };
                 let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
-                if left && entry && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.) {
+                let on_icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
+                let runs = document.page.runs.borrow().contains(&row);
+                if on_icon && entry {
                     self.start(Task::Run, window, cx);
+                } else if on_icon && runs {
+                    self.run_requests(vec![row], window, cx);
                 } else if !self.click_gutter(row, event.button, window, cx) {
                     return;
                 }
@@ -504,6 +527,9 @@ impl Workspace {
                     stamp(window, point(left + px(ICON), y), 16., icon, look::AT, app);
                 }
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
+                    stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
+                }
+                for y in page.runs.borrow().iter().filter(|row| rows.contains(row)).filter_map(|row| middle(*row)) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {

@@ -197,6 +197,7 @@ impl Workspace {
                         .menu_with_disabled("Edit configurations…", Box::new(EditConfigurations), !loaded)
                         .menu("Attach to process…", Box::new(AttachToProcess))
                         .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
+                        .menu("HTTP client", Box::new(ShowHttp))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings));
@@ -351,6 +352,9 @@ impl Workspace {
             }))
             .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
                 self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
+            }))
+            .children((self.panel == Some(Panel::Http) || !self.http.history.is_empty()).then(|| {
+                self.toggle("toggle-http", icons::HTTP_WINDOW, "HTTP Client".into(), Panel::Http, cx)
             }))
             .children((!self.plugins.pages.is_empty()).then(|| {
                 self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)

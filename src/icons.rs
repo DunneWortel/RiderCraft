@@ -48,6 +48,7 @@ glyphs! {
     PACKAGES_WINDOW = 20. "own/packages",
     COVERAGE_WINDOW = 20. "expui/toolwindows/coverage@20x20",
     PLUGINS_WINDOW = 20. "own/plugins",
+    HTTP_WINDOW = 20. "own/http",
     PROFILER_WINDOW = 20. "expui/toolwindows/profiler@20x20",
     COVER = 16. "expui/run/runWithCoverage",
     PROFILE = 16. "expui/run/profile",
@@ -161,6 +162,7 @@ glyphs! {
     HTML = 16. "expui/fileTypes/html",
     YAML = 16. "expui/fileTypes/yaml",
     IMAGE = 16. "expui/fileTypes/image",
+    REQUESTS = 16. "own/requests",
     UNKNOWN = 16. "expui/fileTypes/unknown",
     CLASS = 16. "expui/nodes/class",
     METHOD = 16. "own/method",
@@ -249,6 +251,7 @@ pub fn file(path: &std::path::Path) -> Glyph {
         "config" | "editorconfig" | "gitignore" | "ini" | "toml" => CONFIG,
         "html" | "cshtml" | "razor" => HTML,
         "yml" | "yaml" => YAML,
+        "http" | "rest" => REQUESTS,
         "png" | "jpg" | "jpeg" | "gif" | "ico" | "svg" | "bmp" | "webp" => IMAGE,
         _ => UNKNOWN,
     }

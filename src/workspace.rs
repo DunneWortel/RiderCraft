@@ -66,6 +66,8 @@ mod find;
 mod frame;
 mod graph;
 mod hint;
+mod http;
+mod ink;
 mod keymap;
 mod packages;
 mod page;
@@ -102,6 +104,7 @@ use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
 use page::Page;
@@ -218,6 +221,8 @@ enum Panel {
     Coverage,
     Profiler,
     Plugins,
+    /// Answers to the requests of `.http` files.
+    Http,
 }
 
 /// What stands left of the code.
@@ -273,6 +278,7 @@ pub struct Workspace {
     committing: Committing,
     log: Log,
     packages: Packages,
+    http: Http,
     peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
@@ -347,6 +353,7 @@ impl Workspace {
             committing: Committing::new(window, cx),
             log: Log::new(window, cx),
             packages: Packages::new(window, cx),
+            http: Http::new(window, cx),
             peek: None,
             trail: Trail::default(),
             panel: None,
@@ -412,6 +419,7 @@ impl Workspace {
                     this.usages = None;
                     this.find.clear();
                     this.packages.clear();
+                    this.http.clear();
                     this.tests = Tests::default();
                     this.clear_coverage(cx);
                     this.clear_profile(cx);
@@ -834,6 +842,7 @@ impl Workspace {
                     cx.notify();
                     this.check(index, CHECK_DELAY, cx);
                     this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.paint(&this.documents[index], cx);
                     this.peek = None;
                 }
                 _ => {}
@@ -882,6 +891,7 @@ impl Workspace {
         }
         self.connect(index, cx);
         self.show_stops(&self.documents[index], cx);
+        self.paint(&self.documents[index], cx);
         self.read_bases(cx);
         Ok(index)
     }
@@ -931,6 +941,7 @@ impl Workspace {
         let lines = document.editor.read(cx).text().lines_len();
         self.debugger.marks.borrow_mut().clip(&document.path, lines);
         self.show_stops(&self.documents[index], cx);
+        self.paint(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
         self.mark_coverage(index);
         let document = &self.documents[index];
@@ -1577,12 +1588,13 @@ impl Workspace {
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
             Panel::Plugins => "Plugins",
+            Panel::Http => "HTTP Client",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins => self.render_output(),
+            | Panel::Profiler | Panel::Plugins | Panel::Http => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1693,6 +1705,7 @@ impl Workspace {
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
+                        _ if shown == Panel::Http => row.child(self.render_http(cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -1784,6 +1797,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::show_log))
             .on_action(cx.listener(Self::show_packages))
+            .on_action(cx.listener(Self::show_http))
+            .on_action(cx.listener(Self::execute_here))
+            .on_action(cx.listener(Self::run_all_requests))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))

@@ -112,6 +112,11 @@ pub const FOCUS: Shade = Shade(0x3871e1, 0x3871e1);
 pub const NAME: Shade = Shade(0xe0956a, 0x7d3c3c);
 pub const STRING: Shade = Shade(0xc9a26d, 0x8c6c41);
 pub const NUMBER: Shade = Shade(0xed94c0, 0xab2f6b);
+/// The other colours of code, for files that `ink` colours.
+pub const KEYWORD: Shade = Shade(0x6c95eb, 0x0f54d6);
+pub const MEMBER: Shade = Shade(0x66c3cc, 0x0093a1);
+pub const COMMENT: Shade = Shade(0x85c46c, 0x248700);
+pub const TYPE: Shade = Shade(0xc191ff, 0x6b2fba);
 /// Methods that are not the user's own.
 pub const OUTSIDE: Shade = Shade(0x9876aa, 0x6b2fba);
 pub const RUNS: Shade = Shade(0x57965c, 0x338555);
