@@ -134,11 +134,13 @@ impl Workspace {
         }
         let zones = Zone::ALL.map(|zone| {
             let group = SharedString::from(format!("zone-{pane}-{zone:?}"));
+            let named = group.to_string();
             let ([x, y, w, h], [left, top, width, height]) = (zone.area(), zone.mark());
             let mark = at(div(), [(left - x) / w, (top - y) / h, width / w, height / h])
                 .group_drag_over::<Dragged>(group.clone(), |mark| mark.bg(look::CHOSEN.rgb().opacity(0.25)));
             at(div(), zone.area())
                 .group(group)
+                .debug_selector(move || named)
                 .on_drop(cx.listener(move |this, tab, window, cx| this.drop_on(tab, pane, zone, window, cx)))
                 .child(mark)
         });

@@ -1,6 +1,6 @@
 //! Tabs in several panes.
 
-use gpui_kit::Action;
+use gpui_kit::{Action, Modifiers, MouseButton, point, px};
 
 use super::*;
 use crate::panes::Panes;
@@ -213,4 +213,60 @@ fn splits_go_inside_splits(cx: &mut TestAppContext) {
     act(SplitDown, cx);
     act(UnsplitAll, cx);
     assert_eq!(panes(&this, cx), "Program.cs *User.cs");
+}
+
+/// Takes a tab with the mouse and lets it go somewhere: at a part of what is
+/// there by then.
+fn drag(tab: &'static str, to: &'static str, part: f32, cx: &mut VisualTestContext) {
+    let none = Modifiers::default();
+    let from = cx.debug_bounds(tab).unwrap_or_else(|| panic!("no {tab}")).center();
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + point(px(6.), px(0.)), MouseButton::Left, none);
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds(to).unwrap_or_else(|| panic!("no {to}"));
+    let there = point(bounds.left() + bounds.size.width * part, bounds.center().y);
+    cx.simulate_mouse_move(there, MouseButton::Left, none);
+    cx.simulate_mouse_up(there, MouseButton::Left, none);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn tabs_are_dragged(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    for file in ["App/Program.cs", "App/Models/User.cs", "App/App.csproj"] {
+        open_file(&this, sample.path(file), cx);
+    }
+    assert!(cx.debug_bounds("zone-0-Right").is_none(), "nothing is dragged yet");
+
+    // Among the others.
+    drag("tab-2", "tab-0", 0.2, cx);
+    assert_eq!(panes(&this, cx), "*App.csproj Program.cs User.cs");
+    drag("tab-0", "tab-1", 0.8, cx);
+    assert_eq!(panes(&this, cx), "Program.cs *App.csproj User.cs");
+    drag("tab-1", "tab-1", 0.8, cx);
+    assert_eq!(panes(&this, cx), "Program.cs *App.csproj User.cs");
+
+    // To the edges of an editor.
+    drag("tab-2", "zone-0-Right", 0.5, cx);
+    assert_eq!(panes(&this, cx), "[Program.cs *App.csproj | *User.cs]");
+    assert!(cx.debug_bounds("zone-0-Right").is_none(), "the places are gone again");
+    drag("tab-0", "zone-1-Top", 0.5, cx);
+    assert_eq!(panes(&this, cx), "[*App.csproj | [*Program.cs / *User.cs]]");
+    this.read_with(cx, |this, _| assert_eq!(this.documents[this.active].name(), "Program.cs"));
+
+    // Into another pane, whose own goes away once it is empty.
+    let at = |name: &str, cx: &VisualTestContext| {
+        this.read_with(cx, |this, _| this.documents.iter().position(|d| d.name() == name).unwrap())
+    };
+    let tabs = ["tab-0", "tab-1", "tab-2"];
+    drag(tabs[at("Program.cs", cx)], "zone-1-Middle", 0.5, cx);
+    assert_eq!(panes(&this, cx), "[*App.csproj | User.cs *Program.cs]");
+    drag(tabs[at("App.csproj", cx)], tabs[at("User.cs", cx)], 0.2, cx);
+    assert_eq!(panes(&this, cx), "*App.csproj User.cs Program.cs");
+
+    // The only tab of a pane has nothing to leave beside it.
+    act(CloseOtherTabs, cx);
+    drag("tab-0", "zone-1-Left", 0.5, cx);
+    assert_eq!(panes(&this, cx), "*App.csproj");
 }

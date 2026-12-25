@@ -30,6 +30,8 @@ pub(super) struct Split {
     scrolls: RefCell<HashMap<usize, ScrollHandle>>,
     /// How much of each split its parts have.
     sizes: RefCell<HashMap<usize, Entity<ResizableState>>>,
+    /// The tab that hangs at the mouse.
+    pub(super) held: drag::Holding,
 }
 
 impl Split {
@@ -39,7 +41,7 @@ impl Split {
     }
 
     /// Makes a pane beside another.
-    fn divide(&mut self, pane: usize, down: bool, after: bool) -> usize {
+    pub(super) fn divide(&mut self, pane: usize, down: bool, after: bool) -> usize {
         self.last += 1;
         self.panes.split(pane, self.last, down, after);
         self.last
@@ -153,7 +155,7 @@ impl Workspace {
     }
 
     /// The tab that takes the place of one in the same pane.
-    fn neighbour(&self, index: usize) -> Option<usize> {
+    pub(super) fn neighbour(&self, index: usize) -> Option<usize> {
         let tabs = || self.tabs(self.pane(index));
         tabs().find(|other| *other > index).or_else(|| tabs().rev().find(|other| *other < index))
     }
@@ -258,7 +260,9 @@ impl Workspace {
     }
 
     /// Moves a tab into a pane, in front of one there or behind them all.
-    fn put(&mut self, index: usize, pane: usize, before: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn put(
+        &mut self, index: usize, pane: usize, before: Option<usize>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.turn_to(index);
         let from = self.pane(index);
         let next = self.neighbour(index);
@@ -496,8 +500,8 @@ impl Workspace {
                 .item(item("Unsplit All", |this, w, cx| this.unsplit_all(&UnsplitAll, w, cx)))
         };
         let typing = self.typing && index == self.active;
-        chosen_tab(false)
-            .id(("tab", index))
+        let tab = chosen_tab(false).id(("tab", index));
+        self.draggable(tab, index, document.name(), cx)
             .debug_selector(move || format!("tab-{index}"))
             .gap(px(5.))
             .pl(px(7.))
@@ -546,7 +550,8 @@ impl Workspace {
             .overflow_x_scroll()
             .track_scroll(&self.split.scroll(pane))
             .children(tabs)
-            .children((!last.is_empty()).then(|| self.render_change_tab(compared, cx)).flatten());
+            .children((!last.is_empty()).then(|| self.render_change_tab(compared, cx)).flatten())
+            .children(self.render_rest(pane, cx));
         let shown = front.and_then(|index| Some((index, self.documents.get(index)?)));
         card(cx)
             .map(|area| match shown {
@@ -593,10 +598,15 @@ impl Workspace {
                             .child(self.render_page(document, cx))
                             .children(self.render_beside(document, cx))
                             .children(self.render_tally(document, cx))
-                            .children((index == self.active).then(|| self.render_peek(cx)).flatten()),
+                            .children((index == self.active).then(|| self.render_peek(cx)).flatten())
+                            .children(self.render_zones(pane, cx)),
                     ).children(self.render_blame(index, document, cx))),
                 None if let Some(compare) = &self.compare
-                    && compared => area.child(tabs).child(self.render_change(compare, cx)),
+                    && compared => {
+                    let change = div().relative().flex_1().min_h_0().flex().flex_col();
+                    let change = change.child(self.render_change(compare, cx)).children(self.render_zones(pane, cx));
+                    area.child(tabs).child(change)
+                }
                 None => area
                     .items_center()
                     .justify_center()

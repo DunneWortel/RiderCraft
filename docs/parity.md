@@ -18,7 +18,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | XAML | For WPF and for Avalonia: completion of elements, properties, events, enum values and names from the project's assemblies, errors in the XML, go to the class; no check of names and bindings, no designer, not for WinUI; read from the real assemblies of WPF only, not yet from those of Avalonia | test |
 | XML and project files | Colours, errors in the XML, completion of tags in use and of what MSBuild knows | test |
 | Visual Basic | Colours only; its projects load, build and run; breakpoints can be set, but were not tried in a running program | test |
-| Split editor | Any number of sides, inside each other, right or down, each resizable; tabs are not dragged | test |
+| Split editor | Any number of sides, inside each other, right or down, each resizable; tabs are dragged to another place, another side, or an edge that makes a new side; not out of the window | test |
 | Recent files | Yes, with the last solutions in the menu | window, test |
 | Live templates | C# templates with places to fill in, own ones too; no surrounding of code, no macros | window, test |
 | Look | Rider's dark and light colours, its fonts and text sizes; own icons | window |

@@ -65,6 +65,7 @@ mod configurations;
 mod coverage;
 mod debug;
 mod disk;
+mod drag;
 mod editing;
 mod files;
 mod find;

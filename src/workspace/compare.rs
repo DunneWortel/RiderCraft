@@ -303,9 +303,10 @@ impl Workspace {
 
     pub(super) fn render_change_tab(&self, shown: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let compare = self.compare.as_ref()?;
+        let tab = chosen_tab(false).id("change");
         Some(
-            chosen_tab(false)
-                .id("change")
+            self.draggable(tab, self.documents.len(), compare.title(), cx)
+                .debug_selector(|| "tab-change".into())
                 .gap(px(5.))
                 .pl(px(7.))
                 .pr(px(2.))
