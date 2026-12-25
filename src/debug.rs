@@ -32,6 +32,7 @@ use crate::{
     configuration::{Configuration, Profile},
     dotnet, lsp,
     symbols::Symbols,
+    unreal,
 };
 
 /// The argument that makes this program a debugger.
@@ -700,6 +701,14 @@ fn string(value: &Value) -> String {
 pub fn target(configuration: &Configuration) -> Result<Launch> {
     let project = &*configuration.project;
     let profile = configuration.profile()?;
+    if unreal::is_project(project) {
+        let program = unreal::program(project)?;
+        let opened = [program.to_string_lossy().into_owned(), project.to_string_lossy().into_owned()];
+        let launch = unreal_target(opened, configuration, profile.unwrap_or_default());
+        ensure!(launch.dir.is_dir(), "the working directory {} does not exist", launch.dir.display());
+        ensure!(program.is_file(), "{} does not exist", launch.program);
+        return Ok(launch);
+    }
     let mut found = properties(project, configuration.framework.as_deref())?;
     if found["TargetFramework"] == "" {
         let several = string(&found["TargetFrameworks"]);
@@ -757,6 +766,22 @@ fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -
     if !dir.is_empty() {
         launch.dir = launch.dir.join(dir);
     }
+    adjust(&mut launch, configuration, profile);
+    Ok(launch)
+}
+
+/// The editor with a project. What it logs is shown as that of any program.
+fn unreal_target([program, project]: [String; 2], configuration: &Configuration, profile: Profile) -> Launch {
+    let dir = Path::new(&project).parent().unwrap_or(Path::new(".")).to_path_buf();
+    let args = vec![project, "-stdout".into(), "-FullStdOutLogOutput".into()];
+    let mut launch = Launch { program, args, dir, env: Vec::new(), framework: String::new() };
+    adjust(&mut launch, configuration, profile);
+    launch
+}
+
+/// Adds what the configuration and the profile say.
+fn adjust(launch: &mut Launch, configuration: &Configuration, profile: Profile) {
+    let project = &*configuration.project;
     let given = |own: &str, profile: String| if own.trim().is_empty() { profile } else { own.trim().to_string() };
     let dir = given(&configuration.dir, profile.dir);
     if !dir.is_empty() {
@@ -766,7 +791,6 @@ fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -
     launch.env = profile.env;
     launch.env.retain(|(name, _)| !configuration.env.iter().any(|(own, _)| own == name));
     launch.env.extend(configuration.env.iter().cloned());
-    Ok(launch)
 }
 
 /// Splits a command line: spaces part arguments, quotes hold them together.

@@ -82,11 +82,19 @@ impl Sample {
     }
 
     fn open<'a>(&self, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        self.open_as("Sample.slnx", cx)
+    }
+
+    fn open_as<'a>(
+        &self,
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::look::apply(cx);
         });
-        let target = self.path("Sample.slnx");
+        let target = self.path(name);
         let opened = cx.update(|cx| {
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| Workspace::new(Some(target), window, cx))
@@ -125,6 +133,31 @@ fn switch_away_and_back(cx: &mut VisualTestContext) {
     cx.deactivate_window();
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn opens_an_unreal_project(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    std::fs::create_dir_all(sample.path("Source/Game")).unwrap();
+    sample.write("Game.uproject", r#"{"EngineAssociation": "0.1", "Modules": [{"Name": "Game"}]}"#);
+    sample.write("Source/GameEditor.Target.cs", "Type = TargetType.Editor;");
+    sample.write("Source/Game/Game.cpp", "int x;\n");
+    let (this, cx) = sample.open_as("Game.uproject", cx);
+    this.read_with(cx, |this, _| {
+        let scan = this.scan.as_ref().unwrap();
+        assert!(scan.solution.is_unreal() && this.server_status.is_empty());
+        let mut names: Vec<_> = this.configurations.all().iter().map(|one| one.name.clone()).collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+    });
+    for (task, said) in [(super::Task::Debug, "can't be debugged"), (super::Task::Test, "can't be run"), (super::Task::Build, "0.1 was not found")] {
+        this.update_in(cx, |this, window, cx| this.start(task, window, cx));
+        cx.run_until_parked();
+        this.read_with(cx, |this, _| {
+            assert!(!this.busy());
+            assert!(this.status.contains(said), "{}", this.status);
+        });
+    }
 }
 
 /// The names in the explorer, as far as it is unfolded.

@@ -126,6 +126,10 @@ impl Workspace {
     /// Lists what the projects have, and after that what the sources know of it.
     pub(super) fn read_packages(&mut self, cx: &mut Context<Self>) {
         let Some(scan) = &self.scan else { return };
+        if scan.solution.is_unreal() {
+            self.packages.stale = false;
+            return self.set_status("Unreal projects have plugins, not NuGet packages", cx);
+        }
         let (solution, prerelease) = (scan.solution.path.clone(), self.packages.prerelease);
         (self.packages.stale, self.packages.reading) = (false, true);
         cx.notify();

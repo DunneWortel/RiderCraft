@@ -467,6 +467,7 @@ mod tests {
             ("xml", "<!-- c --><Grid Width=\"3\"/>", ["Grid", "Width", "3"]),
             ("fsharp", "// c\nlet add a = \"x\"\n", ["// c", "let", "\"x\""]),
             ("fsharp-signature", "module A\n\nval add: int -> int\n", ["module", "val", "int"]),
+            ("cpp", "// c\nclass A { int x = 3; };\n#include \"a.h\"\n", ["// c", "class", "\"a.h\""]),
             ("vb", "' c\nPublic Class A\n    Dim x As String = \"x\"\nEnd Class\n", ["Public", "Class", "\"x\""]),
         ];
         for (language, code, wanted) in all {

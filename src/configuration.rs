@@ -78,7 +78,7 @@ impl Default for Configuration {
     }
 }
 
-/// A way to start a project, of its `launchSettings.json`.
+/// A way to start a project, of its `launchSettings.json` or what an engine has.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -90,6 +90,9 @@ pub struct Profile {
 impl Profile {
     /// Those of a project that start the project itself.
     pub fn read(project: &Path) -> Vec<Self> {
+        if crate::unreal::is_project(project) {
+            return crate::unreal::profiles();
+        }
         let path = project.with_file_name("Properties").join("launchSettings.json");
         let Ok(text) = std::fs::read(path) else { return Vec::new() };
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);

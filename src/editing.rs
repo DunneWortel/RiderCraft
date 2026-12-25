@@ -27,7 +27,9 @@ impl Comments {
     pub fn of(extension: &str) -> Option<Self> {
         let slashes = Some("//");
         let (line, block) = match extension.to_lowercase().as_str() {
-            "cs" | "csx" | "js" | "ts" | "json" => (slashes, Some(("/*", "*/"))),
+            "cs" | "csx" | "js" | "ts" | "json" | "cpp" | "cc" | "cxx" | "c" | "h" | "hh" | "hpp" | "hxx" | "inl"
+            | "ipp" | "usf" | "ush" => (slashes, Some(("/*", "*/"))),
+            "ini" => (Some(";"), None),
             "fs" | "fsx" | "fsi" => (slashes, Some(("(*", "*)"))),
             "css" => (None, Some(("/*", "*/"))),
             "vb" => (Some("'"), None),

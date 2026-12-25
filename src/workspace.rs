@@ -49,6 +49,7 @@ use crate::{
     snippets::Filling,
     search::{Chosen, Search, Sort},
     settings::{Group, Settings},
+    unreal,
     solution::{self, Needs, Node, Project, Scan},
     steps,
 };
@@ -766,6 +767,10 @@ impl Workspace {
             return;
         }
         let target = &scan.solution.path;
+        if scan.solution.is_unreal() {
+            self.server_status = SharedString::default();
+            return;
+        }
         self._server = self.start_server(Language::CSharp, target.clone(), Vec::new(), cx);
         let projects = scan.solution.projects.iter().map(|project| project.path.clone());
         let projects: Vec<_> = projects.filter(|path| path.extension().is_some_and(|e| e == "fsproj")).collect();
@@ -1291,7 +1296,7 @@ impl Workspace {
             return Ok(true);
         }
         // Projects and how they start are read from these.
-        let of_solution = ["csproj", "fsproj", "vbproj", "sln", "slnx", "props", "targets"]
+        let of_solution = ["csproj", "fsproj", "vbproj", "sln", "slnx", "props", "targets", "uproject"]
             .iter()
             .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
             || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
@@ -1537,6 +1542,21 @@ impl Workspace {
         self.start_with(task, None, window, cx);
     }
 
+    /// Why a task is not for the project that is open.
+    fn cannot(&self, task: Task) -> Option<&'static str> {
+        self.scan.as_ref().filter(|scan| scan.solution.is_unreal())?;
+        match task {
+            Task::Build | Task::Run => None,
+            Task::Debug => Some("C++ can't be debugged here: run the project, and attach Visual Studio or Rider to it"),
+            Task::Test | Task::DebugTests | Task::CoverTests => {
+                Some("Tests of Unreal projects can't be run here, but in the editor's Session Frontend")
+            }
+            Task::Cover | Task::Profile => {
+                Some("Only .NET programs can be measured here: Unreal Insights measures the editor and the game")
+            }
+        }
+    }
+
     /// `filter` is for tests: which ones to run.
     fn start_with(
         &mut self,
@@ -1553,6 +1573,9 @@ impl Workspace {
         }
         if self.scan.is_none() {
             return self.set_status("Open a solution first", cx);
+        }
+        if let Some(why) = self.cannot(task) {
+            return self.set_status(why, cx);
         }
         if !task.runs() {
             let solution = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
@@ -1584,7 +1607,20 @@ impl Workspace {
                 log = Some(crate::build::place());
                 title = build.title();
                 let dir = build.target.parent().unwrap_or(&build.target).to_path_buf();
-                (build.args(), build.target, dir)
+                if unreal::is_project(&build.target) {
+                    match unreal::build(&build.target, build.verb) {
+                        Ok((command, said)) => {
+                            other = Some(command);
+                            (said, build.target, dir)
+                        }
+                        Err(error) => {
+                            self.set_status(format!("{error:#}"), cx);
+                            return false;
+                        }
+                    }
+                } else {
+                    (build.args(), build.target, dir)
+                }
             }
             Work::Tool(tool) => {
                 other = Some(steps::command(&tool, &solution.path));
@@ -1685,6 +1721,7 @@ impl Workspace {
     fn receive(&mut self, doing: &mut Doing, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
         let Doing { task, label, log, run, covers } = doing;
         let (task, builds) = (*task, log.is_some());
+        let game = self.scan.as_ref().map(|scan| &scan.solution).filter(|solution| builds && solution.is_unreal());
         let output = Rc::make_mut(&mut self.output);
         let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
@@ -1693,7 +1730,11 @@ impl Workspace {
                     if builds {
                         self.builds.read(&line);
                     }
-                    if let Some(problem) = dotnet::parse_problem(&line) {
+                    let problem = match game {
+                        Some(game) => unreal::problem(&line, &game.path),
+                        None => dotnet::parse_problem(&line),
+                    };
+                    if let Some(problem) = problem {
                         // MSBuild repeats every diagnostic in its summary.
                         let key = (
                             problem.path.clone(),
@@ -1832,13 +1873,14 @@ impl Workspace {
                     let path = PathBuf::from(item.id.to_string());
                     let is_file = !entry.is_folder();
                     let kind = item.id.split(':').next().unwrap_or_default();
-                    let need = ["framework", "package", "project"].contains(&kind);
+                    let need = ["framework", "package", "project", "engine", "module", "plugin"].contains(&kind);
                     let icon = match kind {
                         "solution" => icons::SOLUTION,
                         "needs" => icons::DEPENDENCIES,
                         "project" if is_file => icons::PROJECT,
                         _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
                         _ if is_file => icons::file(&path),
+                        _ if !files && unreal::is_project(&path) => icons::UNREAL,
                         _ if !files && solution::is_project(&path) => icons::PROJECT,
                         _ => icons::FOLDER,
                     };
@@ -2383,6 +2425,9 @@ fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
         .children(group("framework", "Frameworks", &needs.frameworks))
         .children(group("package", "Packages", &needs.packages))
         .children(group("project", "Projects", &needs.projects))
+        .children(group("engine", "Engine", needs.engine.as_slice()))
+        .children(group("module", "Modules", &needs.modules))
+        .children(group("plugin", "Plugins", &needs.plugins))
 }
 
 /// Shows a new version of a tree, with the same rows open and selected.

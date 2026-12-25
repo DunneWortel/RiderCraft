@@ -90,6 +90,7 @@ impl Workspace {
         };
         let sharp = place.as_ref().and_then(|dir| self.project_of(dir));
         let sharp = sharp.is_some_and(|project| project.path.extension().is_some_and(|kind| kind == "csproj"));
+        let game = self.scan.as_ref().is_some_and(|scan| scan.solution.is_unreal());
         let real = self.scan.as_ref().is_some_and(|scan| !solution::is_project(&scan.solution.path));
         let group = match &row {
             Row::Group(name) => Some(name.clone()),
@@ -133,7 +134,7 @@ impl Workspace {
                 Some(item(name, Rc::new(|this, window, cx| this.new_scratch(extension, window, cx))))
             }));
         }
-        if let Some(project) = project.clone() {
+        if let Some(project) = project.clone().filter(|_| !game) {
             let packages_of = project.clone();
             if !adds.is_empty() {
                 adds.push(None);
@@ -193,8 +194,9 @@ impl Workspace {
                     Some(first.disabled(startup.is_none()).checked(starts)),
                     Some(act(&format!("Edit {name}"), &path, |this, path, w, cx| this.open_file(&path, None, w, cx))),
                     None,
-                    Some(act("Publish…", &path, Self::ask_publish)),
-                    Some(act("Rename…", &path, Self::ask_rename)),
+                    Some(act("Publish…", &path, Self::ask_publish).disabled(game)),
+                    // The names of its targets and modules hang on it.
+                    Some(act("Rename…", &path, Self::ask_rename).disabled(game)),
                     Some(act("Remove from Solution…", &path, Self::remove_project).disabled(!real)),
                     None,
                 ]);

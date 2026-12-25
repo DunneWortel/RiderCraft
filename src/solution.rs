@@ -1,4 +1,4 @@
-//! Reads .sln, .slnx and SDK-style .csproj files into the explorer's tree.
+//! Reads .sln, .slnx, SDK-style .csproj and .uproject files into the explorer's tree.
 
 use std::{
     collections::HashMap,
@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 
-use crate::configuration::Profile;
+use crate::{configuration::Profile, unreal};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
@@ -20,7 +20,7 @@ pub struct Project {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
     pub name: String,
-    /// What `dotnet` is pointed at: the solution or the lone project.
+    /// What is built: the solution or the lone project.
     pub path: PathBuf,
     pub projects: Vec<Project>,
 }
@@ -36,8 +36,11 @@ impl Project {
         self.path.parent().unwrap_or(Path::new("."))
     }
 
-    /// Whether `dotnet run` can start it.
+    /// Whether `dotnet run` or an engine can start it.
     pub fn is_runnable(&self) -> bool {
+        if unreal::is_project(&self.path) {
+            return true;
+        }
         let text = std::fs::read_to_string(&self.path).unwrap_or_default().to_lowercase();
         ["<outputtype>exe<", "<outputtype>winexe<", "microsoft.net.sdk.web\"", "microsoft.net.sdk.worker\""]
             .iter()
@@ -48,7 +51,7 @@ impl Project {
 const PROJECT_EXTENSIONS: [&str; 3] = ["csproj", "fsproj", "vbproj"];
 
 pub fn is_project(path: &Path) -> bool {
-    has_extension(path, &PROJECT_EXTENSIONS)
+    has_extension(path, &PROJECT_EXTENSIONS) || unreal::is_project(path)
 }
 
 fn has_extension(path: &Path, wanted: &[&str]) -> bool {
@@ -65,7 +68,7 @@ impl Solution {
     /// Opens a solution, a project, or the first of either in a folder.
     pub fn open(path: &Path) -> Result<Self> {
         let path = if path.is_dir() { find_in(path)? } else { path.to_path_buf() };
-        let projects = if has_extension(&path, &PROJECT_EXTENSIONS) {
+        let projects = if is_project(&path) {
             vec![Project { name: stem(&path), path: path.clone(), folders: Vec::new() }]
         } else {
             let text = std::fs::read_to_string(&path)
@@ -82,6 +85,11 @@ impl Solution {
 
     pub fn dir(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    /// Whether it is a project of the Unreal Engine, which `dotnet` knows nothing of.
+    pub fn is_unreal(&self) -> bool {
+        unreal::is_project(&self.path)
     }
 }
 
@@ -105,10 +113,17 @@ pub struct Needs {
     /// With their versions, where the project file has them.
     pub packages: Vec<String>,
     pub projects: Vec<String>,
+    /// These are of Unreal projects.
+    pub engine: Option<String>,
+    pub modules: Vec<String>,
+    pub plugins: Vec<String>,
 }
 
 impl Needs {
     fn read(project: &Path) -> Self {
+        if unreal::is_project(project) {
+            return unreal::needs(project);
+        }
         std::fs::read_to_string(project).map(|text| Self::parse(&text)).unwrap_or_default()
     }
 
@@ -146,7 +161,8 @@ impl Needs {
 impl Scan {
     pub fn read(path: &Path) -> Result<Self> {
         let solution = Solution::open(path)?;
-        let files = solution.projects.iter().map(|p| files(p.dir())).collect();
+        let files_of = |p: &Project| if unreal::is_project(&p.path) { unreal::files(p.dir()) } else { files(p.dir()) };
+        let files = solution.projects.iter().map(files_of).collect();
         let runnable: Vec<_> = solution.projects.iter().filter(|p| p.is_runnable()).cloned().collect();
         let profiles = runnable.iter().map(|p| Profile::read(&p.path)).collect();
         let needs = solution.projects.iter().map(|p| Needs::read(&p.path)).collect();
@@ -169,7 +185,8 @@ fn find_in(dir: &Path) -> Result<PathBuf> {
     let mut entries: Vec<PathBuf> =
         std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())).collect();
     entries.sort();
-    [&["slnx"][..], &["sln"], &PROJECT_EXTENSIONS]
+    // The solutions beside a .uproject are made from it, for Visual Studio.
+    [&["uproject"][..], &["slnx"], &["sln"], &PROJECT_EXTENSIONS]
         .iter()
         .find_map(|wanted| entries.iter().find(|p| has_extension(p, wanted)).cloned())
         .with_context(|| format!("no solution or project in {}", dir.display()))

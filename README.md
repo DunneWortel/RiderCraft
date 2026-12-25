@@ -90,7 +90,7 @@ git clone https://github.com/DunneWortel/RiderCraft
 cd RiderCraft
 
 cargo build --release --workspace              # the IDE and its debugger
-cargo run --release -- path/to/App.sln         # open a solution
+cargo run --release -- path/to/App.sln         # open a solution, or a .uproject of Unreal
 ```
 
 There are no ready-made downloads yet. Some parts are fetched when they are first needed:

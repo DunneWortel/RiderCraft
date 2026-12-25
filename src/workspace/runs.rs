@@ -20,6 +20,7 @@ use crate::{
     settings::Group,
     steps::{self, Step},
     terminal::{Event, Terminal},
+    unreal,
 };
 
 /// How long a program that was asked to stop may take.
@@ -264,6 +265,10 @@ impl Workspace {
         let Some(step) = plan.steps.pop_front() else { return self.runs.give_up() };
         plan.waits = Waits::Start;
         let work = match step {
+            // One of blueprints alone starts as it is.
+            Step::Build(build) if unreal::is_project(&build.target) && unreal::target(&build.target).is_none() => {
+                return self.go_on(window, cx);
+            }
             Step::Build(build) => Work::Build(build),
             Step::Tool(tool) => Work::Tool(tool),
             Step::Finish(one) => {
@@ -420,6 +425,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(why) = self.cannot(task) {
+            return self.set_status(why, cx);
+        }
         let Some(names) = self.runs_with(&starts, cx) else { return };
         if starts.parts.is_some() && matches!(task, Task::Cover | Task::Profile) {
             return self.set_status("Only one program is measured at a time: choose one of the compound", cx);

@@ -99,7 +99,8 @@ pub fn language(path: &Path) -> &'static str {
         "fs" | "fsx" => "fsharp",
         "fsi" => "fsharp-signature",
         "vb" => "vb",
-        "json" => "json",
+        "json" | "uproject" | "uplugin" => "json",
+        "cpp" | "cc" | "cxx" | "c" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" | "usf" | "ush" => "cpp",
         _ => "text",
     }
 }

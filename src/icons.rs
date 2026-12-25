@@ -167,11 +167,14 @@ glyphs! {
     // Files and what is in them.
     SOLUTION = 16. "own/solution",
     PROJECT = 16. "own/project",
+    UNREAL = 16. "own/unreal",
     DEPENDENCIES = 16. "own/dependencies",
     LIBRARY = 16. "expui/nodes/library",
     LIBRARIES = 16. "expui/nodes/libraryFolder",
     FOLDER = 16. "expui/nodes/folder",
     CSHARP = 16. "expui/fileTypes/Csharp",
+    CPP = 16. "own/cpp",
+    HEADER = 16. "own/header",
     JSON = 16. "expui/fileTypes/json",
     XML = 16. "expui/fileTypes/xml",
     TEXT = 16. "expui/fileTypes/text",
@@ -284,7 +287,10 @@ pub fn file(path: &std::path::Path) -> Glyph {
     }
     match extension {
         "cs" | "csx" => CSHARP,
-        "json" => JSON,
+        "json" | "uplugin" => JSON,
+        "uproject" => UNREAL,
+        "cpp" | "cc" | "cxx" | "c" | "inl" | "ipp" | "usf" | "ush" => CPP,
+        "h" | "hh" | "hpp" | "hxx" => HEADER,
         "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "pubxml" | "resx" => XML,
         "sln" | "slnx" => SOLUTION,
         "txt" | "log" => TEXT,

@@ -80,8 +80,13 @@ impl Report {
             self.part(&project, None).done = Some(true);
             return;
         }
-        let Some(problem) = dotnet::parse_problem(line) else { return };
-        let list = match owner(line) {
+        let game = self.unreal();
+        let problem = match &game {
+            Some(project) => crate::unreal::problem(line, project),
+            None => dotnet::parse_problem(line),
+        };
+        let Some(problem) = problem else { return };
+        let list = match owner(line).or(game.map(|project| (project, None))) {
             Some((project, framework)) => &mut self.part(&project, framework.as_deref()).problems,
             None => &mut self.loose,
         };
@@ -91,8 +96,17 @@ impl Report {
         }
     }
 
+    /// The Unreal project, if that is what is built. There is no log of it.
+    fn unreal(&self) -> Option<PathBuf> {
+        self.projects.first().filter(|path| crate::unreal::is_project(path)).cloned()
+    }
+
     pub fn finish(&mut self, succeeded: bool, stopped: bool, took: Duration) {
         (self.done, self.stopped, self.took) = (Some(succeeded), stopped, Some(took));
+        if let Some(project) = self.unreal() {
+            let part = self.part(&project, None);
+            (part.done, part.took) = (Some(succeeded), Some(took));
+        }
         for part in &mut self.parts {
             if part.count(Severity::Error) > 0 {
                 part.done = Some(false);

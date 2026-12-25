@@ -101,6 +101,9 @@ impl Workspace {
     }
 
     pub(super) fn ask_publish(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if unreal::is_project(&project) {
+            return self.set_status("Unreal projects are packaged by the editor: Platforms, Package Project", cx);
+        }
         let (profiles, others) = publish::read(&project);
         let mut frameworks = self
             .scan

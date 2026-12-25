@@ -10,6 +10,7 @@ What Rider does, and how far RiderCraft is. How each part was checked:
 | Job | RiderCraft | Checked |
 | --- | --- | --- |
 | Open solutions and projects | `.sln`, `.slnx`, project files | window, test |
+| Unreal Engine projects | `.uproject`: files, modules, plugins; build, rebuild, clean, run the editor or the game. No completion or debugging of C++ | window, test |
 | Solution explorer | Yes; follows the disk | window, test |
 | Files and projects | Add, rename and delete files, folders, projects and solutions; project references. Renaming a file offers to rename its type. Files are not moved by dragging | window, test |
 | Edit C# with semantic colours | Yes | window |

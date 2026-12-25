@@ -134,6 +134,9 @@ impl Workspace {
         if let Some(report) = &mut self.builds.report {
             report.finish(succeeded, stopped, took);
         }
+        if self.scan.as_ref().is_some_and(|scan| scan.solution.is_unreal()) {
+            return; // Only MSBuild writes a log.
+        }
         let read = cx.background_spawn(async move {
             let built = build::read_log(&file);
             let _ = std::fs::remove_file(&file);

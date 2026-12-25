@@ -50,6 +50,7 @@ mod symbols;
 mod terminal;
 mod testing;
 mod tools;
+mod unreal;
 mod usages;
 mod workspace;
 

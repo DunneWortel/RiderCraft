@@ -42,7 +42,7 @@ mysql = { version = "28", default-features = false, features = ["minimal-rust", 
 
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
+gpui-kit = { version = "1.1", features = ["tree-sitter-cpp", "tree-sitter-csharp", "tree-sitter-html"] }
 trash = "5"
 alacritty_terminal = "0.26.0"
 tree-sitter = "0.27"
