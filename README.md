@@ -377,12 +377,28 @@ cargo test -- --include-ignored    # also the real language server and debugger,
 cargo run --example gpu            # shows which GPU and driver are in use
 ```
 
+### Installer for Windows
+
+With [NSIS 3](https://nsis.sourceforge.io) and PowerShell 7, on the computer where RiderCraft builds:
+
+```sh
+pwsh installer/build.ps1     # makes target/RiderCraft-<version>-setup.exe
+```
+
+`-makensis path/to/makensis.exe` uses NSIS from its zip, and `-noBuild` packs the program that was built
+last. The installer is for one user and needs no administrator. `/S` installs without questions, with
+`/DESKTOP`, `/PATH` and `/OPENWITH` for the choices and `/D=C:\folder` at the end for another folder.
+It is not signed, so Windows warns about one that was downloaded.
+
+### Folders
+
 | Folder | |
 | --- | --- |
 | `src/` | The IDE |
 | `debugger/` | The .NET debugger, a program of its own on ICorDebug |
 | `vendor/` | Patched gpui crates, for Vulkan on Windows and the look of text: [vendor/README.md](vendor/README.md) |
 | `examples/plugins/` | A plugin to start from |
+| `installer/` | The Windows installer |
 | `scripts/` | Tools that drive the window and compare pictures of it with Rider |
 
 ## License and credits
