@@ -28,6 +28,7 @@ use super::{
     Annotate, Panel, Workspace, analysis,
     cleanup::CleanUp,
     debug::{JumpToCursor, RunToCursor},
+    bookmarks::ToggleBookmark,
     hierarchy::{CallHierarchy, TypeHierarchy},
     refactor::{Preview, Report},
     testing::{CoverTestsHere, DebugTestsHere, RunTestsHere},
@@ -455,6 +456,7 @@ pub(super) fn menu(menu: NativeMenu, editor: &Entity<EditorState>, readonly: boo
         .separator()
         .menu("Run to Cursor", Box::new(RunToCursor))
         .menu("Jump to Cursor", Box::new(JumpToCursor))
+        .menu("Toggle Bookmark", Box::new(ToggleBookmark))
         .menu("Annotate with Git Blame", Box::new(Annotate))
         .separator()
         .menu_with_disabled("Cut", readonly || !can.is_copyable(), Box::new(Cut))

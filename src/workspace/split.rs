@@ -163,6 +163,10 @@ impl Workspace {
             let document = &mut self.documents[other];
             (document.stamp, document.format, document.dirty) = (stamp, format, false);
         }
+        // They moved with the text, which is on the disk now.
+        if !self.bookmarks.of(&self.documents[index].path).is_empty() {
+            self.save_bookmarks();
+        }
         self.tell_plugins(Topic::Saved, || json!({ "file": self.documents[index].path }), cx);
     }
 

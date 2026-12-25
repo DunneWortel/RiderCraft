@@ -352,6 +352,8 @@ impl Workspace {
         }
         self.debugger.marks.borrow_mut().files.retain(|file, _| !file.starts_with(path));
         self.save_breakpoints();
+        self.bookmarks.forget(path);
+        self.save_bookmarks();
     }
 
     /// Has tabs, breakpoints and the way back follow a file or folder.
@@ -368,6 +370,8 @@ impl Workspace {
         }
         drop(marks);
         self.save_breakpoints();
+        self.bookmarks.moved(|path| moved(path, from, to));
+        self.save_bookmarks();
         for (path, _) in self.trail.before.iter_mut().chain(&mut self.trail.after) {
             if let Some(new) = moved(path, from, to) {
                 *path = new;

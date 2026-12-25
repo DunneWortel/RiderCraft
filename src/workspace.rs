@@ -56,6 +56,7 @@ mod analysis;
 mod attach;
 mod cleanup;
 mod blame;
+mod bookmarks;
 mod breakpoints;
 mod changes;
 mod code;
@@ -99,6 +100,7 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
@@ -242,6 +244,7 @@ enum Panel {
     Profiler,
     /// Who calls what.
     Hierarchy,
+    Bookmarks,
     Plugins,
 }
 
@@ -321,6 +324,7 @@ pub struct Workspace {
     seen: HashSet<(PathBuf, u32, u32, String)>,
     usages: Option<Rc<Usages>>,
     hierarchy: Option<hierarchy::Shown>,
+    bookmarks: Bookmarks,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -404,6 +408,7 @@ impl Workspace {
             seen: HashSet::new(),
             usages: None,
             hierarchy: None,
+            bookmarks: Bookmarks::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -466,6 +471,7 @@ impl Workspace {
                     this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
+                    this.load_bookmarks(&scan.solution.path);
                     this.names.clear();
                     this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
@@ -1023,6 +1029,7 @@ impl Workspace {
                 followed.follow(edit, text);
             }
             this.fill(&editor, event, cx);
+            this.follow_bookmarks(&editor, event);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
         events.push(cx.subscribe_in(&editor, window, |this, editor, event: &InputEditsEvent, window, cx| {
@@ -1037,6 +1044,9 @@ impl Workspace {
             if markup.kind() == markup::Kind::Xaml {
                 self.read_names(path, cx);
             }
+        }
+        if self.open_at(path).is_none() {
+            self.bookmarks.settle(path, editor.read(cx).text());
         }
         // The compared change comes after the documents.
         let comparing = self.comparing();
@@ -1109,6 +1119,7 @@ impl Workspace {
         };
         (document.format, document.stamp, document.dirty) = (format, stamp, false);
         let focused = window.focused(cx);
+
         document.editor.update(cx, |editor, cx| {
             let at = editor.cursor_position();
             editor.set_value(text, window, cx);
@@ -1119,8 +1130,9 @@ impl Workspace {
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
-        let lines = document.editor.read(cx).text().lines_len();
-        self.debugger.marks.borrow_mut().clip(&document.path, lines);
+        let text = document.editor.read(cx).text();
+        self.debugger.marks.borrow_mut().clip(&document.path, text.lines_len());
+        self.bookmarks.settle(&document.path, text);
         self.show_stops(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
         self.read_blame(index, Duration::ZERO, cx);
@@ -1771,13 +1783,14 @@ impl Workspace {
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
             Panel::Hierarchy => "Hierarchy",
+            Panel::Bookmarks => "Bookmarks",
             Panel::Plugins => "Plugins",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Hierarchy | Panel::Plugins => self.render_output(),
+            | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Plugins => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1878,6 +1891,7 @@ impl Workspace {
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
                         _ if shown == Panel::Hierarchy => row.child(self.render_hierarchy(cx)),
+                        _ if shown == Panel::Bookmarks => row.child(self.render_bookmarks(cx)),
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
@@ -1932,6 +1946,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::call_hierarchy))
             .on_action(cx.listener(Self::type_hierarchy))
+            .on_action(cx.listener(Self::toggle_bookmark))
+            .on_action(cx.listener(Self::next_bookmark))
+            .on_action(cx.listener(Self::previous_bookmark))
+            .on_action(cx.listener(Self::describe_bookmark))
+            .on_action(cx.listener(Self::show_bookmarks))
+            .map(|root| bookmarks::listen(root, cx))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))

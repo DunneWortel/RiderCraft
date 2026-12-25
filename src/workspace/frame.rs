@@ -355,6 +355,9 @@ impl Workspace {
             .children((self.panel == Some(Panel::Hierarchy) || self.hierarchy.is_some()).then(|| {
                 self.toggle("toggle-hierarchy", icons::STRUCTURE, "Hierarchy".into(), Panel::Hierarchy, cx)
             }))
+            .children((self.panel == Some(Panel::Bookmarks) || !self.bookmarks.is_empty()).then(|| {
+                self.toggle("toggle-bookmarks", icons::BOOKMARKS_WINDOW, "Bookmarks".into(), Panel::Bookmarks, cx)
+            }))
             .children((!self.plugins.pages.is_empty()).then(|| {
                 self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)
             }))
