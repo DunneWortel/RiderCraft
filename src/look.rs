@@ -256,8 +256,21 @@ pub fn features(cx: &App) -> FontFeatures {
 
 /// Takes over the size that the user chose for code.
 pub fn resize(cx: &mut App) {
-    let size = px(Settings::of(cx).code_size);
-    Theme::update(cx, |theme| theme.mono_font_size = size);
+    let (size, font) = (px(Settings::of(cx).code_size), code_font(cx));
+    Theme::update(cx, |theme| {
+        theme.mono_font_size = size;
+        theme.mono_font_family = font;
+    });
+}
+
+/// The font that came with the program.
+pub const CODE_FONT: &str = "JetBrains Mono";
+
+fn code_font(cx: &App) -> SharedString {
+    match Settings::of(cx).code_font.trim() {
+        "" => CODE_FONT.into(),
+        font => font.to_string().into(),
+    }
 }
 
 pub fn apply(cx: &mut App) {
@@ -326,13 +339,13 @@ pub fn repaint(cx: &mut App) {
         Look::System => matches!(cx.window_appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight),
     };
     LIGHT.set(light);
-    let code_size = px(Settings::of(cx).code_size);
+    let (code_size, font) = (px(Settings::of(cx).code_size), code_font(cx));
     Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     Theme::update(cx, |theme| {
         let hsla = |shade: Shade| -> Hsla { shade.rgb().into() };
         theme.font_family = "Inter".into();
         theme.font_size = px(TEXT_SIZE);
-        theme.mono_font_family = "JetBrains Mono".into();
+        theme.mono_font_family = font;
         theme.mono_font_size = code_size;
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));

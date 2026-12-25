@@ -13,6 +13,7 @@ mod find;
 mod git;
 mod hierarchy;
 mod icons;
+mod indent;
 mod inspections;
 mod look;
 mod lsp;

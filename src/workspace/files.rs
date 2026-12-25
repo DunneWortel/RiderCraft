@@ -280,7 +280,7 @@ impl Workspace {
     }
 
     pub(super) fn create(&mut self, kind: Kind, name: &str, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        match files::create(kind, name, dir, self.project_of(dir)) {
+        match files::create(kind, name, dir, self.project_of(dir), Settings::of(cx).endings) {
             Ok(path) => {
                 if kind != Kind::Folder {
                     // Inside the braces, where there are any.
