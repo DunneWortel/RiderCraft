@@ -38,6 +38,7 @@ mod snippets;
 mod split;
 mod terminal;
 mod testing;
+mod versions;
 
 /// A solution of one project in a folder of its own, removed at the end.
 struct Sample(PathBuf);

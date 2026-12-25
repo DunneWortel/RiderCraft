@@ -312,7 +312,8 @@ pub fn opened(solution: &Path) {
     write("last.json", &solution);
 }
 
-fn file(name: &str) -> Option<PathBuf> {
+/// Where the app keeps something of its own.
+pub fn file(name: &str) -> Option<PathBuf> {
     // Tests neither depend on what the user chose nor change it.
     if cfg!(test) { None } else { Some(dirs::data_local_dir()?.join("RiderCraft").join(name)) }
 }

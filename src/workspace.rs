@@ -93,6 +93,7 @@ mod history;
 mod notices;
 mod tables;
 mod vcs;
+mod versions;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -101,6 +102,7 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use versions::{LocalHistory, PutLabel, Versions};
 use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
 use changes::Peek;
 use commit::{Committing, ShowCommit};
@@ -248,6 +250,8 @@ enum Panel {
     /// Who calls what.
     Hierarchy,
     Bookmarks,
+    /// Local history.
+    Versions,
     Plugins,
 }
 
@@ -328,6 +332,7 @@ pub struct Workspace {
     usages: Option<Rc<Usages>>,
     hierarchy: Option<hierarchy::Shown>,
     bookmarks: Bookmarks,
+    versions: Versions,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -416,6 +421,7 @@ impl Workspace {
             usages: None,
             hierarchy: None,
             bookmarks: Bookmarks::default(),
+            versions: Versions::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -481,6 +487,7 @@ impl Workspace {
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
                     this.load_bookmarks(&scan.solution.path);
+                    this.load_versions(&scan.solution.path, cx);
                     this.names.clear();
                     this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
@@ -1117,6 +1124,10 @@ impl Workspace {
 
     /// Replaces an open file's text with what is on disk.
     fn reload(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &self.documents[index];
+        let old = document::encode(&document.editor.read(cx).value(), document.format).into_bytes();
+        let why = ["Before another program changed it", "Changed by another program"];
+        self.keep_change(&document.path.clone(), [Some(old), Some(bytes.clone())], why, cx);
         for index in self.all_at(&self.documents[index].path.clone()) {
             self.reload_view(index, bytes.clone(), window, cx);
         }
@@ -1592,6 +1603,9 @@ impl Workspace {
                 Some(code) => format!("{} failed (exit code {code})", task.label()),
                 None => format!("{} was ended by a signal", task.label()),
             };
+            if task.label() == Task::Build.label() || run.is_some() {
+                self.put_label(status.clone(), cx);
+            }
             if task.label() == Task::Build.label() {
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
@@ -1802,13 +1816,14 @@ impl Workspace {
             Panel::Profiler => "Profiler",
             Panel::Hierarchy => "Hierarchy",
             Panel::Bookmarks => "Bookmarks",
+            Panel::Versions => "Local History",
             Panel::Plugins => "Plugins",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Plugins => self.render_output(),
+            | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins => self.render_output(),
             Panel::Usages => {
                 let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
                 let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -1910,6 +1925,7 @@ impl Workspace {
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
                         _ if shown == Panel::Hierarchy => row.child(self.render_hierarchy(cx)),
                         _ if shown == Panel::Bookmarks => row.child(self.render_bookmarks(cx)),
+                        _ if shown == Panel::Versions => row.child(self.render_versions(cx)),
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
@@ -1969,6 +1985,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_bookmark))
             .on_action(cx.listener(Self::describe_bookmark))
             .on_action(cx.listener(Self::show_bookmarks))
+            .on_action(cx.listener(Self::local_history))
+            .on_action(cx.listener(Self::ask_label))
             .map(|root| bookmarks::listen(root, cx))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))

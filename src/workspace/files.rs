@@ -9,7 +9,7 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::files::{self, Kind, Template};
+use crate::files::{self, Kind, Template, moved};
 
 actions!([OpenFile, DeleteFile, RenameFile, NewSolution]);
 
@@ -189,6 +189,15 @@ impl Workspace {
             }
         };
         let mut more = more;
+        let place = match &tidied {
+            Row::Folder(path) | Row::File(path) | Row::Project(path) => Some(path.clone()),
+            Row::Solution => place,
+            _ => None,
+        };
+        if let Some(place) = place {
+            let show = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.show_versions(place.clone(), cx);
+            more.extend([None, Some(item("Local History", Rc::new(show)))]);
+        }
         if !matches!(tidied, Row::Need { .. }) && !self.cleanable(&tidied).is_empty() {
             let clean = item("Code Cleanup", Rc::new(move |this, window, cx| {
                 this.clean_up_files(this.cleanable(&tidied), window, cx)
@@ -340,6 +349,8 @@ impl Workspace {
             }
         }
         files::relocate(from, to, &solution)?;
+        let (old, new, at) = (from.to_path_buf(), to.to_path_buf(), crate::local_history::now());
+        self.keep(cx, move |store| store.moved(&old, &new, at));
         self.moved(from, to, window, cx);
         self.configurations.moved(|path| moved(path, from, to));
         Ok(true)
@@ -397,7 +408,7 @@ impl Workspace {
         self.activate(active, window, cx);
     }
 
-    fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (title, kind) = match path.is_dir() {
             true => ("Delete Folder", "The folder and everything in it"),
@@ -419,8 +430,13 @@ impl Workspace {
             steps.clear();
         }
         self.dotnet("Deleting", "Nothing was deleted", steps, window, cx, move |this, window, cx| {
-            let deleted = path.clone();
-            let work = cx.background_spawn(async move { files::delete(&deleted) });
+            let (deleted, store) = (path.clone(), this.versions.store.clone());
+            let work = cx.background_spawn(async move {
+                if let Some(Err(error)) = store.map(|store| store.keep_deleted(&deleted)) {
+                    log::warn!("local history: {error:#}");
+                }
+                files::delete(&deleted)
+            });
             cx.spawn_in(window, async move |this, cx| {
                 let result = work.await;
                 this.update_in(cx, |this, window, cx| {
@@ -429,6 +445,7 @@ impl Workspace {
                     }
                     this.forget(&path, window, cx);
                     this.refresh(window, cx);
+                    this.keep(cx, |_| Ok(())); // Lists what was kept.
                 })
                 .ok();
             })
@@ -858,7 +875,3 @@ fn kind_icon(kind: Kind) -> icons::Glyph {
     }
 }
 
-fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    let rest = path.strip_prefix(from).ok()?;
-    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
-}

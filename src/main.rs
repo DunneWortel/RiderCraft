@@ -15,6 +15,7 @@ mod hierarchy;
 mod icons;
 mod indent;
 mod inspections;
+mod local_history;
 mod look;
 mod lsp;
 mod markup;

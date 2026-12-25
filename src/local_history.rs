@@ -2,9 +2,10 @@
 //! had back. A log says when each was kept and why; the texts lie beside it.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io::Write as _,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,7 +14,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::files::moved;
+use crate::{files::moved, git};
 
 /// How long versions are kept.
 const KEPT: Duration = Duration::from_secs(5 * 24 * 60 * 60);
@@ -75,6 +76,30 @@ fn name_for(bytes: &[u8]) -> String {
     format!("{:016x}-{:x}", hasher.finish(), bytes.len())
 }
 
+/// What to change in `now` to have `old` again: bytes of it, and what goes there.
+pub fn changes(old: &str, now: &str) -> Vec<(Range<usize>, String)> {
+    // Where each line starts, and the last one ends.
+    let starts = |text: &str| {
+        let ends = text.split_inclusive('\n').scan(0, |at, line| {
+            *at += line.len();
+            Some(*at)
+        });
+        std::iter::once(0).chain(ends).collect::<Vec<_>>()
+    };
+    let (olds, nows) = (starts(old), starts(now));
+    let change = |hunk: git::Hunk| {
+        let text = &old[olds[hunk.old.start]..olds[hunk.old.end]];
+        (nows[hunk.new.start]..nows[hunk.new.end], text.to_string())
+    };
+    git::hunks(old, now).into_iter().map(change).collect()
+}
+
+pub fn changed(text: &str, changes: &[(Range<usize>, String)]) -> String {
+    let mut text = text.to_string();
+    changes.iter().rev().for_each(|(range, new)| text.replace_range(range.clone(), new));
+    text
+}
+
 fn lines(entries: &[Entry]) -> Result<String> {
     entries.iter().map(|entry| Ok(serde_json::to_string(entry)? + "\n")).collect()
 }
@@ -117,35 +142,49 @@ impl History {
     /// Keeps versions, given with when they were, unless they are the same as the last one.
     pub fn keep(&self, path: &Path, versions: &[(u64, &str, Vec<u8>)]) -> Result<()> {
         let _one = self.writes.lock();
-        let entries = self.entries();
-        let last = entries.iter().rev().find_map(|entry| match &entry.event {
-            Event::Kept { path: other, text } if other == path => Some(Some(text.clone())),
-            Event::Gone { path: other, .. } if other == path => Some(None),
-            Event::Moved { from, to } if path.starts_with(to) || path.starts_with(from) => Some(None),
-            _ => None,
-        });
-        let mut last = last.flatten();
+        let mut last = self.last();
         let mut new = Vec::new();
         for (at, why, bytes) in versions {
-            if bytes.len() as u64 > LARGEST || last.as_ref() == Some(&name_for(bytes)) {
-                continue;
-            }
-            let text = self.put(bytes)?;
-            last = Some(text.clone());
-            let event = Event::Kept { path: path.to_path_buf(), text };
-            new.push(Entry { at: *at, why: why.to_string(), event });
+            new.extend(self.add(&mut last, path, *at, why, bytes)?);
         }
         if new.is_empty() { Ok(()) } else { self.write(&new) }
     }
 
     /// Keeps files as they are on disk.
     pub fn keep_files(&self, paths: &[PathBuf], why: &str) -> Result<()> {
+        let _one = self.writes.lock();
+        let (mut last, mut new, at) = (self.last(), Vec::new(), now());
         for path in paths {
             if std::fs::metadata(path).is_ok_and(|about| about.is_file() && about.len() <= LARGEST) {
-                self.keep(path, &[(now(), why, std::fs::read(path)?)])?;
+                // One that cannot be read does not keep the others from being kept.
+                let Ok(bytes) = std::fs::read(path) else { continue };
+                new.extend(self.add(&mut last, path, at, why, &bytes)?);
             }
         }
-        Ok(())
+        if new.is_empty() { Ok(()) } else { self.write(&new) }
+    }
+
+    /// The last text of each file.
+    fn last(&self) -> HashMap<PathBuf, String> {
+        let mut last = HashMap::new();
+        for entry in self.entries() {
+            match entry.event {
+                Event::Kept { path, text } => drop(last.insert(path, text)),
+                Event::Gone { path, .. } => drop(last.remove(&path)),
+                Event::Moved { from, to } => last.retain(|path, _| !path.starts_with(&from) && !path.starts_with(&to)),
+                Event::Label => {}
+            }
+        }
+        last
+    }
+
+    fn add(&self, last: &mut HashMap<PathBuf, String>, path: &Path, at: u64, why: &str, bytes: &[u8]) -> Result<Option<Entry>> {
+        if bytes.len() as u64 > LARGEST || last.get(path) == Some(&name_for(bytes)) {
+            return Ok(None);
+        }
+        let text = self.put(bytes)?;
+        last.insert(path.to_path_buf(), text.clone());
+        Ok(Some(Entry { at, why: why.into(), event: Event::Kept { path: path.to_path_buf(), text } }))
     }
 
     /// Keeps a file, or all in a folder, that is about to be deleted.
@@ -163,15 +202,15 @@ impl History {
         if new.is_empty() { Ok(()) } else { self.write(&new) }
     }
 
-    pub fn moved(&self, from: &Path, to: &Path) -> Result<()> {
+    pub fn moved(&self, from: &Path, to: &Path, at: u64) -> Result<()> {
         let _one = self.writes.lock();
         let event = Event::Moved { from: from.to_path_buf(), to: to.to_path_buf() };
-        self.write(&[Entry { at: now(), why: "Renamed".into(), event }])
+        self.write(&[Entry { at, why: "Renamed".into(), event }])
     }
 
-    pub fn label(&self, why: &str) -> Result<()> {
+    pub fn label(&self, why: &str, at: u64) -> Result<()> {
         let _one = self.writes.lock();
-        self.write(&[Entry { at: now(), why: why.into(), event: Event::Label }])
+        self.write(&[Entry { at, why: why.into(), event: Event::Label }])
     }
 
     /// The versions of a file or of all files in a folder, the newest first.
@@ -254,7 +293,7 @@ fn collect(path: &Path, asked: bool, files: &mut Vec<PathBuf>) {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{History, KEPT, Version, now};
+    use super::{History, KEPT, Version, changed, changes, now};
 
     struct Folder(PathBuf);
 
@@ -289,10 +328,10 @@ mod tests {
     fn keeps_what_changed() {
         let folder = Folder::new("keeps");
         let (history, file) = (folder.history(), folder.0.join("app/A.cs"));
-        history.label("too early").unwrap();
+        history.label("too early", now()).unwrap();
         let at = now();
         history.keep(&file, &[(at, "Before", b"one".to_vec()), (at, "Saved", b"two".to_vec())]).unwrap();
-        history.label("Build succeeded").unwrap();
+        history.label("Build succeeded", now()).unwrap();
         history.keep(&file, &[(now(), "Before", b"two".to_vec()), (now(), "Saved", b"three".to_vec())]).unwrap();
         history.keep(&folder.0.join("app/B.cs"), &[(now(), "Saved", b"other".to_vec())]).unwrap();
         assert_eq!(texts(&history, &file), ["three", "[Build succeeded]", "two", "one"]);
@@ -301,11 +340,29 @@ mod tests {
     }
 
     #[test]
+    fn takes_changes_back() {
+        for (old, now, count) in [
+            ("a\nb\nc\nd\n", "a\nB\nc\nd\nnew\n", 2),
+            ("a\nb", "a", 1),
+            ("ä\n", "", 1),
+            ("", "x\ny", 1),
+            ("a\nb\nc", "b\nc\n", 2),
+            ("same", "same", 0),
+        ] {
+            let all = changes(old, now);
+            assert_eq!(all.len(), count, "{old:?} {now:?}");
+            assert_eq!(changed(now, &all), old);
+        }
+        let all = changes("a\nb\nc\nd\n", "a\nB\nc\nd\nnew\n");
+        assert_eq!(changed("a\nB\nc\nd\nnew\n", &all[..1]), "a\nb\nc\nd\nnew\n");
+    }
+
+    #[test]
     fn follows_new_names() {
         let folder = Folder::new("names");
         let (history, old, new) = (folder.history(), folder.0.join("app"), folder.0.join("web"));
         history.keep(&old.join("A.cs"), &[(now(), "Saved", b"one".to_vec())]).unwrap();
-        history.moved(&old, &new).unwrap();
+        history.moved(&old, &new, now()).unwrap();
         history.keep(&old.join("A.cs"), &[(now(), "Saved", b"one".to_vec())]).unwrap();
         history.keep(&new.join("A.cs"), &[(now(), "Saved", b"two".to_vec())]).unwrap();
         assert_eq!(texts(&history, &new.join("A.cs")), ["two", "one"]);

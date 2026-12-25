@@ -230,6 +230,12 @@ pub fn relative(base: &Path, path: &Path) -> Vec<String> {
     up.chain(path[shared..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned())).collect()
 }
 
+/// The path that something has after `from` became `to`, if it was in there.
+pub fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
 /// Moves something to the recycle bin.
 pub fn delete(path: &Path) -> Result<()> {
     // Tests leave nothing in the user's.

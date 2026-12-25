@@ -35,9 +35,15 @@ impl Workspace {
             code::change(&editor, &changes, window, cx);
         }
         let document = &mut self.documents[index];
+        let path = document.path.clone();
+        let before = self.versions.store.is_some().then(|| std::fs::read(&path).ok()).flatten();
         let saved = document.save(cx)?;
         if saved && !changes.is_empty() {
             document.tidied = Some(document.editor.read(cx).text().clone());
+        }
+        if saved && self.versions.store.is_some() {
+            let after = std::fs::read(&path).ok();
+            self.keep_change(&path, [before, after], ["Before it was saved", "Saved"], cx);
         }
         Ok(saved)
     }

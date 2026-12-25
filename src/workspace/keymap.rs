@@ -177,6 +177,8 @@ fn commands() -> Vec<Command> {
         row(Anywhere, PreviousBookmark, &["ctrl-k ctrl-p"]),
         row(Anywhere, DescribeBookmark, &[]),
         row(Anywhere, ShowBookmarks, &[]),
+        row(Anywhere, LocalHistory, &[]),
+        row(Anywhere, PutLabel, &[]),
         row(Anywhere, ParameterInfo, &["secondary-p", "ctrl-shift-space"]),
         row(Editor, GoToDefinition, &["f12"]),
         row(Editor, GoToImplementation, &["ctrl-f12"]),

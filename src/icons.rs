@@ -37,6 +37,7 @@ glyphs! {
     BUILD = 20. "expui/toolwindows/build@20x20",
     BOOKMARK = 16. "own/bookmark",
     BOOKMARKS_WINDOW = 20. "own/bookmarks",
+    VERSIONS_WINDOW = 20. "expui/general/history",
     RUN_CONFIG = 16. "own/runConfig",
     RUN_CONFIG_LIVE = 16. "own/runConfigLive",
     SOLUTION_WINDOW = 20. "expui/toolwindows/project@20x20",
