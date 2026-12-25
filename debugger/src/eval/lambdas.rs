@@ -251,7 +251,7 @@ impl Eval<'_> {
         }
         let target = self.target(to)?;
         let val = self.val_as(node, &self.wanted_by(&target)?)?;
-        self.put(target, val)
+        self.set(target, val)
     }
 
     /// `(a, b) = (b, a)`

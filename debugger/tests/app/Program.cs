@@ -8,6 +8,33 @@ public class Money { public int Amount = 5; public string Unit = "EUR"; }
 
 public record Person(string Name, int Age);
 
+public struct Metres(double value)
+{
+    public double Value = value;
+    public static implicit operator Metres(int whole) => new(whole);
+    public static explicit operator int(Metres of) => (int)of.Value;
+}
+
+public class Calls
+{
+    public List<int> Seen { get; } = new();
+    public Dictionary<string, int> Named { get; } = new();
+    public Person? Who { get; set; }
+    public (int Low, int High) Limits() => (1, 9);
+    public static T Same<T>(T x) => x;
+    public static string Kind<T>() => typeof(T).Name;
+    public static bool Halve(int x, out int half) { half = x / 2; return x % 2 == 0; }
+    public static void Raise(ref int x, int by = 10) => x += by;
+    public static string Tell(string what, int times = 2, string end = "!") => string.Concat(Enumerable.Repeat(what, times)) + end;
+    public static int Total(IEnumerable<int> all) => all.Sum();
+}
+
+public static class More
+{
+    public static string Twice(this string text) => text + text;
+    extension(Person of) { public string Label => of.Name + of.Age; }
+}
+
 public class Shop(string title)
 {
     public int Sold { get; set; } = 3;
@@ -68,8 +95,12 @@ public static class Program
         object boxed = 5;
         var when = new DateTime(2024, 5, 6);
         Func<int, int> twice = x => x * nums.Length;
+        (int Id, string Name) named = (4, "d");
+        var calls = new Calls();
+        var orders = new[] { (Who: "Ann", Sum: 5), (Who: "Bob", Sum: 7), (Who: "Ann", Sum: 6) };
         Console.WriteLine(people.Count + nums.Length + f); // @values
         new Shop("abc").Look();
+        GC.KeepAlive((named, calls, orders));
         Console.WriteLine($"{nums[0]} {money.Amount} {maybe} {color} {people[0].Name} {price} {grid[1, 1]}"); // @print
     }
 

@@ -166,7 +166,7 @@ impl Eval<'_> {
     }
 
     /// A type all values fit.
-    fn common(&self, items: &[Val]) -> Ty {
+    pub(super) fn common(&self, items: &[Val]) -> Ty {
         let fits = |ty: &&Ty| items.iter().all(|item| self.engine.distance(item, ty).is_some_and(|d| d != 15));
         let own: Vec<Ty> = items.iter().filter(|item| !item.is_null()).map(|item| item.ty.clone()).collect();
         if let Some(ty) = own.iter().find(fits) {

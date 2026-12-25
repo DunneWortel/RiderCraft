@@ -36,6 +36,17 @@ impl Eval<'_> {
     /// `is` with a type or a constant.
     pub(super) fn is_like(&mut self, val: &Val, node: Node) -> Result<bool> {
         let op = match node.kind() {
+            "invocation_expression" => {
+                let ty = self.ty(self.field(node, "function")?)?;
+                return self.fits_call(val, &ty, self.field(node, "arguments")?);
+            }
+            // `value is Point(1, 2) && …` is read as if the rest were part
+            // of the pattern.
+            "binary_expression" if matches!(self.text(self.field(node, "operator")?), "&&" | "||") => {
+                let stop = self.text(self.field(node, "operator")?) == "||";
+                let fits = self.is_like(val, self.field(node, "left")?)?;
+                return if fits == stop { Ok(stop) } else { self.truth(self.field(node, "right")?) };
+            }
             "default_expression" => Op::Val(self.val_as(node, &val.ty.clone())?),
             _ => self.op(node)?,
         };
@@ -136,6 +147,29 @@ impl Eval<'_> {
         let Some(parts) = self.parts_of(val, subs.len())? else { return Ok(false) };
         for (part, sub) in parts.iter().zip(subs) {
             if !self.matches(part, *named(sub).last().context("an empty pattern")?)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `Point(var x, _)`, which reads like a call.
+    pub(super) fn fits_call(&mut self, val: &Val, ty: &Ty, args: Node) -> Result<bool> {
+        let Some(val) = self.inner(val).filter(|val| self.is(val, ty)) else { return Ok(false) };
+        let subs = named(args);
+        let Some(parts) = self.parts_of(&val, subs.len())? else { return Ok(false) };
+        for (part, sub) in parts.iter().zip(subs) {
+            let sub = *named(sub).last().context("an empty pattern")?;
+            let fits = match sub.kind() {
+                "declaration_expression" => {
+                    let (ty, name) = (self.field(sub, "type")?, self.field(sub, "name")?);
+                    let ty = if ty.kind() == "implicit_type" { None } else { Some(self.ty(ty)?) };
+                    ty.is_none_or(|ty| self.is(part, &ty)) && self.designate(part, name)?
+                }
+
+                _ => self.text(sub) == "_" || self.is_like(part, sub)?,
+            };
+            if !fits {
                 return Ok(false);
             }
         }

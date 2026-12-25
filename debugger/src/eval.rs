@@ -12,10 +12,21 @@ use crate::{
     number,
     pdb::Import,
     scene::{FrameRef, Scene},
-    show::decimal_parts,
     units::{Field, Method, Property, Ty, keyword, made, prim::*},
     values::{Kind, Place, Val},
 };
+
+mod lambdas;
+mod literals;
+mod making;
+mod names;
+mod patterns;
+mod queries;
+
+use lambdas::Code;
+use making::is_open;
+use names::Names;
+use queries::Sorted;
 
 /// What a part of an expression can be.
 enum Op {
@@ -38,12 +49,19 @@ enum Target {
     Place(Rc<Place>, Val),
     /// The arguments come before the new value.
     Setter(Method, Vec<Val>),
+    /// One of `Eval::vars`.
+    Var(usize),
 }
 
+#[derive(Clone, Default)]
 struct Argument<'t> {
     name: Option<String>,
     val: Option<Val>,
-    lambda: Option<Node<'t>>,
+    code: Option<Code<'t>>,
+    /// What has no type of its own, with the name `out var name` gives.
+    open: Option<(Node<'t>, Option<String>)>,
+    /// Whether the method may change it.
+    by_ref: bool,
 }
 
 struct Eval<'e> {
@@ -56,6 +74,12 @@ struct Eval<'e> {
     receivers: Vec<Val>,
     /// Whether the name that is looked up next is called.
     calling: bool,
+    /// What is known about the names of the parts of tuples.
+    names: Vec<Names>,
+    knows_locals: bool,
+    sorted: Option<Sorted>,
+    /// Whether numbers that get too big are an error.
+    checked: bool,
 }
 
 fn parse(code: &str) -> Result<(String, tree_sitter::Tree)> {
@@ -93,6 +117,10 @@ impl Engine {
             vars: Vec::new(),
             receivers: Vec::new(),
             calling: false,
+            names: Vec::new(),
+            knows_locals: false,
+            sorted: None,
+            checked: false,
         };
         eval.val(node)
     }
@@ -422,12 +450,9 @@ impl Engine {
             params.extend(std::iter::repeat_n(*of, more));
             cost += 200;
         } else if params.len() > args.len() {
-            let mut rows = meta.parameter_rows(method.token);
-            let missing = args.len() as u32 + 1..=params.len() as u32;
-            for at in missing {
-                rows.clone().find(|row| meta.cell(8, *row, 1) == at && meta.cell(8, *row, 0) & 0x10 != 0)?;
+            if !(args.len()..params.len()).all(|at| self.is_optional(method, at)) {
+                return None;
             }
-            rows.next();
             optional = params.len() - args.len();
             params.truncate(args.len());
             cost += 100;
@@ -497,22 +522,35 @@ impl Engine {
             ready.push(self.array_of(of, args[plain..].to_vec())?);
         }
         for at in params.len() - choice.optional..params.len() {
-            let ty = params[at].unref();
-            let meta = self.units.meta(choice.method.unit);
-            let mut rows = meta.parameter_rows(choice.method.token);
-            let row = rows.find(|row| meta.cell(8, *row, 1) == at as u32 + 1);
-            let given = row.and_then(|row| meta.constant(crate::metadata::token(8, row)));
-            let given = given.map(|(kind, value)| match kind {
-                0x12 => Val::null(),
-                _ => crate::values::constant(kind, value, Ty::Prim(kind)),
-            });
-            let ty = ty.clone();
-            ready.push(match given {
-                Some(val) => self.convert_as(val, &ty, true)?,
-                None => self.default_of(&ty)?,
-            });
+            ready.push(self.given(&choice.method, &choice.types, at)?);
         }
         Ok(ready)
+    }
+
+    /// The row of a parameter, counted from 0.
+    fn parameter(&self, method: &Method, at: usize) -> Option<u32> {
+        let meta = self.units.meta(method.unit);
+        meta.parameter_rows(method.token).find(|row| meta.cell(8, *row, 1) == at as u32 + 1)
+    }
+
+    fn is_optional(&self, method: &Method, at: usize) -> bool {
+        let row = self.parameter(method, at);
+        row.is_some_and(|row| self.units.meta(method.unit).cell(8, row, 0) & 0x10 != 0)
+    }
+
+    /// What a parameter is when it is left out.
+    fn given(&mut self, method: &Method, types: &[Ty], at: usize) -> Result<Val> {
+        let ty = method.signature.params[at].with(&[], types).unref().clone();
+        let row = self.parameter(method, at);
+        let given = row.and_then(|row| self.units.meta(method.unit).constant(crate::metadata::token(8, row)));
+        let given = given.map(|(kind, value)| match kind {
+            0x12 => Val::null(),
+            _ => crate::values::constant(kind, value, Ty::Prim(kind)),
+        });
+        match given {
+            Some(val) if !(val.is_null() && ty.is_value()) => self.convert_as(val, &ty, true),
+            _ => self.default_of(&ty),
+        }
     }
 
     /// Methods of a type by name, the nearest first.
@@ -594,10 +632,18 @@ impl<'e> Eval<'e> {
     }
 
     fn val(&mut self, node: Node) -> Result<Val> {
-        match self.op(node)? {
+        let op = self.op(node)?;
+        self.only_val(op)
+    }
+
+    fn only_val(&self, op: Op) -> Result<Val> {
+        match op {
             Op::Val(val) => Ok(val),
             Op::Type(ty) => bail!("{} is a type", self.engine.units.name(&ty)),
             Op::Space(name) => bail!("the name {name} does not exist here"),
+            Op::Methods(group) if self.engine.all_methods(&group.ty, &group.name).is_empty() => {
+                bail!("{} has no {}", self.engine.units.name(&group.ty), group.name)
+            }
             Op::Methods(group) => bail!("{} is a method", group.name),
         }
     }
@@ -617,7 +663,14 @@ impl<'e> Eval<'e> {
     fn op(&mut self, node: Node) -> Result<Op> {
         let calling = std::mem::take(&mut self.calling);
         Ok(Op::Val(match node.kind() {
-            "parenthesized_expression" | "checked_expression" => return self.op(self.first(node)?),
+            "parenthesized_expression" | "ref_expression" => return self.op(self.first(node)?),
+            "checked_expression" => {
+                let checked = self.text(node).starts_with("checked");
+                let before = std::mem::replace(&mut self.checked, checked);
+                let result = self.op(self.first(node)?);
+                self.checked = before;
+                return result;
+            }
             "identifier" | "generic_name" => return self.name(node),
             "predefined_type" | "array_type" | "nullable_type" | "pointer_type" | "tuple_type" => {
                 return Ok(Op::Type(self.ty(node)?));
@@ -635,10 +688,10 @@ impl<'e> Eval<'e> {
             "boolean_literal" => Val::bool(self.text(node) == "true"),
             "null_literal" => Val::null(),
             "character_literal" => {
-                let text = self.string(node)?;
+                let text = literals::literal(self.text(node))?;
                 Val::bits(CHAR, text.encode_utf16().next().context("an empty character")? as u64)
             }
-            "string_literal" | "verbatim_string_literal" | "raw_string_literal" => Val::text(&self.string(node)?),
+            "string_literal" | "verbatim_string_literal" | "raw_string_literal" => self.string(node)?,
             "interpolated_string_expression" => self.interpolated(node)?,
             "member_access_expression" => {
                 let left = match node.child_by_field_name("expression") {
@@ -684,7 +737,11 @@ impl<'e> Eval<'e> {
             "as_expression" => {
                 let val = self.val(self.field(node, "left")?)?;
                 let ty = self.ty(self.field(node, "right")?)?;
-                if self.is(&val, &ty) { val } else { Val::new(ty, Kind::Null) }
+                match self.is(&val, &ty) {
+                    true if ty.is_value() => self.engine.convert_as(val, &ty, true)?,
+                    true => val,
+                    false => self.engine.default_of(&ty)?,
+                }
             }
             "is_expression" => {
                 let val = self.val(self.field(node, "left")?)?;
@@ -695,24 +752,7 @@ impl<'e> Eval<'e> {
                 let val = self.val(self.field(node, "expression")?)?;
                 Val::bool(self.matches(&val, self.field(node, "pattern")?)?)
             }
-            "switch_expression" => {
-                let mut parts = named(node).into_iter();
-                let of = parts.next().context("nothing to switch on")?;
-                let of = self.val(of)?;
-                for arm in parts {
-                    let arm = named(arm);
-                    let (Some(pattern), Some(result)) = (arm.first(), arm.last()) else {
-                        continue;
-                    };
-                    let when = arm.iter().find(|part| part.kind() == "when_clause");
-                    if self.matches(&of, *pattern)?
-                        && when.map(|when| self.truth(self.first(*when)?)).transpose()? != Some(false)
-                    {
-                        return Ok(Op::Val(self.val(*result)?));
-                    }
-                }
-                bail!("no arm of the switch fits");
-            }
+            "switch_expression" => self.switch(node, None)?,
             "prefix_unary_expression" => self.prefix(node)?,
             "postfix_unary_expression" => {
                 let of = self.first(node)?;
@@ -721,6 +761,7 @@ impl<'e> Eval<'e> {
                     return Ok(Op::Val(old));
                 }
                 let new = self.binary(&self.text(node)[self.text(node).len() - 1..], old.clone(), Val::int(1))?;
+                let new = self.engine.convert_as(new, &old.ty, true)?;
                 self.assign(of, new)?;
                 old.loose()
             }
@@ -732,37 +773,36 @@ impl<'e> Eval<'e> {
                     "||" => Val::bool(self.truth(left)? || self.truth(right)?),
                     "??" => {
                         let left = self.val(left)?;
-                        match self.engine.nullable_value(&left) {
-                            Ok(Some(val)) => val,
-                            Ok(None) => self.val(right)?,
-                            Err(_) => left,
+                        match self.inner(&left) {
+                            Some(val) => val,
+                            None => self.val_as(right, &left.ty)?,
                         }
                     }
+                    op if is_open(left) => {
+                        let right = self.val(right)?;
+                        let left = self.val_as(left, &right.ty)?;
+                        self.binary(op, left, right)?
+                    }
                     op => {
-                        let (left, right) = (self.val(left)?, self.val(right)?);
+                        let left = self.val(left)?;
+                        let right = self.val_as(right, &left.ty)?;
                         self.binary(op, left, right)?
                     }
                 }
             }
             "conditional_expression" => {
-                let which = if self.truth(self.field(node, "condition")?)? { "consequence" } else { "alternative" };
-                self.val(self.field(node, which)?)?
+                let which = self.branch(node)?;
+                self.val(which)?
             }
             "assignment_expression" => {
                 let (left, right) = (self.field(node, "left")?, self.field(node, "right")?);
                 match self.operator(left, right).strip_suffix('=').unwrap_or_default() {
-                    "" => {
-                        let val = self.val(right)?;
-                        self.assign(left, val)?
-                    }
+                    "" => self.assign_node(left, right)?,
                     "??" => {
                         let old = self.val(left)?;
-                        match self.engine.nullable_value(&old) {
-                            Ok(None) => {
-                                let val = self.val(right)?;
-                                self.assign(left, val)?
-                            }
-                            _ => old,
+                        match self.inner(&old) {
+                            Some(_) => old,
+                            None => self.assign_node(left, right)?,
                         }
                     }
                     op => {
@@ -782,47 +822,30 @@ impl<'e> Eval<'e> {
                 None => Val::null(),
             },
             "typeof_expression" => {
+                let of = self.field(node, "type")?;
+                self.type_named(of)?
+            }
+            "sizeof_expression" => {
                 let ty = self.ty(self.field(node, "type")?)?;
-                self.engine.type_object(&ty)?
+                Val::int(self.size(&ty)? as i32)
             }
-            "sizeof_expression" => match self.ty(self.field(node, "type")?)? {
-                Ty::Prim(kind) if kind != STRING && kind != OBJECT => Val::int(crate::units::size_of(kind) as i32),
-                ty => bail!("the size of {} is not known", self.engine.units.name(&ty)),
-            },
-            "tuple_expression" => {
-                let vals = named(node).into_iter().map(|part| {
-                    let parts = named(part);
-                    self.val(*parts.last().context("an empty part")?)
-                });
-                let vals = vals.collect::<Result<Vec<Val>>>()?;
-                ensure!(vals.len() < 8, "the tuple is too long");
-                let types = vals.iter().map(|val| val.ty.clone()).collect();
-                let ty = self.engine.units.find_ty(&format!("System.ValueTuple`{}", vals.len()), types)?;
-                self.engine.structure(&ty, vals)
-            }
+            "tuple_expression" | "anonymous_object_creation_expression" => self.tuple(node)?,
             "object_creation_expression" => {
                 let ty = self.ty(self.field(node, "type")?)?;
-                let args = node.child_by_field_name("arguments").map(|args| self.arguments(args)).transpose()?;
-                let args = self.plain(args.unwrap_or_default())?;
-                let made = self.engine.construct_with(&ty, &args)?;
-                match node.child_by_field_name("initializer") {
-                    Some(initializer) => self.initialize(made, initializer)?,
-                    None => made,
-                }
+                self.create(&ty, node)?
             }
-            "array_creation_expression" => self.new_array(node)?,
-            "implicit_array_creation_expression" => {
-                let of = *named(node).last().context("no items")?;
-                self.array(None, named(of))?
-            }
+            "implicit_object_creation_expression" => bail!("it is not known here what type `new(…)` makes"),
+            "array_creation_expression" | "implicit_array_creation_expression" => self.new_array(node)?,
+            "stackalloc_expression" | "implicit_stackalloc_expression" => self.new_array(node)?,
             "collection_expression" => {
-                let mut items = Vec::new();
-                for element in named(node) {
-                    let inner = self.first(element)?;
-                    ensure!(inner.kind() == "expression_element", "`..` is not supported here");
-                    items.push(self.first(inner)?);
-                }
-                self.array(None, items)?
+                let items = self.items_in(node, None)?;
+                self.array_from(items)?
+            }
+            "range_expression" => self.range(node)?,
+            "query_expression" => self.query_expression(node)?,
+            "throw_expression" => {
+                let thrown = self.val(self.first(node)?)?;
+                self.throw(&thrown)?
             }
             "with_expression" => {
                 let parts = named(node);
@@ -833,8 +856,9 @@ impl<'e> Eval<'e> {
                 };
                 for part in &parts[1..] {
                     let part = named(*part);
-                    let val = self.val(*part.last().context("no value")?)?;
-                    self.set_member(&copy, self.text(part[0]), val)?;
+                    let target = self.member_target(&copy, self.text(part[0]))?;
+                    let val = self.val_as(*part.last().context("no value")?, &self.wanted_by(&target)?)?;
+                    self.put(target, val)?;
                 }
                 self.fresh(copy)?
             }
@@ -857,70 +881,6 @@ impl<'e> Eval<'e> {
     /// The text between two nodes.
     fn operator(&self, left: Node, right: Node) -> &'e str {
         self.code[left.end_byte()..right.start_byte()].trim()
-    }
-
-    // Literals
-
-    fn number(&mut self, text: &str) -> Result<Val> {
-        if let Some(digits) = text.strip_suffix(['m', 'M']) {
-            let (low, high, scale) = decimal_parts(digits).with_context(|| format!("not a number: {text}"))?;
-            let ty = self.engine.units.find_ty("System.Decimal", Vec::new())?;
-            let vals = vec![Val::int((scale << 16) as i32), Val::bits(U4, high as u64), Val::bits(U8, low)];
-            return Ok(self.engine.structure(&ty, vals));
-        }
-        let (kind, bits) = number::literal(text)?;
-        Ok(Val::bits(kind, bits))
-    }
-
-    fn string(&self, node: Node) -> Result<String> {
-        let text = self.text(node);
-        if node.kind() == "verbatim_string_literal" {
-            let inner = text.strip_prefix("@\"").and_then(|text| text.strip_suffix('"')).context("not a string")?;
-            return Ok(inner.replace("\"\"", "\""));
-        }
-        if node.kind() == "raw_string_literal" {
-            let quotes = text.len() - text.trim_start_matches('"').len();
-            return Ok(text[quotes..text.len() - quotes].to_string());
-        }
-        let inner = text.get(1..text.len() - 1).context("not a string")?;
-        ensure!(!text.ends_with("u8"), "strings of bytes are not supported");
-        Ok(unescape(inner))
-    }
-
-    fn interpolated(&mut self, node: Node) -> Result<Val> {
-        let mut out = String::new();
-        let verbatim = self.text(node).split('"').next().is_some_and(|start| start.contains('@'));
-        for part in named(node) {
-            match part.kind() {
-                "interpolation" => {
-                    let inner = named(part);
-                    let of = inner.iter().find(|n| !n.kind().starts_with("interpolation_"));
-                    let val = self.val(*of.context("an empty hole")?)?;
-                    let clause = |kind: &str| inner.iter().find(|n| n.kind() == kind);
-                    let text = match clause("interpolation_format_clause") {
-                        Some(format) if !val.is_null() => {
-                            let format = Val::text(self.text(*format).trim_start_matches(':'));
-                            let text = self.engine.call_with_name(&val, "ToString", &[format])?;
-                            text.as_text().unwrap_or_default()
-                        }
-                        _ => self.engine.text_of(&val)?,
-                    };
-                    let width = match clause("interpolation_alignment_clause") {
-                        Some(clause) => self.val(self.first(*clause)?)?.as_int().unwrap_or(0),
-                        None => 0,
-                    };
-                    let size = width.unsigned_abs() as usize;
-                    out += &if width < 0 { format!("{text:<size$}") } else { format!("{text:>size$}") };
-                }
-                "string_content" => {
-                    let text = self.text(part).replace("{{", "{").replace("}}", "}");
-                    out += &if verbatim { text.replace("\"\"", "\"") } else { text };
-                }
-                "escape_sequence" => out += &unescape(self.text(part)),
-                _ => {}
-            }
-        }
-        Ok(Val::text(&out))
     }
 
     // Names
@@ -1052,10 +1012,16 @@ impl<'e> Eval<'e> {
             }
             "predefined_type" => keyword(self.text(node)).context("an unknown type")?,
             "array_type" => {
-                let of = self.ty(self.field(node, "type")?)?;
-                let rank = self.text(self.field(node, "rank")?);
-                let commas = rank.matches(',').count() as u32;
-                Ty::Array(Box::new(of), if commas == 0 { 0 } else { commas + 1 })
+                // In `int[][,]` the first brackets are the outer array.
+                let (mut of, mut ranks) = (node, Vec::new());
+                while of.kind() == "array_type" {
+                    let rank = self.field(of, "rank")?;
+                    ranks.push(rank.children(&mut rank.walk()).filter(|part| part.kind() == ",").count() as u32);
+                    of = self.field(of, "type")?;
+                }
+                let of = self.ty(of)?;
+                let array = |of, commas| Ty::Array(Box::new(of), if commas == 0 { 0 } else { commas + 1 });
+                ranks.into_iter().fold(of, array)
             }
             "pointer_type" => Ty::Pointer(Box::new(self.ty(self.first(node)?)?)),
             "nullable_type" => {
@@ -1066,8 +1032,14 @@ impl<'e> Eval<'e> {
                 }
             }
             "tuple_type" => {
-                let parts = named(node).into_iter().map(|part| self.ty(named(part)[0])).collect::<Result<Vec<_>>>()?;
-                self.engine.units.find_ty(&format!("System.ValueTuple`{}", parts.len()), parts)?
+                let (mut parts, mut names) = (Vec::new(), Vec::new());
+                for part in named(node) {
+                    parts.push(self.ty(self.field(part, "type")?)?);
+                    names.push(part.child_by_field_name("name").map(|name| self.text(name).to_string()));
+                }
+                let ty = self.tuple_type(parts)?;
+                self.names.push((ty.clone(), names));
+                ty
             }
             _ => match self.op(node)? {
                 Op::Type(ty) => ty,
@@ -1078,6 +1050,28 @@ impl<'e> Eval<'e> {
                 }
             },
         })
+    }
+
+    fn tuple_type(&self, mut parts: Vec<Ty>) -> Result<Ty> {
+        if parts.len() > 7 {
+            let rest = parts.split_off(7);
+            parts.push(self.tuple_type(rest)?);
+        }
+        self.engine.units.find_ty(&format!("System.ValueTuple`{}", parts.len()), parts)
+    }
+
+    /// `typeof(T)`, also for `List<>`.
+    fn type_named(&mut self, node: Node) -> Result<Val> {
+        let text = self.text(node);
+        let open = text.find('<').filter(|at| text[at + 1..].trim_end_matches('>').trim_matches([',', ' ']).is_empty());
+        let Some(at) = open else {
+            let ty = self.ty(node)?;
+            return self.engine.type_object(&ty);
+        };
+        let types = vec![Ty::Prim(OBJECT); text.matches(',').count() + 1];
+        let ty = self.find_type(&text[..at], &types)?.with_context(|| format!("{text} is not a type"))?;
+        let ty = self.engine.type_object(&ty)?;
+        self.engine.call_with_name(&ty, "GetGenericTypeDefinition", &[])
     }
 
     // Members
@@ -1103,6 +1097,11 @@ impl<'e> Eval<'e> {
         {
             return Ok(op);
         }
+        if let Some(this) = this.as_ref().filter(|_| !calling)
+            && let Some(val) = self.extension_property(this, name)?
+        {
+            return Ok(Op::Val(val));
+        }
         if this.is_some() {
             // It may be an extension, which is known only when it is called.
             return Ok(Op::Methods(Group { this, ty, name: name.into(), types }));
@@ -1124,6 +1123,7 @@ impl<'e> Eval<'e> {
                         _ if field.is_static() => self.engine.static_field(&field),
                         _ => return Ok(None),
                     };
+                    self.learn_from(field.unit, field.token, &field.ty);
                     return val.map(|val| Some(Op::Val(val)));
                 }
                 Some(Data::Property(property)) => {
@@ -1132,6 +1132,9 @@ impl<'e> Eval<'e> {
                         return Ok(None);
                     }
                     let this = this.filter(|_| !is_static);
+                    if let Some(getter) = &property.getter {
+                        self.learn_from(property.unit, property.token, &getter.signature.returns);
+                    }
                     return self.engine.get(this, &property).map(|val| Some(Op::Val(val)));
                 }
                 None => {}
@@ -1152,6 +1155,9 @@ impl<'e> Eval<'e> {
                 }
                 other => other,
             })));
+        }
+        if let Some(this) = this.filter(|_| types.is_empty()) {
+            return Ok(self.tuple_part(this, name)?.map(Op::Val));
         }
         Ok(None)
     }
@@ -1187,19 +1193,16 @@ impl<'e> Eval<'e> {
         })
     }
 
+    /// What is at an index, given in `[…]`.
     fn index(&mut self, of: Val, subscript: Node) -> Result<Val> {
         ensure!(!of.is_null(), "System.NullReferenceException: there is nothing in null");
-        let args = named(subscript);
-        if let Some(only) = args.first().and_then(|arg| named(*arg).last().copied())
-            && only.kind() == "range_expression"
-        {
-            return self.slice(of, only);
+        let at = self.positions(&of, subscript)?;
+        if at.len() == 1 && self.engine.units.full_name(&at[0].ty) == "System.Range" {
+            return self.slice(of, &at[0]);
         }
-        let at = args.iter().map(|arg| self.position(&of, *named(*arg).last().context("no index")?));
-        let at = at.collect::<Result<Vec<Val>>>()?;
         match (&of.kind, &of.ty) {
             (Kind::Text(text, _), _) => {
-                let unit = at[0].as_int().and_then(|at| text.get(at as usize));
+                let unit = at[0].as_int().and_then(|at| text.get(usize::try_from(at).ok()?));
                 Ok(Val::bits(CHAR, *unit.context("System.IndexOutOfRangeException: outside the string")? as u64))
             }
             (_, Ty::Array(..)) => {
@@ -1213,8 +1216,19 @@ impl<'e> Eval<'e> {
                 }
                 self.engine.element(&of, index)
             }
-            (_, Ty::Pointer(_)) => bail!("pointers have no index here"),
-            _ => self.engine.call_with_name(&of, "get_Item", &at),
+            (_, Ty::Pointer(_)) => {
+                let by = at[0].as_int().context("the index is not a number")?;
+                let moved = self.moved(&of, by)?;
+                self.pointed(&moved)
+            }
+            _ => {
+                let methods = self.engine.all_methods(&of.ty, "get_Item");
+                let val = self.engine.call_with_name(&of, "get_Item", &at)?;
+                if let Some(method) = methods.first() {
+                    self.learn_from_result(method, &[]);
+                }
+                Ok(val)
+            }
         }
     }
 
@@ -1226,29 +1240,34 @@ impl<'e> Eval<'e> {
         count.as_int().context("its length is not known")
     }
 
-    /// An index, which may count from the end.
-    fn position(&mut self, of: &Val, node: Node) -> Result<Val> {
-        if node.kind() == "prefix_unary_expression" && self.text(node).starts_with('^') {
-            let back = self.val(self.first(node)?)?.as_int().context("the index is not a number")?;
-            return Ok(Val::int((self.count(of)? - back) as i32));
+    /// What is in the brackets, with indexes from the end counted from the
+    /// start.
+    fn positions(&mut self, of: &Val, subscript: Node) -> Result<Vec<Val>> {
+        let args = self.arguments(subscript)?;
+        let methods = self.engine.all_methods(&of.ty, "get_Item");
+        let args = self.settle(&methods, args, &[])?;
+        let mut found = self.plain(args)?;
+        for at in &mut found {
+            if self.engine.units.full_name(&at.ty) == "System.Index" {
+                let count = self.count(of)?;
+                *at = Val::int(self.index_in(at, count)? as i32);
+            }
         }
-        self.val(node)
+        ensure!(!found.is_empty(), "no index");
+        Ok(found)
     }
 
-    fn slice(&mut self, of: Val, range: Node) -> Result<Val> {
-        let text = self.text(range);
-        let ends = named(range);
+    /// Where a range begins and ends in a collection of a length.
+    fn ends_in(&self, range: &Val, count: i64) -> Result<(i64, i64)> {
+        ensure!(self.engine.units.full_name(&range.ty) == "System.Range", "not a range");
+        let (from, to) = ("<Start>k__BackingField", "<End>k__BackingField");
+        let (from, to) = (self.engine.named_field(range, from)?, self.engine.named_field(range, to)?);
+        Ok((self.index_in(&from, count)?, self.index_in(&to, count)?))
+    }
+
+    fn slice(&mut self, of: Val, range: &Val) -> Result<Val> {
         let count = self.count(&of)?;
-        let mut end = |node: Option<Node>, default: i64| match node {
-            Some(node) => self.position(&of, node)?.as_int().context("the index is not a number"),
-            None => Ok(default),
-        };
-        let (from, to) = match ends.as_slice() {
-            [a, b] => (end(Some(*a), 0)?, end(Some(*b), 0)?),
-            [a] if text.starts_with("..") => (0, end(Some(*a), 0)?),
-            [a] => (end(Some(*a), 0)?, count),
-            _ => (0, count),
-        };
+        let (from, to) = self.ends_in(range, count)?;
         ensure!(0 <= from && from <= to && to <= count, "System.ArgumentOutOfRangeException: outside the collection");
         if let Kind::Text(text, _) = &of.kind {
             return Ok(Val::text(&String::from_utf16_lossy(&text[from as usize..to as usize])));
@@ -1257,39 +1276,74 @@ impl<'e> Eval<'e> {
         self.engine.array_of(&ty, items[from as usize..to as usize].to_vec())
     }
 
-    fn pointed(&mut self, pointer: &Val) -> Result<Val> {
-        ensure!(matches!(pointer.ty, Ty::Pointer(_)), "not a pointer");
-        self.engine.at(Place::Target(pointer.clone()))
-    }
-
     // Calls
 
-    fn arguments<'t>(&mut self, node: Node<'t>) -> Result<Vec<Argument<'t>>> {
-        let mut found = Vec::new();
-        for arg in named(node) {
-            let of = *named(arg).last().context("an empty argument")?;
-            let name = arg.child_by_field_name("name").map(|name| self.text(name).to_string());
-            found.push(match of.kind() {
-                "lambda_expression" | "anonymous_method_expression" => Argument { name, val: None, lambda: Some(of) },
-                _ => Argument { name, val: Some(self.val(of)?), lambda: None },
-            });
+    /// An argument, or an expression that is used as one.
+    fn argument<'t>(&mut self, node: Node<'t>) -> Result<Argument<'t>> {
+        let is_argument = node.kind() == "argument";
+        let of = if is_argument { *named(node).last().context("an empty argument")? } else { node };
+        let name = node.child_by_field_name("name").filter(|_| is_argument);
+        let name = name.map(|name| self.text(name).to_string());
+        let before = self.code[node.start_byte()..of.start_byte()].rsplit(':').next().unwrap_or_default().trim();
+        let mut arg = Argument { name, by_ref: matches!(before, "ref" | "out"), ..Argument::default() };
+        match of.kind() {
+            "lambda_expression" | "anonymous_method_expression" => arg.code = Some(Code::Lambda(of)),
+            "declaration_expression" => {
+                arg.open = Some((of, Some(self.text(self.field(of, "name")?).to_string())));
+            }
+            "identifier" if before == "out" && self.text(of) == "_" => arg.open = Some((of, Some("_".into()))),
+            _ if is_open(of) => arg.open = Some((of, None)),
+            _ => match self.op(of)? {
+                Op::Methods(group) if !self.engine.all_methods(&group.ty, &group.name).is_empty() => {
+                    arg.code = Some(Code::Methods(Rc::new(group)));
+                }
+                op => {
+                    let val = self.only_val(op)?;
+                    if arg.by_ref {
+                        ensure!(val.place.is_some(), "only variables of the program can be passed by reference");
+                        ensure!(self.engine.may_change, "this would change the program");
+                    }
+                    arg.val = Some(val);
+                }
+            },
         }
-        Ok(found)
+        Ok(arg)
+    }
+
+    fn arguments<'t>(&mut self, node: Node<'t>) -> Result<Vec<Argument<'t>>> {
+        named(node).into_iter().map(|arg| self.argument(arg)).collect()
     }
 
     fn plain(&self, args: Vec<Argument>) -> Result<Vec<Val>> {
         let args = args.into_iter().map(|arg| {
-            ensure!(arg.name.is_none(), "named arguments are not supported here");
-            arg.val.context("a lambda cannot be passed to the program")
+            if let Some(name) = arg.name {
+                bail!("there is no parameter {name}");
+            }
+            ensure!(arg.code.is_none(), "a lambda cannot be passed to the program");
+            arg.val.context("it is not known what an argument without a type is meant to be")
         });
         args.collect()
     }
 
     fn invoke(&mut self, node: Node) -> Result<Val> {
         let (function, args) = (self.field(node, "function")?, self.field(node, "arguments")?);
+        if function.kind() == "is_pattern_expression" {
+            // How `value is Point(1, 2)` is read when nothing follows.
+            let val = self.val(self.field(function, "expression")?)?;
+            let ty = self.ty(self.first(self.field(function, "pattern")?)?)?;
+            return Ok(Val::bool(self.fits_call(&val, &ty, args)?));
+        }
         if self.text(function) == "nameof" {
-            let text = self.text(args).trim_matches(['(', ')', ' ']);
-            return Ok(Val::text(text.rsplit('.').next().unwrap_or(text)));
+            let (mut depth, mut text) = (0, String::new());
+            for c in self.text(args).trim_matches(['(', ')', ' ']).chars() {
+                depth += (c == '<') as i32;
+                if depth == 0 {
+                    text.push(c);
+                }
+                depth -= (c == '>') as i32;
+            }
+            let name = text.rsplit('.').next().unwrap_or(&text);
+            return Ok(Val::text(name.trim().trim_start_matches('@')));
         }
         self.calling = true;
         let mut group = match self.op(function)? {
@@ -1305,39 +1359,71 @@ impl<'e> Eval<'e> {
             group.ty = inner.ty.clone();
             group.this = Some(inner);
         }
-        let mut args = self.arguments(args)?;
-        let methods = self.engine.all_methods(&group.ty, &group.name);
-        let methods: Vec<Method> =
-            methods.into_iter().filter(|m| m.signature.is_static || group.this.is_some()).collect();
-        order_by_name(&self.engine.units, &methods, &mut args);
-        let vals: Vec<Option<&Val>> = args.iter().map(|arg| arg.val.as_ref()).collect();
-        if let Some(choice) = self.engine.choose(&methods, &vals, &group.types) {
-            let mut ready = self.engine.arrange(&choice, &self.plain(args)?)?;
-            if !choice.method.signature.is_static {
-                ready.insert(0, group.this.context("no object to call it on")?);
-            }
-            return self.engine.call(&choice.method, &choice.types, &ready);
+        let args = self.arguments(args)?;
+        let mut methods = self.engine.all_methods(&group.ty, &group.name);
+        methods.retain(|method| method.signature.is_static || group.this.is_some());
+        let settled = self.settle(&methods, args.clone(), &group.types);
+        if let Ok(args) = &settled
+            && let Some(choice) = self.fitting(&methods, args, &group.types)
+        {
+            return self.call_with(choice, group.this, args);
         }
         let Some(this) = &group.this else {
+            settled.map(drop)?;
             return Err(self.no_fit(&group, &methods));
         };
-        let has_lambda = args.iter().any(|arg| arg.lambda.is_some());
-        if !has_lambda {
-            let extensions = self.extensions(&group.name);
-            let mut all = vec![Some(this)];
-            all.extend(args.iter().map(|arg| arg.val.as_ref()));
-            if let Some(choice) = self.engine.choose(&extensions, &all, &group.types) {
-                let all: Vec<Val> = all.into_iter().flatten().cloned().collect();
-                let ready = self.engine.arrange(&choice, &all)?;
-                return self.engine.call(&choice.method, &choice.types, &ready);
-            }
+        let extensions = self.extensions(&group.name);
+        let mut all = vec![Argument { val: Some(this.clone()), ..Argument::default() }];
+        all.extend(args.iter().cloned());
+        if let Ok(all) = self.settle(&extensions, all, &group.types)
+            && let Some(choice) = self.fitting(&extensions, &all, &group.types)
+        {
+            return self.call_with(choice, None, &all);
         }
+        let has_code = args.iter().any(|arg| arg.code.is_some());
         match self.query(this, &group.name, &group.types, &args)? {
             Some(val) => Ok(val),
-            None if has_lambda && !methods.is_empty() => {
+            None if has_code && !(methods.is_empty() && extensions.is_empty()) => {
                 bail!("a lambda cannot be passed to the program")
             }
-            None => Err(self.no_fit(&group, &methods)),
+            None => {
+                settled.map(drop)?;
+                Err(self.no_fit(&group, &methods))
+            }
+        }
+    }
+
+    fn fitting(&self, methods: &[Method], args: &[Argument], types: &[Ty]) -> Option<Choice> {
+        let vals: Vec<Option<&Val>> = args.iter().map(|arg| arg.val.as_ref()).collect();
+        self.engine.choose(methods, &vals, types)
+    }
+
+    fn call_with(&mut self, choice: Choice, this: Option<Val>, args: &[Argument]) -> Result<Val> {
+        let mut ready = self.engine.arrange(&choice, &self.plain(args.to_vec())?)?;
+        if !choice.method.signature.is_static {
+            ready.insert(0, this.context("no object to call it on")?);
+        }
+        let result = self.engine.call(&choice.method, &choice.types, &ready)?;
+        self.learn_from_result(&choice.method, &choice.types);
+        for arg in args {
+            if let (Some((_, Some(name))), Some(val)) = (&arg.open, &arg.val) {
+                let now = self.now(val)?;
+                self.name_it(name, &now);
+            }
+        }
+        if args.iter().any(|arg| arg.by_ref && arg.open.is_none()) {
+            self.scene = Rc::new(self.engine.refresh(&self.scene));
+        }
+        Ok(result)
+    }
+
+    /// Learns what the parts of the tuples are called that a method gives.
+    fn learn_from_result(&mut self, method: &Method, types: &[Ty]) {
+        let meta = self.engine.units.meta(method.unit);
+        let row = meta.parameter_rows(method.token).find(|row| meta.cell(8, *row, 1) == 0);
+        if let Some(row) = row {
+            let returns = method.signature.returns.with(&[], types);
+            self.learn_from(method.unit, crate::metadata::token(8, row), &returns);
         }
     }
 
@@ -1347,6 +1433,15 @@ impl<'e> Eval<'e> {
             true => anyhow!("{ty} has no {}", group.name),
             false => anyhow!("the arguments do not fit {ty}.{}", group.name),
         }
+    }
+
+    /// `extension(T of) { public int Name => … }`
+    fn extension_property(&mut self, this: &Val, name: &str) -> Result<Option<Val>> {
+        let mut getters = self.extensions(&format!("get_{name}"));
+        getters.retain(|getter| getter.signature.params.len() == 1);
+        let Some(choice) = self.engine.choose(&getters, &[Some(this)], &[]) else { return Ok(None) };
+        let ready = self.engine.arrange(&choice, std::slice::from_ref(this))?;
+        self.engine.call(&choice.method, &choice.types, &ready).map(Some)
     }
 
     /// Extension methods with a name that the code can see.
@@ -1363,7 +1458,11 @@ impl<'e> Eval<'e> {
                     continue;
                 }
                 let methods = meta.methods(*token).filter(|method| meta.method_name(*method) == name);
-                for method in methods.filter(|method| meta.has_attribute(*method, EXTENSION)) {
+                // Only the class says so for the getters of properties.
+                let marked = |method: &u32| {
+                    meta.has_attribute(if name.starts_with("get_") { *token } else { *method }, EXTENSION)
+                };
+                for method in methods.filter(marked) {
                     found.push(units.method(&units.named(unit, *token, Vec::new()), unit, method));
                 }
             }
@@ -1371,407 +1470,8 @@ impl<'e> Eval<'e> {
         found
     }
 
-    // Lambdas and queries
-
-    fn apply(&mut self, lambda: Node, args: &[Val]) -> Result<Val> {
-        let names = match lambda.child_by_field_name("parameters") {
-            Some(one) if one.kind() != "parameter_list" => vec![self.text(one).to_string()],
-            Some(list) => {
-                let list = named(list).into_iter();
-                list.map(|one| self.text(one.child_by_field_name("name").unwrap_or(one)).to_string()).collect()
-            }
-            None => Vec::new(),
-        };
-        ensure!(names.len() <= args.len(), "the lambda has too many parameters");
-        let before = self.vars.len();
-        self.vars.extend(names.into_iter().zip(args.iter().cloned()));
-        let body = lambda.child_by_field_name("body").or(named(lambda).last().copied());
-        let result = body.context("an empty lambda").and_then(|body| {
-            if body.kind() != "block" {
-                return self.val(body);
-            }
-            match named(body).as_slice() {
-                [only] if only.kind() == "return_statement" => self.val(self.first(*only)?),
-                _ => bail!("only a lambda with a single `return` can be evaluated"),
-            }
-        });
-        self.vars.truncate(before);
-        result
-    }
-
-    fn test(&mut self, args: &[Argument], item: &Val) -> Result<bool> {
-        match args.first().and_then(|arg| arg.lambda) {
-            Some(lambda) => {
-                let result = self.apply(lambda, std::slice::from_ref(item))?;
-                result.as_bool().context("the lambda gives no truth value")
-            }
-            None => Ok(true),
-        }
-    }
-
-    fn mapped(&mut self, args: &[Argument], item: &Val) -> Result<Val> {
-        match args.first().and_then(|arg| arg.lambda) {
-            Some(lambda) => self.apply(lambda, std::slice::from_ref(item)),
-            None => Ok(item.clone()),
-        }
-    }
-
-    /// The common queries over collections, whose lambdas are run here.
-    fn query(&mut self, this: &Val, name: &str, types: &[Ty], args: &[Argument]) -> Result<Option<Val>> {
-        const KNOWN: [&str; 48] = [
-            "Where",
-            "FindAll",
-            "Select",
-            "SelectMany",
-            "Any",
-            "Exists",
-            "All",
-            "TrueForAll",
-            "Count",
-            "LongCount",
-            "First",
-            "FirstOrDefault",
-            "Find",
-            "Last",
-            "LastOrDefault",
-            "FindLast",
-            "Single",
-            "SingleOrDefault",
-            "FindIndex",
-            "ElementAt",
-            "ElementAtOrDefault",
-            "Skip",
-            "Take",
-            "SkipWhile",
-            "TakeWhile",
-            "SkipLast",
-            "TakeLast",
-            "OrderBy",
-            "OrderByDescending",
-            "Order",
-            "OrderDescending",
-            "Reverse",
-            "Distinct",
-            "DistinctBy",
-            "Min",
-            "Max",
-            "MinBy",
-            "MaxBy",
-            "Sum",
-            "Average",
-            "Contains",
-            "Concat",
-            "Append",
-            "Prepend",
-            "ToArray",
-            "ToList",
-            "Aggregate",
-            "Cast",
-        ];
-        if !KNOWN.contains(&name) && name != "OfType" {
-            return Ok(None);
-        }
-        if self.engine.item_type(&this.ty).is_none() && this.as_text().is_none() && types.is_empty() {
-            return Ok(None);
-        }
-        let (of, mut items) = self.engine.items_of(this)?;
-        let number = args.first().and_then(|arg| arg.val.as_ref()?.as_int());
-        let whole = |number: Option<i64>| number.map(|n| n.max(0) as usize).context("a number is needed");
-        let empty = "System.InvalidOperationException: Sequence contains no matching element";
-        let keep = |eval: &mut Self, items: Vec<Val>| -> Result<Vec<Val>> {
-            let mut kept = Vec::new();
-            for item in items {
-                if eval.test(args, &item)? {
-                    kept.push(item);
-                }
-            }
-            Ok(kept)
-        };
-        let result = match name {
-            "Where" | "FindAll" => keep(self, items)?,
-            "Select" => {
-                let lambda = args.first().and_then(|arg| arg.lambda).context("a lambda is needed")?;
-                let mut found = Vec::new();
-                for (at, item) in items.into_iter().enumerate() {
-                    found.push(self.apply(lambda, &[item, Val::int(at as i32)])?);
-                }
-                return self.array_from(found).map(Some);
-            }
-            "SelectMany" => {
-                let mut found = Vec::new();
-                for item in items {
-                    let inner = self.mapped(args, &item)?;
-                    found.extend(self.engine.items_of(&inner)?.1);
-                }
-                return self.array_from(found).map(Some);
-            }
-            "Any" | "Exists" => {
-                for item in &items {
-                    if self.test(args, item)? {
-                        return Ok(Some(Val::bool(true)));
-                    }
-                }
-                return Ok(Some(Val::bool(false)));
-            }
-            "All" | "TrueForAll" => {
-                for item in &items {
-                    if !self.test(args, item)? {
-                        return Ok(Some(Val::bool(false)));
-                    }
-                }
-                return Ok(Some(Val::bool(true)));
-            }
-            "Count" => return Ok(Some(Val::int(keep(self, items)?.len() as i32))),
-            "LongCount" => return Ok(Some(Val::bits(I8, keep(self, items)?.len() as u64))),
-            "FindIndex" => {
-                for (at, item) in items.iter().enumerate() {
-                    if self.test(args, item)? {
-                        return Ok(Some(Val::int(at as i32)));
-                    }
-                }
-                return Ok(Some(Val::int(-1)));
-            }
-            "First" | "FirstOrDefault" | "Find" | "Last" | "LastOrDefault" | "FindLast" => {
-                if name.contains("Last") {
-                    items.reverse();
-                }
-                for item in items {
-                    if self.test(args, &item)? {
-                        return Ok(Some(item));
-                    }
-                }
-                ensure!(name != "First" && name != "Last", empty);
-                return self.engine.default_of(&of).map(Some);
-            }
-            "Single" | "SingleOrDefault" => {
-                let mut kept = keep(self, items)?;
-                ensure!(kept.len() < 2, "System.InvalidOperationException: Sequence contains more than one element");
-                return match kept.pop() {
-                    Some(only) => Ok(Some(only)),
-                    None if name == "Single" => bail!(empty),
-                    None => self.engine.default_of(&of).map(Some),
-                };
-            }
-            "ElementAt" | "ElementAtOrDefault" => {
-                let at = whole(number)?;
-                return match items.into_iter().nth(at) {
-                    Some(item) => Ok(Some(item)),
-                    None if name == "ElementAt" => {
-                        bail!("System.ArgumentOutOfRangeException: outside the collection")
-                    }
-                    None => self.engine.default_of(&of).map(Some),
-                };
-            }
-            "Skip" => items.split_off(whole(number)?.min(items.len())),
-            "Take" => {
-                items.truncate(whole(number)?);
-                items
-            }
-            "SkipLast" => {
-                items.truncate(items.len().saturating_sub(whole(number)?));
-                items
-            }
-            "TakeLast" => items.split_off(items.len().saturating_sub(whole(number)?)),
-            "SkipWhile" | "TakeWhile" => {
-                let mut end = 0;
-                while end < items.len() && self.test(args, &items[end])? {
-                    end += 1;
-                }
-                let rest = items.split_off(end);
-                if name == "SkipWhile" { rest } else { items }
-            }
-            "OrderBy" | "OrderByDescending" | "Order" | "OrderDescending" | "Min" | "Max" | "MinBy" | "MaxBy" => {
-                let mut keyed = Vec::new();
-                for item in items {
-                    keyed.push((self.mapped(args, &item)?, item));
-                }
-                let mut failed = None;
-                keyed.sort_by(|(a, _), (b, _)| {
-                    let order = self.engine.compare(a, b);
-                    let order = order.unwrap_or_else(|error| {
-                        failed.get_or_insert(error);
-                        std::cmp::Ordering::Equal
-                    });
-                    if name.ends_with("Descending") { order.reverse() } else { order }
-                });
-                if let Some(error) = failed {
-                    return Err(error);
-                }
-                match name {
-                    "Min" | "Max" => {
-                        keyed.retain(|(key, _)| !key.is_null());
-                        let found = if name == "Min" { keyed.first() } else { keyed.last() };
-                        return Ok(Some(found.context(empty)?.0.clone()));
-                    }
-                    "MinBy" => return Ok(Some(keyed.into_iter().next().context(empty)?.1)),
-                    "MaxBy" => return Ok(Some(keyed.pop().context(empty)?.1)),
-                    _ => keyed.into_iter().map(|(_, item)| item).collect(),
-                }
-            }
-            "Reverse" => {
-                items.reverse();
-                items
-            }
-            "Distinct" | "DistinctBy" => {
-                let (mut keys, mut found): (Vec<Val>, Vec<Val>) = Default::default();
-                'items: for item in items {
-                    let key = self.mapped(args, &item)?;
-                    for known in &keys {
-                        if self.engine.equal(known, &key)? {
-                            continue 'items;
-                        }
-                    }
-                    keys.push(key);
-                    found.push(item);
-                }
-                found
-            }
-            "Sum" | "Average" => {
-                let count = items.len();
-                let mut sum: Option<Val> = None;
-                for item in items {
-                    let item = self.mapped(args, &item)?;
-                    sum = Some(match sum {
-                        Some(sum) => self.binary("+", sum, item)?,
-                        None => item,
-                    });
-                }
-                if name == "Sum" {
-                    return Ok(Some(sum.unwrap_or(Val::int(0))));
-                }
-                let mut sum = sum.context(empty)?;
-                if let Ty::Prim(kind) = sum.ty
-                    && kind != R4
-                {
-                    sum = self.engine.convert_as(sum, &Ty::Prim(R8), true)?;
-                }
-                return self.binary("/", sum, Val::int(count as i32)).map(Some);
-            }
-            "Contains" => {
-                let wanted = args.first().and_then(|arg| arg.val.clone()).context("a value is needed")?;
-                for item in &items {
-                    if self.engine.equal(item, &wanted)? {
-                        return Ok(Some(Val::bool(true)));
-                    }
-                }
-                return Ok(Some(Val::bool(false)));
-            }
-            "Concat" | "Append" | "Prepend" => {
-                let more = args.first().and_then(|arg| arg.val.clone()).context("a value is needed")?;
-                match name {
-                    "Concat" => items.extend(self.engine.items_of(&more)?.1),
-                    "Append" => items.push(more),
-                    _ => items.insert(0, more),
-                }
-                items
-            }
-            "Aggregate" => {
-                let lambda = args.iter().find_map(|arg| arg.lambda).context("a lambda is needed")?;
-                let mut items = items.into_iter();
-                let seed = args[0].val.clone();
-                let mut result = seed.or_else(|| items.next()).context(empty)?;
-                for item in items {
-                    result = self.apply(lambda, &[result, item])?;
-                }
-                return Ok(Some(result));
-            }
-            "OfType" => {
-                let ty = types.first().context("a type is needed")?;
-                let items = items.into_iter().filter(|item| self.is(item, ty)).collect();
-                return self.engine.array_of(ty, items).map(Some);
-            }
-            "Cast" => {
-                return self.engine.array_of(types.first().context("a type is needed")?, items).map(Some);
-            }
-            _ => items,
-        };
-        let array = self.engine.array_of(&of, result)?;
-        if name == "ToList" || name == "FindAll" {
-            let ty = self.engine.units.find_ty("System.Collections.Generic.List`1", vec![of])?;
-            return self.engine.construct_with(&ty, &[array]).map(Some);
-        }
-        Ok(Some(array))
-    }
-
-    // Making things
-
-    fn array_from(&mut self, items: Vec<Val>) -> Result<Val> {
-        let ty = self.common(&items);
-        self.engine.array_of(&ty, items)
-    }
-
-    /// A type all values fit.
-    fn common(&self, items: &[Val]) -> Ty {
-        let fits = |ty: &&Ty| items.iter().all(|item| self.engine.distance(item, ty).is_some_and(|d| d != 15));
-        let own: Vec<Ty> = items.iter().filter(|item| !item.is_null()).map(|item| item.ty.clone()).collect();
-        if let Some(ty) = own.iter().find(fits) {
-            return ty.clone();
-        }
-        let bases = own.first().map(|ty| self.engine.units.line(ty)).unwrap_or_default();
-        bases.iter().find(fits).cloned().unwrap_or(Ty::Prim(OBJECT))
-    }
-
-    fn array(&mut self, of: Option<Ty>, items: Vec<Node>) -> Result<Val> {
-        let items = items.into_iter().map(|item| self.val(item)).collect::<Result<Vec<_>>>()?;
-        match of {
-            Some(of) => self.engine.array_of(&of, items),
-            None => self.array_from(items),
-        }
-    }
-
-    fn new_array(&mut self, node: Node) -> Result<Val> {
-        let ty = self.field(node, "type")?;
-        let Ty::Array(of, 0) = self.ty(ty)? else { bail!("only simple arrays can be made here") };
-        let parts = named(node);
-        if let Some(items) = parts.iter().find(|part| part.kind() == "initializer_expression") {
-            return self.array(Some(*of), named(*items));
-        }
-        let size = self.first(self.field(ty, "rank")?)?;
-        let size = self.val(size)?.as_int().filter(|size| (0..=i32::MAX as i64).contains(size));
-        self.engine.new_array(&of, size.context("not a length")? as u32)
-    }
-
-    fn initialize(&mut self, made: Val, initializer: Node) -> Result<Val> {
-        let made = if let Kind::Struct(_) = made.kind { self.placed(made)? } else { made };
-        for part in named(initializer) {
-            match part.kind() {
-                "assignment_expression" => {
-                    let val = self.val(self.field(part, "right")?)?;
-                    self.set_member(&made, self.text(self.field(part, "left")?), val)?;
-                }
-                "initializer_expression" => {
-                    let vals = named(part).into_iter().map(|val| self.val(val)).collect::<Result<Vec<_>>>()?;
-                    self.engine.call_with_name(&made, "Add", &vals)?;
-                }
-                _ => {
-                    let val = self.val(part)?;
-                    self.engine.call_with_name(&made, "Add", &[val])?;
-                }
-            }
-        }
-        self.fresh(made)
-    }
-
-    /// A struct at a place of its own, where it can be changed.
-    fn placed(&mut self, val: Val) -> Result<Val> {
-        let array = self.engine.array_of(&val.ty.clone(), vec![val.loose()])?;
-        self.engine.element(&array, 0)
-    }
-
-    /// The value as it is after changes.
-    fn fresh(&self, val: Val) -> Result<Val> {
-        match (&val.kind, &val.place) {
-            (Kind::Struct(_), Some(place)) => self.engine.again(place),
-            _ => Ok(val),
-        }
-    }
-
     // Changing things
 
-    fn set_member(&mut self, of: &Val, name: &str, val: Val) -> Result<()> {
-        let target = self.member_target(of, name)?;
-        self.put(target, val).map(drop)
-    }
 
     fn member_target(&mut self, of: &Val, name: &str) -> Result<Target> {
         match self.data_member(&of.ty, name) {
@@ -1800,7 +1500,10 @@ impl<'e> Eval<'e> {
             "parenthesized_expression" => return self.target(self.first(node)?),
             "identifier" => {
                 let name = self.text(node);
-                if self.vars.iter().all(|(var, _)| var != name) && self.scene.var(name).is_none() {
+                if let Some(at) = self.vars.iter().rposition(|(var, _)| var == name) {
+                    return Ok(Target::Var(at));
+                }
+                if self.scene.var(name).is_none() {
                     let scene = self.scene.clone();
                     if let Some(this) = &scene.this
                         && self.data_member(&this.ty, name).is_some()
@@ -1826,29 +1529,35 @@ impl<'e> Eval<'e> {
             }
             "element_access_expression" => {
                 let of = self.val(self.field(node, "expression")?)?;
-                if !matches!(of.ty, Ty::Array(..)) {
-                    let mut args = vec![of.clone()];
-                    for arg in named(self.field(node, "subscript")?) {
-                        args.push(self.position(&of, *named(arg).last().context("no index")?)?);
-                    }
-                    let setters = self.engine.all_methods(&of.ty, "set_Item").into_iter();
-                    let fits = |setter: &Method| {
-                        let params = setter.signature.params.iter();
-                        setter.signature.params.len() == args.len()
-                            && params.zip(&args[1..]).all(|(ty, arg)| self.engine.distance(arg, ty).is_some())
-                    };
-                    let setter = setters.filter(fits).next().context("this cannot be set")?;
-                    for (arg, ty) in args[1..].iter_mut().zip(&setter.signature.params) {
-                        *arg = self.engine.convert(arg.clone(), ty)?;
-                    }
-                    return Ok(Target::Setter(setter, args));
-                }
+                return self.item_target(&of, self.field(node, "subscript")?);
             }
             _ => {}
         }
         let now = self.val(node)?;
         let place = now.place.clone().with_context(|| format!("{} cannot be changed", self.text(node)))?;
         Ok(Target::Place(place, now))
+    }
+
+    /// Where `of[…] = …` puts a value.
+    fn item_target(&mut self, of: &Val, subscript: Node) -> Result<Target> {
+        ensure!(!of.is_null(), "System.NullReferenceException: there is nothing in null");
+        if matches!(of.ty, Ty::Array(..) | Ty::Pointer(_)) {
+            let now = self.index(of.clone(), subscript)?;
+            return Ok(Target::Place(now.place.clone().context("this cannot be changed")?, now));
+        }
+        let mut args = vec![of.clone()];
+        args.extend(self.positions(of, subscript)?);
+        let setters = self.engine.all_methods(&of.ty, "set_Item").into_iter();
+        let fits = |setter: &Method| {
+            let params = setter.signature.params.iter();
+            setter.signature.params.len() == args.len()
+                && params.zip(&args[1..]).all(|(ty, arg)| self.engine.distance(arg, ty).is_some())
+        };
+        let setter = setters.filter(fits).next().context("this cannot be set")?;
+        for (arg, ty) in args[1..].iter_mut().zip(&setter.signature.params) {
+            *arg = self.engine.convert(arg.clone(), ty)?;
+        }
+        Ok(Target::Setter(setter, args))
     }
 
     fn static_target(&mut self, ty: &Ty, name: &str) -> Result<Target> {
@@ -1862,8 +1571,14 @@ impl<'e> Eval<'e> {
     }
 
     fn assign(&mut self, to: Node, val: Val) -> Result<Val> {
-        ensure!(self.engine.may_change, "this would change the program");
         let target = self.target(to)?;
+        self.set(target, val)
+    }
+
+    /// Changes something that was there before.
+    fn set(&mut self, target: Target, val: Val) -> Result<Val> {
+        let is_own = matches!(target, Target::Var(_));
+        ensure!(is_own || self.engine.may_change, "this would change the program");
         self.put(target, val)
     }
 
@@ -1883,6 +1598,12 @@ impl<'e> Eval<'e> {
                 self.engine.call(&setter, &[], &args)?;
                 Ok(val.loose())
             }
+            Target::Var(at) => {
+                let ty = self.vars[at].1.ty.clone();
+                let val = if ty.is_value() { self.engine.convert(val, &ty)? } else { val };
+                self.vars[at].1 = val.loose();
+                Ok(self.vars[at].1.clone())
+            }
         }
     }
 
@@ -1896,6 +1617,10 @@ impl<'e> Eval<'e> {
             let (ty, new) = (old.ty.clone(), self.binary(&op[1..], old, Val::int(1))?);
             let new = self.engine.convert_as(new, &ty, true)?;
             return self.assign(of, new);
+        }
+        if op == "^" {
+            let back = self.val(of)?.as_int().context("the index is not a number")?;
+            return self.from_end(back);
         }
         // The smallest number has no positive counterpart.
         if op == "-" && matches!(self.text(of), "2147483648") {
@@ -1999,6 +1724,7 @@ impl<'e> Eval<'e> {
                         kind = U4;
                     }
                     let (a, b) = (number::cast(*x, a, kind), number::cast(*y, b, kind));
+                    ensure!(!self.checked || !number::overflows(op, kind, a, b), OVERFLOW);
                     let (kind, bits) = number::binary(op, kind, a, b)?;
                     return Ok(Val::bits(kind, bits));
                 }
@@ -2012,6 +1738,14 @@ impl<'e> Eval<'e> {
                         (_, "-") if x == y => Val::bits(kind, bits),
                         _ => Val::new(ty, Kind::Bits(bits)),
                     });
+                }
+                (Ty::Pointer(_), Ty::Prim(_)) if matches!(op, "+" | "-") => {
+                    let by = right.as_int().context("a pointer moves by whole numbers")?;
+                    return self.moved(&left, if op == "+" { by } else { -by });
+                }
+                (Ty::Pointer(of), Ty::Pointer(other)) if op == "-" && of == other => {
+                    let size = self.size(of)?;
+                    return Ok(Val::bits(I8, ((a.wrapping_sub(b) as i64) / size.max(1)) as u64));
                 }
                 (Ty::Pointer(_), _) | (_, Ty::Pointer(_)) if equality => {
                     return Ok(Val::bool((a == b) == (op == "==")));
@@ -2072,145 +1806,21 @@ impl<'e> Eval<'e> {
             let right = self.val(right)?;
             return self.binary(op, left, right);
         }
-        let (ty, val) = (found?, self.val(value)?);
+        let ty = found?;
+        let val = self.val_as(value, &ty)?;
+        if let (true, Ty::Prim(from), Kind::Bits(bits), Ty::Prim(to)) = (self.checked, &val.ty, &val.kind, &ty) {
+            let numbers = number::is_number(*from) && number::is_number(*to);
+            ensure!(!numbers || number::holds(*from, *bits, *to), OVERFLOW);
+        }
         self.engine.convert_as(val, &ty, true)
     }
-
-    // Patterns
-
-    fn is(&self, val: &Val, ty: &Ty) -> bool {
-        let units = &self.engine.units;
-        let ty = &units.nullable(ty).unwrap_or(ty.clone());
-        match self.engine.nullable_value(val) {
-            Ok(None) => false,
-            Ok(Some(val)) => units.is_a(&val.ty, ty),
-            Err(_) => units.is_a(&val.ty, ty),
-        }
-    }
-
-    /// `is` with a type or a constant.
-    fn is_like(&mut self, val: &Val, node: Node) -> Result<bool> {
-        match self.op(node)? {
-            Op::Type(ty) => Ok(self.is(val, &ty)),
-            Op::Val(wanted) => {
-                let inner = self.engine.nullable_value(val)?.unwrap_or(Val::null());
-                self.engine.equal(&inner, &wanted)
-            }
-            _ => bail!("{} is neither a type nor a constant", self.text(node)),
-        }
-    }
-
-    fn matches(&mut self, val: &Val, node: Node) -> Result<bool> {
-        let parts = named(node);
-        Ok(match node.kind() {
-            "discard" => true,
-            "parenthesized_pattern" => self.matches(val, self.first(node)?)?,
-            "negated_pattern" => !self.matches(val, self.first(node)?)?,
-            "and_pattern" => {
-                self.matches(val, self.field(node, "left")?)? && self.matches(val, self.field(node, "right")?)?
-            }
-            "or_pattern" => {
-                self.matches(val, self.field(node, "left")?)? || self.matches(val, self.field(node, "right")?)?
-            }
-            "constant_pattern" => self.is_like(val, self.first(node)?)?,
-            "type_pattern" => {
-                let ty = self.ty(self.first(node)?)?;
-                self.is(val, &ty)
-            }
-            "relational_pattern" => {
-                let of = self.first(node)?;
-                let op = self.code[node.start_byte()..of.start_byte()].trim();
-                let right = self.val(of)?;
-                !val.is_null() && self.binary(op, val.clone(), right)?.as_bool() == Some(true)
-            }
-            "var_pattern" => {
-                self.vars.push((self.text(*parts.last().context("no name")?).into(), val.clone()));
-                true
-            }
-            "declaration_pattern" => {
-                let (ty, name) = (self.field(node, "type")?, self.field(node, "name")?);
-                let fits = ty.kind() == "implicit_type" || {
-                    let ty = self.ty(ty)?;
-                    self.is(val, &ty)
-                };
-                if fits && name.kind() == "identifier" {
-                    let inner = self.engine.nullable_value(val).ok().flatten().unwrap_or(val.clone());
-                    self.vars.push((self.text(name).into(), inner));
-                }
-                fits
-            }
-            "recursive_pattern" => {
-                if val.is_null() {
-                    return Ok(false);
-                }
-                if let Some(ty) = node.child_by_field_name("type") {
-                    let ty = self.ty(ty)?;
-                    if !self.is(val, &ty) {
-                        return Ok(false);
-                    }
-                }
-                let clauses = parts.iter().find(|part| part.kind() == "property_pattern_clause");
-                for sub in clauses.map(|clauses| named(*clauses)).unwrap_or_default() {
-                    let sub = named(sub);
-                    let (path, pattern) = (sub[0], *sub.last().context("an empty pattern")?);
-                    let mut of = val.clone();
-                    for name in self.text(path).split('.') {
-                        let member = self.member_of(&of.ty.clone(), Some(&of), name.trim(), &[])?;
-                        let Some(Op::Val(inner)) = member else { bail!("there is no {name}") };
-                        of = inner;
-                    }
-                    if !self.matches(&of, pattern)? {
-                        return Ok(false);
-                    }
-                }
-                ensure!(
-                    !parts.iter().any(|part| part.kind() == "positional_pattern_clause"),
-                    "such patterns are not supported"
-                );
-                if let Some(name) = node.child_by_field_name("name") {
-                    self.vars.push((self.text(name).into(), val.clone()));
-                }
-                true
-            }
-            _ => bail!("the pattern `{}` is not supported", self.text(node)),
-        })
-    }
 }
+
+const OVERFLOW: &str = "System.OverflowException: Arithmetic operation resulted in an overflow.";
 
 enum Data {
     Field(Field),
     Property(Property),
-}
-
-/// Puts named arguments where they belong, if a method has such names.
-fn order_by_name(units: &crate::units::Units, methods: &[Method], args: &mut [Argument]) {
-    if args.iter().all(|arg| arg.name.is_none()) {
-        return;
-    }
-    for method in methods.iter().filter(|method| method.signature.params.len() == args.len()) {
-        let names = units.meta(method.unit).parameter_names(method.token);
-        let place = |arg: &Argument| {
-            let wanted = arg.name.as_deref()?;
-            names.iter().find(|(_, name)| **name == wanted).map(|(at, _)| *at)
-        };
-        if args.iter().all(|arg| arg.name.is_none() || place(arg).is_some()) {
-            // Those without a name are where they belong already.
-            let mut keyed: Vec<u32> =
-                args.iter().enumerate().map(|(at, arg)| place(arg).unwrap_or(at as u32 + 1)).collect();
-            for at in 0..args.len() {
-                while keyed[at] as usize != at + 1 {
-                    let to = keyed[at] as usize - 1;
-                    if keyed[to] == keyed[at] {
-                        return;
-                    }
-                    keyed.swap(at, to);
-                    args.swap(at, to);
-                }
-            }
-            args.iter_mut().for_each(|arg| arg.name = None);
-            return;
-        }
-    }
 }
 
 fn join(space: &str, name: &str) -> String {
@@ -2219,44 +1829,6 @@ fn join(space: &str, name: &str) -> String {
 
 fn with_arity(name: &str, types: &[Ty]) -> String {
     if types.is_empty() { name.into() } else { format!("{name}`{}", types.len()) }
-}
-
-fn unescape(text: &str) -> String {
-    let mut out: Vec<u16> = Vec::new();
-    let mut rest = text.chars().peekable();
-    let mut push = |c: char| out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
-    while let Some(c) = rest.next() {
-        if c != '\\' {
-            push(c);
-            continue;
-        }
-        let kind = rest.next().unwrap_or('\\');
-        let most = match kind {
-            'u' | 'x' => 4,
-            'U' => 8,
-            _ => 0,
-        };
-        let mut code = String::new();
-        while code.len() < most && rest.peek().is_some_and(char::is_ascii_hexdigit) {
-            code.extend(rest.next());
-        }
-        push(match kind {
-            'u' | 'x' | 'U' => {
-                char::from_u32(u32::from_str_radix(&code, 16).unwrap_or(0)).unwrap_or(char::REPLACEMENT_CHARACTER)
-            }
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            '0' => '\0',
-            'a' => '\x07',
-            'b' => '\x08',
-            'f' => '\x0C',
-            'v' => '\x0B',
-            'e' => '\x1B',
-            c => c,
-        });
-    }
-    String::from_utf16_lossy(&out)
 }
 
 #[cfg(test)]
@@ -2273,10 +1845,5 @@ mod tests {
         assert!(parse("a +").is_err());
         assert!(parse("a; b").is_err());
         assert!(parse(" ").is_err());
-    }
-
-    #[test]
-    fn escapes_are_read() {
-        assert_eq!(unescape(r#"a\n\u0041\x41\"\\"#), "a\nAA\"\\");
     }
 }

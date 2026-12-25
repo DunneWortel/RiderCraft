@@ -594,7 +594,9 @@ impl Engine {
         let mut args = args.iter();
         if !shape.is_static && !new {
             let this = args.next().context("no object to call it on")?;
-            ready.push(match method.owner.is_value() {
+            // The runtime wants numbers in a box.
+            let is_number = matches!(this.ty, Ty::Prim(kind) if kind != STRING && kind != OBJECT);
+            ready.push(match method.owner.is_value() && !is_number {
                 true => match (&this.boxed, &this.place) {
                     (Some(boxed), _) => Arg::Handle(boxed.clone()),
                     (_, Some(place)) => Arg::Place(place.clone()),

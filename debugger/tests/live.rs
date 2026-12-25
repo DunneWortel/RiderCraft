@@ -352,6 +352,104 @@ fn values_are_shown_and_expressions_evaluated() {
             ("Shop.Shops", "1"),
             ("nameof(people)", "\"people\""),
             ("color switch { Color.Red => 1, _ => 2 }", "2"),
+            ("f.ToString(\"F2\")", "\"9.90\""),
+            ("nums[0].ToString(\"D3\")", "\"003\""),
+            ("nums[0].Equals(3)", "true"),
+            // Patterns
+            ("people[0] is { Name: \"Ann\", Age: > 30 and < 40 }", "true"),
+            ("people[0] is Person(var who, _) && who == \"Ann\"", "true"),
+            ("people[0] is Person(\"Ann\", 31)", "true"),
+            ("people[1] is Person(\"Ann\", _) || nums is [3, ..]", "true"),
+            ("nums[0] is 3 && nums[1] is 4", "true"),
+            ("people[0] is { Name.Length: 3 } p ? p.Age : 0", "31"),
+            ("nums is [3, .., var last] ? last : 0", "5"),
+            ("nums is [_, _]", "false"),
+            ("pair is (1, \"b\" or \"c\")", "true"),
+            ("boxed is not string", "true"),
+            ("boxed is int and > 5", "false"),
+            ("maybe is null", "false"),
+            ("nothing is null", "true"),
+            ("nums.Length switch { < 3 => \"few\", 3 when maybe > 5 => \"some\", _ => \"many\" }", "\"some\""),
+            // Strings
+            ("\"ab\"u8.Length", "2"),
+            ("\"é\"u8[0]", "195"),
+            ("$\"{f:F2}|{nums[0],3}|{color,-6}|{when:yyyy-MM-dd}\"", "\"9.90|  3|Green |2024-05-06\""),
+            ("$\"\"\"a \"{nums[0]}\" b\"\"\"", "\"a \\\"3\\\" b\""),
+            // Ranges
+            ("nums[1..].Length", "2"),
+            ("nums[..^1][0]", "3"),
+            ("\"hello\"[1..^1]", "\"ell\""),
+            ("\"hello\"[^1]", "'o'"),
+            ("nums[1..2]", "int[1]"),
+            // Nullable values and types
+            ("boxed as string", "null"),
+            ("boxed as int?", "5"),
+            ("boxed as string ?? \"none\"", "\"none\""),
+            ("people[0]?.Name?.Length", "3"),
+            ("calls.Who?.Name", "null"),
+            ("calls.Who?.Name ?? \"nobody\"", "\"nobody\""),
+            ("default(int)", "0"),
+            ("maybe == default", "false"),
+            ("typeof(List<>).Name", "\"List`1\""),
+            ("nameof(System.Collections.Generic.List<int>.Count)", "\"Count\""),
+            ("sizeof(int)", "4"),
+            ("sizeof(Metres)", "8"),
+            ("(int)(Metres)4", "4"),
+            ("((Metres)3).Value", "3"),
+            ("unchecked((byte)300)", "44"),
+            ("unchecked(int.MaxValue + 1)", "-2147483648"),
+            // Calls
+            ("Calls.Same<long>(5)", "5"),
+            ("Calls.Same(\"x\")", "\"x\""),
+            ("Calls.Kind<int>()", "\"Int32\""),
+            ("Calls.Halve(9, out var half) ? 0 : half", "4"),
+            ("int.TryParse(\"12\", out int got) ? got + 1 : 0", "13"),
+            ("Calls.Tell(\"a\")", "\"aa!\""),
+            ("Calls.Tell(\"a\", end: \"?\")", "\"aa?\""),
+            ("Calls.Tell(times: 3, what: \"b\")", "\"bbb!\""),
+            ("Calls.Total([1, ..nums])", "13"),
+            ("\"ab\".Twice()", "\"abab\""),
+            ("people[0].Label", "\"Ann31\""),
+            // New values
+            ("new Money { Amount = 3, Unit = \"x\" }.Amount", "3"),
+            ("new List<int> { 1, 2, 3 }.Count", "3"),
+            ("new Dictionary<string, int> { [\"a\"] = 1, [\"b\"] = 2 }[\"b\"]", "2"),
+            ("new Dictionary<string, int> { { \"a\", 7 } }[\"a\"]", "7"),
+            ("new Calls { Who = new(\"Z\", 9), Seen = { 1, 2 }, Named = { [\"q\"] = 4 } }.Named[\"q\"]", "4"),
+            ("new Calls { Who = new(\"Z\", 9) }.Who.Age", "9"),
+            ("new[] { 1, 2.5 }[0]", "1"),
+            ("new int[2, 3].Length", "6"),
+            ("new[,] { { 1, 2 }, { 3, 4 } }[1, 0]", "3"),
+            ("new int[2][].Length", "2"),
+            ("((List<int>)[1, 2, 3]).Count", "3"),
+            ("[1, 2, ..nums]", "int[5]"),
+            // Tuples
+            ("named.Name", "\"d\""),
+            ("(a: 1, b: 2).b", "2"),
+            ("calls.Limits().High", "9"),
+            ("orders[1].Who", "\"Bob\""),
+            ("(1, 2, 3, 4, 5, 6, 7, 8, 9).Item9", "9"),
+            ("(1, 2) == (1, 2)", "true"),
+            ("new { nums.Length, Two = 2 }.Length", "3"),
+            // Queries
+            ("people.Select((p, at) => p.Name + at).Last()", "\"Bob1\""),
+            ("people.Where(p => { var old = p.Age > 40; return old; }).Single().Name", "\"Bob\""),
+            ("nums.Select(twice).Sum()", "36"),
+            ("nums.Select(Double).Max()", "10"),
+            ("orders.GroupBy(o => o.Who).Select(g => (g.Key, Sum: g.Sum(o => o.Sum))).First().Sum", "11"),
+            ("orders.OrderBy(o => o.Who).ThenByDescending(o => o.Sum).First().Sum", "6"),
+            ("people.ToDictionary(p => p.Name, p => p.Age)[\"Bob\"]", "42"),
+            ("nums.Aggregate((a, b) => a * b)", "60"),
+            ("nums.Aggregate(\"\", (a, b) => a + b)", "\"345\""),
+            ("nums.Zip(people, (n, p) => p.Name + n).Last()", "\"Bob4\""),
+            ("nums.Average()", "4"),
+            ("(from p in people where p.Age > 1 orderby p.Age descending select p.Name).First()", "\"Bob\""),
+            ("(from o in orders group o by o.Who into g select g.Key + g.Count()).First()", "\"Ann2\""),
+            ("(from n in nums from p in people let x = n * p.Age select x).Count()", "6"),
+            (
+                "(from p in people join o in orders on p.Name equals o.Who select o.Sum).Sum()",
+                "18",
+            ),
         ];
         let wrong: Vec<_> = expected
             .iter()
@@ -361,6 +459,19 @@ fn values_are_shown_and_expressions_evaluated() {
         assert!(wrong.is_empty(), "{net:?}: {wrong:#?}");
         assert!(s.eval("people[5]").contains("ArgumentOutOfRangeException"));
         assert!(s.eval("missing").starts_with("! "));
+        let fails = [
+            ("checked(int.MaxValue + 1)", "OverflowException"),
+            ("checked((byte)300)", "OverflowException"),
+            ("calls.Who ?? throw new Exception(\"no one\")", "no one"),
+            ("people.Nothing()", "has no Nothing"),
+            ("people.FindLastIndex(p => true)", "a lambda cannot be passed to the program"),
+            ("Calls.Tell(whom: \"a\")", "parameter"),
+            ("new(1)", "what type"),
+        ];
+        for (code, why) in fails {
+            let said = s.eval(code);
+            assert!(said.starts_with("! ") && said.contains(why), "{net:?}: {code}: {said}");
+        }
 
         let raw = ("Raw View", "");
         assert_eq!(s.children("people"), pairs(&[("[0]", "{Person}"), ("[1]", "{Person}"), raw]));
@@ -373,6 +484,22 @@ fn values_are_shown_and_expressions_evaluated() {
         assert!(s.eval_in("money.Amount = 9", "watch").starts_with("! "));
         assert_eq!(s.eval("money.Amount"), "5");
         assert_eq!(s.eval("money.Amount = 9"), "9");
+        assert!(s.eval_in("Calls.Raise(ref nums[0])", "watch").starts_with("! "));
+        let changes = [
+            ("Calls.Raise(ref nums[1])", "nums[1]", "14"),
+            ("Calls.Raise(ref nums[1], by: -10)", "nums[1]", "4"),
+            ("maybe = null", "maybe", "null"),
+            ("maybe ??= 3", "maybe", "3"),
+            ("(nums[1], nums[2]) = (nums[2], nums[1])", "nums[1]", "5"),
+            ("nums[2]++", "nums[2]", "5"),
+            ("nums[1] -= 1", "nums[1]", "4"),
+            ("calls.Who = new(\"Q\", 2)", "calls.Who.Name", "\"Q\""),
+            ("map[\"three\"] = 3", "map[\"three\"]", "3"),
+        ];
+        for (code, then, value) in changes {
+            let said = s.eval(code);
+            assert_eq!(s.eval(then), value, "{net:?}: {code}: {said}");
+        }
         let scopes = s.ask("scopes", json!({ "frameId": s.frame }));
         let locals = scopes["scopes"][0]["variablesReference"].clone();
         for (name, value) in [("maybe", "8"), ("color", "Color.Red"), ("price", "1.5m")] {

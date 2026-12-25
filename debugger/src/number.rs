@@ -59,6 +59,33 @@ pub fn fits(from: u8, bits: u64, to: u8) -> bool {
     whole && as_integer(to, cast(from, bits, to)) == as_integer(from, bits)
 }
 
+/// Whether a number can be another kind of number without being cut off.
+pub fn holds(from: u8, bits: u64, to: u8) -> bool {
+    match (is_float(from), is_float(to)) {
+        (_, true) => true,
+        (true, _) => {
+            let whole = as_float(from, bits).trunc();
+            whole.is_finite() && as_integer(to, from_integer(to, whole as i128)) as f64 == whole
+        }
+        _ => as_integer(to, cast(from, bits, to)) == as_integer(from, bits),
+    }
+}
+
+/// Whether the result of a calculation is too big for its kind of number.
+pub fn overflows(op: &str, kind: u8, a: u64, b: u64) -> bool {
+    if is_float(kind) {
+        return false;
+    }
+    let (a, b) = (as_integer(kind, a), as_integer(kind, b));
+    let value = match op {
+        "+" => Some(a + b),
+        "-" => Some(a - b),
+        "*" => a.checked_mul(b),
+        _ => return false,
+    };
+    value.is_none_or(|value| as_integer(kind, from_integer(kind, value)) != value)
+}
+
 /// How far one kind of number is from another it turns into by itself.
 pub fn widening(from: u8, to: u8) -> Option<u32> {
     let order: &[u8] = match from {
@@ -196,6 +223,15 @@ pub fn literal(text: &str) -> Result<(u8, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbers_that_get_too_big_are_noticed() {
+        let max = i32::MAX as u64;
+        assert!(super::overflows("+", super::I4, max, 1) && !super::overflows("+", super::I8, max, 1));
+        assert!(super::overflows("-", super::U4, 0, 1) && super::overflows("*", super::U8, u64::MAX, u64::MAX));
+        assert!(super::holds(super::I4, 200, super::U1) && !super::holds(super::I4, 300, super::U1));
+        assert!(super::holds(super::R8, 2.9f64.to_bits(), super::U1) && !super::holds(super::R8, 1e10f64.to_bits(), super::I4));
+    }
+
     use super::*;
 
     #[test]
