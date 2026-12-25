@@ -10,6 +10,8 @@ use crate::{
 pub(super) const STRIP: f32 = 41.;
 pub(super) const GAP: f32 = 5.;
 const BAR: f32 = 43.;
+/// How wide a recent solution's name and folder can get.
+const RECENT: f32 = 480.;
 /// Where the title bar's tint has faded away.
 const DARK: f32 = 295.;
 
@@ -37,14 +39,18 @@ pub(super) fn glow() -> impl IntoElement {
         );
         div().absolute().top_0().left(px(from)).w(px(to - from)).h(px(DARK)).bg(fade)
     });
+    // Pieces can end inside a pixel, where the ground would shine through as a line.
+    let joins = GLOW.map(|(at, color)| {
+        div().absolute().top_0().left(px(at - 2.)).w(px(4.)).h(px(DARK)).bg(color.rgb())
+    });
     let frame = Hsla::from(look::FRAME.rgb());
     let fade = linear_gradient(
         180.,
         linear_color_stop(frame.opacity(0.1), 0.),
         linear_color_stop(frame, 1.),
     );
-    let below = div().absolute().top(px(BAR)).left_0().w(px(GLOW[9].0)).h(px(DARK - BAR)).bg(fade);
-    div().absolute().inset_0().overflow_hidden().children(pieces).child(below)
+    let below = div().absolute().top(px(BAR)).left_0().w(px(GLOW[9].0 + 2.)).h(px(DARK - BAR + 1.)).bg(fade);
+    div().absolute().inset_0().overflow_hidden().children(joins).children(pieces).child(below)
 }
 
 /// A square button of `size` with a coloured icon.
@@ -160,7 +166,8 @@ impl Workspace {
                     if others.is_empty() {
                         return menu;
                     }
-                    others.iter().fold(menu.separator().label("Recent Solutions"), |menu, path| {
+                    let menu = menu.max_w(px(RECENT + 40.)).separator().label("Recent Solutions");
+                    others.iter().fold(menu, |menu, path| {
                         let (this, path) = (this.clone(), path.clone());
                         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                         let folder = path.parent().unwrap_or(&path).display().to_string();
@@ -169,8 +176,16 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(name.clone())
-                                .child(div().text_color(cx.theme().muted_foreground).child(folder.clone()))
+                                .max_w(px(RECENT))
+                                .overflow_hidden()
+                                .child(div().flex_none().max_w(px(RECENT * 0.6)).truncate().child(name.clone()))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(folder.clone()),
+                                )
                         });
                         menu.item(item.on_click(move |_, _, cx| {
                             this.update(cx, |this, cx| this.load(path.clone(), cx))
@@ -581,7 +596,8 @@ fn controls(window: &Window, cx: &mut Context<Workspace>) -> Option<impl IntoEle
         ("maximize", middle, WindowControlArea::Max),
         ("close", icons::CLOSE_WINDOW, WindowControlArea::Close),
     ];
-    Some(div().flex_none().h_full().flex().children(buttons.map(|(id, icon, area)| {
+    // What they are in is only as high as its other buttons.
+    Some(div().flex_none().h(px(BAR)).flex().children(buttons.map(|(id, icon, area)| {
         let hover = if id == "close" { rgb(0xc42b1c) } else { Shade(0xffffff18, 0x00000012).rgba() };
         div()
             .id(id)
