@@ -1,7 +1,7 @@
 //! What surrounds the code in an editor, as in Rider: marks and buttons in the
 //! gutter, guides, how often a member is used, and where the problems are.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashSet}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use gpui_kit::base::input::InlayHintChip;
 use gpui_kit::component::{
@@ -16,8 +16,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{Document, Task, Workspace, analysis, breakpoints, code::Place, frame, testing};
-use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
+use super::{Document, Task, Workspace, analysis, bookmarks, breakpoints, code::Place, frame, testing};
+use crate::{coverage::State, csharp::Buffer, dotnet::Severity, git::Blame, icons, indent::Indent, look::{self, Shade}, settings::Settings, testing::{Outcome, Written}};
 
 /// What the smallest editor leaves free beside its numbers, which Rider does not.
 pub(super) const INSET: f32 = 4.;
@@ -29,7 +29,7 @@ const NUMBERS: f32 = 12.;
 const BREAKPOINT: f32 = 14.;
 const ICON: f32 = 35.;
 const EDGE: f32 = 3.;
-const INDENT: usize = 4;
+
 /// The line that tells how often a member is used.
 const USAGES: f32 = 14.;
 const USAGES_TEXT: f32 = 10.5;
@@ -48,9 +48,15 @@ pub(super) struct Page {
     found: RefCell<Found>,
     /// The rows with code that was measured.
     covered: RefCell<Vec<(usize, State)>>,
+    /// The rows where something starts that can be run by itself, as a request does.
+    runs: RefCell<Vec<usize>>,
+    /// Colours from `ink`.
+    inks: RefCell<Option<TextDecorationCollection>>,
     pub tests: RefCell<Vec<Written>>,
     /// Who last changed each row, when that is shown.
     pub blame: RefCell<Option<Vec<(usize, Arc<Blame>)>>>,
+    /// How deep a step of the code is.
+    pub indent: Cell<Indent>,
 }
 
 #[derive(Default, PartialEq)]
@@ -81,12 +87,29 @@ impl Page {
         self.covered.borrow().clone()
     }
 
+    pub fn set_runs(&self, rows: Vec<usize>) {
+        *self.runs.borrow_mut() = rows;
+    }
+
+    #[cfg(test)]
+    pub fn runs(&self) -> Vec<usize> {
+        self.runs.borrow().clone()
+    }
+
+    /// Colours parts of the text, in place of those that were coloured before.
+    pub fn paint(&self, editor: &Entity<EditorState>, inks: Vec<TextDecoration>, cx: &mut App) {
+        let mut kept = self.inks.borrow_mut();
+        let new = || editor.update(cx, |editor, cx| editor.create_decorations_collection(Vec::new(), cx));
+        kept.get_or_insert_with(new).set(inks, cx);
+    }
+
     /// Keeps what is known with its lines.
     pub fn follow(&self, edit: &InputEdit, text: &Rope) {
         let mut found = self.found.borrow_mut();
         let old = std::mem::take(&mut *found);
         let moved = |row| breakpoints::moved(row, edit, text);
         self.covered.borrow_mut().retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
+        self.runs.borrow_mut().retain_mut(|row| moved(*row).map(|new| *row = new).is_some());
         if let Some(blame) = &mut *self.blame.borrow_mut() {
             blame.retain_mut(|(row, _)| moved(*row).map(|new| *row = new).is_some());
         }
@@ -145,8 +168,7 @@ pub(super) async fn count(buffer: &Buffer, text: &Rope) -> anyhow::Result<Found>
     members(&outline, &mut |symbol, at| {
         let range = serde_json::from_value::<lsp_types::Range>(symbol["range"].clone());
         let icon = match symbol["kind"].as_u64() {
-            Some(5 | 10 | 11 | 23) => Some(icons::TYPE),
-            Some(6 | 9 | 12) => Some(icons::METHOD),
+            Some(5 | 6 | 9..=12 | 23) => Some(crate::kinds::symbol(&symbol["kind"])),
             _ => None,
         };
         if let (Ok(range), Some(icon)) = (range, icon) {
@@ -250,10 +272,19 @@ pub(super) fn dress(editor: &mut EditorState, page: &Rc<Page>, window: &mut Wind
     editor.set_indent_guides(false, window, cx);
     editor.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::LineNumbers], cx);
     editor.set_scrollbar_insets(Edges { top: px(TALLY - 1.), left: px(23.), right: px(22.), ..Edges::default() });
-    editor.set_scroll_beyond_last_line(Some(BEYOND), window, cx);
+    behave(editor, window, cx);
     editor.set_spacer_height(Some(px(USAGES)), cx);
     editor.set_spacer_provider(Some(page.clone()), cx);
     tint(editor, cx);
+}
+
+/// Has it do what the settings say.
+pub(super) fn behave(editor: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
+    let settings = Settings::of(cx);
+    let (beyond, close, whitespace) = (settings.beyond, settings.auto_close, settings.whitespace);
+    editor.set_scroll_beyond_last_line(Some(if beyond { BEYOND } else { 0 }), window, cx);
+    editor.set_auto_close(close, window, cx);
+    editor.set_show_whitespaces(whitespace, window, cx);
 }
 
 /// What of it has colors of its own.
@@ -291,38 +322,38 @@ fn trimmed(text: &Rope, row: usize) -> Range<usize> {
 }
 
 /// How deep a row is indented, and an empty one like what is around it.
-fn indent(text: &Rope, row: usize) -> Option<usize> {
+fn indent(text: &Rope, row: usize, step: usize) -> Option<usize> {
     let line = text.slice_line(row).to_string();
     let body = line.trim_start();
     (!body.trim().is_empty()).then(|| {
-        line[..line.len() - body.len()].chars().map(|c| if c == '\t' { INDENT } else { 1 }).sum()
+        line[..line.len() - body.len()].chars().map(|c| if c == '\t' { step } else { 1 }).sum()
     })
 }
 
 /// The rows that each guide passes, from top to bottom, by its column.
-fn guides(text: &Rope, rows: Range<usize>) -> Vec<(usize, Range<usize>)> {
+fn guides(text: &Rope, rows: Range<usize>, step: usize) -> Vec<(usize, Range<usize>)> {
     let last = text.lines_len();
     // An empty row is as deep as the less deep of its neighbours.
     let depth = |row: usize| {
-        indent(text, row).unwrap_or_else(|| {
-            let above = (0..row).rev().take(100).find_map(|row| indent(text, row)).unwrap_or(0);
-            let below = (row..last).take(100).find_map(|row| indent(text, row)).unwrap_or(0);
+        indent(text, row, step).unwrap_or_else(|| {
+            let above = (0..row).rev().take(100).find_map(|row| indent(text, row, step)).unwrap_or(0);
+            let below = (row..last).take(100).find_map(|row| indent(text, row, step)).unwrap_or(0);
             above.min(below)
         })
     };
     let (mut open, mut found) = (Vec::<usize>::new(), Vec::new());
     for row in rows.start..=rows.end.min(last) {
-        let deep = if row < rows.end.min(last) { depth(row).saturating_sub(1) / INDENT } else { 0 };
+        let deep = if row < rows.end.min(last) { depth(row).saturating_sub(1) / step } else { 0 };
         while open.len() > deep {
             let start = open.pop().unwrap_or(row);
-            found.push(((open.len() + 1) * INDENT, start..row));
+            found.push(((open.len() + 1) * step, start..row));
         }
         open.resize(deep, row);
     }
     found
 }
 
-fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: Shade, cx: &App) {
+pub(super) fn stamp(window: &mut Window, at: Point<Pixels>, size: f32, path: &'static str, color: Shade, cx: &App) {
     let bounds = Bounds::centered_at(at, gpui_kit::size(px(size), px(size)));
     let color = color.rgb().into();
     window.paint_svg(bounds, path.into(), None, TransformationMatrix::unit(), color, cx).ok();
@@ -382,6 +413,7 @@ impl Workspace {
                 let Some(document) = self.documents.get(self.active) else { return };
                 let editor = document.editor.read(cx);
                 let entry = document.page.found.borrow().entry == Some(row);
+                let runs = document.page.runs.borrow().contains(&row);
                 let icon = left && from(editor.input_bounds()) > px((BREAKPOINT + ICON) / 2.);
                 let bulb = self.bulb(&document.editor).is_some_and(|(at, _)| at == row);
                 let editor = document.editor.clone();
@@ -389,6 +421,8 @@ impl Workspace {
                     self.start(Task::Run, window, cx);
                 } else if icon && self.offer_tests(row, event.position, window, cx) {
                     // The menu does the rest.
+                } else if icon && runs {
+                    self.run_requests(vec![row], window, cx);
                 } else if icon && bulb {
                     editor.update(cx, |editor, cx| editor.focus(window, cx));
                     window.dispatch_action(Box::new(ToggleCodeActions), cx);
@@ -417,6 +451,7 @@ impl Workspace {
             icons.push((point.row, breakpoints::icon(point, marks.live)));
         }
         let at = marks.at.as_ref().filter(|(path, ..)| *path == document.path).map(|(_, row, _)| *row);
+        let booked: Vec<_> = self.bookmarks.of(&document.path).iter().map(|mark| (mark.row, mark.digit)).collect();
         let mut problems: Vec<_> = self.checked.get(&document.path).into_iter().flatten().collect();
         // The worst are painted last.
         problems.sort_by_key(|problem| std::cmp::Reverse(problem.severity as u8));
@@ -464,7 +499,7 @@ impl Workspace {
             let line = |x: Pixels, top: Pixels, bottom: Pixels| {
                 fill(Bounds::from_corners(point(x, top), point(x + px(1.), bottom)), look::GUIDE.rgb())
             };
-            let mut labels = Vec::new();
+            let (mut labels, mut digits) = (Vec::new(), Vec::new());
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                 window.paint_quad(line(code - px(EDGE), area.top(), area.bottom()));
                 for hunk in hunks.iter().filter(|hunk| hunk.new.start <= rows.end && hunk.new.end >= rows.start) {
@@ -496,7 +531,7 @@ impl Workspace {
                 if settings.margin && end > code {
                     window.paint_quad(line(end, area.top(), area.bottom()));
                 }
-                for (column, passed) in guides(text, rows.clone()) {
+                for (column, passed) in guides(text, rows.clone(), page.indent.get().size) {
                     if !settings.guides {
                         break;
                     }
@@ -507,17 +542,35 @@ impl Workspace {
                         window.paint_quad(line(x, top.top(), bottom.bottom()));
                     }
                 }
-                for (row, (path, color, bound)) in icons.iter().filter(|(row, _)| rows.contains(row)) {
-                    let Some(y) = middle(*row) else { continue };
-                    // It takes the place of the number.
+                // What is there takes the place of the number.
+                let clear = |window: &mut Window, row: usize, y: Pixels| {
                     let back = Bounds::from_corners(
                         point(left, y - px(line_height / 2.)),
                         point(left + px(BREAKPOINT * 2. - 4.), y + px(line_height / 2.)),
                     );
                     window.paint_quad(fill(back, look::PANEL.rgb()));
-                    if state.cursor_position().line as usize == *row {
+                    if state.cursor_position().line as usize == row {
                         window.paint_quad(fill(back, look::CURRENT_LINE.rgba()));
                     }
+                };
+                for (row, digit) in booked.iter().filter(|(row, _)| rows.contains(row)) {
+                    let Some(y) = middle(*row) else { continue };
+                    // Beside the number, unless something to click or the statement is there.
+                    let taken = found.entry == Some(*row)
+                        || at == Some(*row)
+                        || page.runs.borrow().contains(row)
+                        || page.tests.borrow().iter().any(|test| test.row == *row);
+                    let x = if taken { BREAKPOINT } else { ICON };
+                    if taken {
+                        clear(window, *row, y);
+                    }
+                    let at = point(left + px(x), y);
+                    stamp(window, at, 16., icons::BOOKMARK.path(), look::AT, app);
+                    digits.extend(digit.map(|digit| (at, digit)));
+                }
+                for (row, (path, color, bound)) in icons.iter().filter(|(row, _)| rows.contains(row)) {
+                    let Some(y) = middle(*row) else { continue };
+                    clear(window, *row, y);
                     let at = point(left + px(BREAKPOINT), y);
                     stamp(window, at, 14., path, *color, app);
                     if *bound {
@@ -541,6 +594,9 @@ impl Workspace {
                 if let Some(y) = found.entry.filter(|row| at != Some(*row)).and_then(middle) {
                     stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
                 }
+                for y in page.runs.borrow().iter().copied().filter(|row| rows.contains(row)).filter_map(middle) {
+                    stamp(window, point(left + px(ICON), y), 14., icons::RUN.path(), look::RUNS, app);
+                }
                 let mut marked = None;
                 for test in page.tests.borrow().iter().filter(|test| rows.contains(&test.row)) {
                     // One mark for a class and its test in one row.
@@ -560,7 +616,10 @@ impl Workspace {
                     stamp(window, point(left + px(ICON), y), 14., icon.path(), color, app);
                 }
                 // Where nothing else is.
-                let free = |row| at != Some(row) && found.entry != Some(row) && marked != Some(row);
+                let free = |row| {
+                    let booked = booked.iter().any(|(at, _)| *at == row);
+                    at != Some(row) && found.entry != Some(row) && marked != Some(row) && !booked && !page.runs.borrow().contains(&row)
+                };
                 if let Some((row, color)) = bulb.filter(|(row, _)| free(*row))
                     && let Some(y) = middle(row)
                 {
@@ -568,7 +627,7 @@ impl Workspace {
                 }
                 for (row, (count, _)) in used.range(rows.clone()) {
                     let Some(bounds) = state.row_bounds(*row) else { continue };
-                    let x = first + advance * indent(text, *row).unwrap_or(0) as f32;
+                    let x = first + advance * indent(text, *row, page.indent.get().size).unwrap_or(0) as f32;
                     let top = bounds.top() - px(USAGES);
                     let label = format!("{count} usage{}", if *count == 1 { "" } else { "s" });
                     labels.push((point(x, top), label));
@@ -585,6 +644,11 @@ impl Workspace {
                 let mark = Bounds::new(point(whole_area.right() - px(14.), y), gpui_kit::size(px(13.), px(2.)));
                 window.paint_quad(fill(mark, color.rgb()));
             }
+            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                for (at, digit) in digits {
+                    bookmarks::paint(window, at, digit, inter.clone(), cx);
+                }
+            });
             let beside = Bounds::from_corners(point(code, area.top()), area.bottom_right());
             window.with_content_mask(Some(ContentMask { bounds: beside }), |window| {
                 for (at, label) in labels {
@@ -691,8 +755,9 @@ mod tests {
     fn guides_pass_what_is_inside_a_block() {
         let text = Rope::from("a\n{\n    b\n    {\n        c\n\n        d\n    }\n}\n");
         // The outermost runs along the gutter, which has a line already.
-        assert_eq!(guides(&text, 0..9), [(4, 4..7)]);
-        assert_eq!(guides(&text, 5..6), [(4, 5..6)]);
-        assert_eq!(guides(&Rope::from("            x\n"), 0..1), [(8, 0..1), (4, 0..1)]);
+        assert_eq!(guides(&text, 0..9, 4), [(4, 4..7)]);
+        assert_eq!(guides(&text, 5..6, 4), [(4, 5..6)]);
+        assert_eq!(guides(&Rope::from("            x\n"), 0..1, 4), [(8, 0..1), (4, 0..1)]);
+        assert_eq!(guides(&Rope::from("\t\tx\n"), 0..1, 3), [(3, 0..1)]);
     }
 }

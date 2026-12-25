@@ -35,8 +35,13 @@ glyphs! {
     MORE = 16. "expui/general/moreVertical",
     MORE_WIDE = 20. "own/more",
     BUILD = 20. "expui/toolwindows/build@20x20",
+    BOOKMARK = 16. "own/bookmark",
+    BOOKMARKS_WINDOW = 20. "own/bookmarks",
+    VERSIONS_WINDOW = 20. "expui/general/history",
     RUN_CONFIG = 16. "own/runConfig",
     RUN_CONFIG_LIVE = 16. "own/runConfigLive",
+    COMPOUND = 16. "own/compound",
+    BUILD_STEP = 16. "expui/toolwindows/build@20x20",
     SOLUTION_WINDOW = 20. "expui/toolwindows/project@20x20",
     STRUCTURE = 20. "expui/toolwindows/structure@20x20",
     DEBUG_WINDOW = 20. "expui/toolwindows/debug@20x20",
@@ -48,6 +53,14 @@ glyphs! {
     PACKAGES_WINDOW = 20. "own/packages",
     COVERAGE_WINDOW = 20. "expui/toolwindows/coverage@20x20",
     PLUGINS_WINDOW = 20. "own/plugins",
+    HTTP_WINDOW = 20. "own/http",
+    DATABASE_WINDOW = 20. "own/databaseWindow",
+    DATABASE = 16. "own/database",
+    DOCKER_WINDOW = 20. "own/dockerWindow",
+    DOCKER = 16. "own/docker",
+    KEY = 16. "own/key",
+    INDEX = 16. "own/index",
+    VIEW = 16. "own/view",
     PROFILER_WINDOW = 20. "expui/toolwindows/profiler@20x20",
     COVER = 16. "expui/run/runWithCoverage",
     PROFILE = 16. "expui/run/profile",
@@ -59,6 +72,7 @@ glyphs! {
     GIT_WINDOW = 20. "expui/toolwindows/vcs@20x20",
     NOTICES_WINDOW = 20. "expui/toolwindows/notifications@20x20",
     SETTINGS = 20. "expui/general/settings@20x20",
+    SETTING = 16. "expui/general/settings",
     // Version control.
     OUTGOING = 10. "own/outgoing",
     INCOMING = 10. "own/incoming",
@@ -166,11 +180,26 @@ glyphs! {
     HTML = 16. "expui/fileTypes/html",
     YAML = 16. "expui/fileTypes/yaml",
     IMAGE = 16. "expui/fileTypes/image",
+    REQUESTS = 16. "own/requests",
     UNKNOWN = 16. "expui/fileTypes/unknown",
     CLASS = 16. "expui/nodes/class",
     METHOD = 16. "own/method",
     NAMESPACE = 16. "own/namespace",
     PROPERTY = 16. "expui/nodes/property",
+    STRUCT = 16. "own/struct",
+    INTERFACE = 16. "own/interface",
+    ENUM = 16. "own/enum",
+    ENUM_MEMBER = 16. "own/enumMember",
+    DELEGATE = 16. "own/delegate",
+    FIELD = 16. "own/field",
+    CONSTANT = 16. "own/constant",
+    EVENT = 16. "own/event",
+    KEYWORD = 16. "own/keyword",
+    SNIPPET = 16. "own/snippet",
+    LOCAL = 16. "own/local",
+    PARAMETER = 16. "own/parameter",
+    TYPE_PARAMETER = 16. "own/typeParameter",
+    VALUE = 16. "own/value",
 }
 
 impl Glyph {
@@ -186,6 +215,12 @@ impl Glyph {
 
     pub fn path(self) -> &'static str {
         if crate::look::is_light() { self.light } else { self.path }
+    }
+}
+
+impl std::fmt::Debug for Glyph {
+    fn fmt(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+        to.write_str(self.path)
     }
 }
 
@@ -244,16 +279,21 @@ pub fn file(path: &std::path::Path) -> Glyph {
     // `.gitignore` is all name to the system.
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or_default();
+    if crate::docker::is_dockerfile(path) {
+        return DOCKER;
+    }
     match extension {
         "cs" | "csx" => CSHARP,
         "json" => JSON,
-        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "resx" => XML,
+        "xml" | "xaml" | "axaml" | "csproj" | "props" | "targets" | "pubxml" | "resx" => XML,
         "sln" | "slnx" => SOLUTION,
         "txt" | "log" => TEXT,
         "md" => MARKDOWN,
         "config" | "editorconfig" | "gitignore" | "ini" | "toml" => CONFIG,
         "html" | "cshtml" | "razor" => HTML,
         "yml" | "yaml" => YAML,
+        "http" | "rest" => REQUESTS,
+        "sql" => DATABASE,
         "png" | "jpg" | "jpeg" | "gif" | "ico" | "svg" | "bmp" | "webp" => IMAGE,
         _ => UNKNOWN,
     }

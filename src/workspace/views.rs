@@ -300,7 +300,7 @@ impl Workspace {
             return self.render_heap(cx);
         }
         if view == View::Console {
-            return look::code(self.render_output().size_full().py(px(4.)), cx).into_any_element();
+            return look::code(self.render_output(cx).size_full().py(px(4.)), cx).into_any_element();
         }
         let empty = match view {
             View::Frames | View::Console | View::Log | View::Memory | View::Bytes => false,

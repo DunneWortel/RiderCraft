@@ -22,7 +22,7 @@ use gpui_kit::component::{
     h_resizable,
     input::{
         Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, Position, ShowCompletions, ShowHover,
-        RopeExt as _, ToggleCodeActions,
+        RopeExt as _, TabSize, ToggleCodeActions,
     },
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -35,7 +35,7 @@ use gpui_kit::*;
 use serde_json::json;
 
 use crate::{
-    configuration::{Configuration, Configurations},
+    configuration::{Configuration, Configurations, Tool},
     csharp::{self, Buffer},
     document::{self, Format, Stamp},
     dotnet::{self, Event, Job, Problem, Severity},
@@ -47,32 +47,41 @@ use crate::{
     plugins::{Installed, Topic},
     recent::Recent,
     snippets::Filling,
-    search::{Chosen, Search},
+    search::{Chosen, Search, Sort},
     settings::{Group, Settings},
     solution::{self, Needs, Node, Project, Scan},
+    steps,
 };
 
 mod analysis;
 mod attach;
 mod cleanup;
 mod blame;
+mod bookmarks;
 mod breakpoints;
+mod build;
 mod changes;
 mod code;
 mod commit;
 mod compare;
 mod configurations;
 mod coverage;
+mod database;
 mod debug;
+mod docker;
 mod disk;
+mod drag;
 mod editing;
 mod files;
 mod find;
 mod frame;
 mod graph;
 mod hint;
+mod http;
+mod ink;
 mod refactor;
 mod rest;
+mod saving;
 mod keymap;
 mod lists;
 mod packages;
@@ -80,16 +89,24 @@ mod page;
 mod plugins;
 mod preferences;
 mod profiler;
+mod publish;
+mod runs;
 mod snippets;
+mod sources;
 mod split;
 mod stash;
 mod terminal;
 mod testing;
 mod heap;
+mod hierarchy;
 mod history;
+mod market;
 mod notices;
 mod tables;
 mod vcs;
+mod scratches;
+mod versions;
+mod usages;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -98,13 +115,18 @@ use analysis::{Analysis, NextErrorInSolution, PreviousErrorInSolution};
 use attach::AttachToProcess;
 use cleanup::CleanUp;
 use blame::Annotate;
+use build::{BuildProject, Builds, CleanSolution, RebuildSolution};
+use scratches::{NewScratch, RunScratch, Scratches};
+use versions::{LocalHistory, PutLabel, Versions};
+use bookmarks::{Bookmarks, DescribeBookmark, NextBookmark, PreviousBookmark, ShowBookmarks, ToggleBookmark};
 use changes::Peek;
 use commit::{Committing, ShowCommit};
 use compare::{Compare, NextChange, PreviousChange};
 use configurations::{ConfigurationEditor, EditConfigurations};
-use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename, Usages};
+use code::{FileMembers, FindUsages, Fixes, FormatFile, GoToImplementation, Rename};
+use usages::Usages;
 use find::{
-    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, match_list,
+    Find, FindInFiles, LeaveFind, NextMatch, PreviousMatch, ReplaceAll, ReplaceInFiles, Scope, match_list,
 };
 pub(crate) use debug::Paused;
 use debug::{ApplyChanges, Debugger, JumpToCursor, RunToCursor, StepInto, StepOut, StepOver, ToggleBreakpoint};
@@ -117,7 +139,12 @@ use files::{DeleteFile, NewSolution, OpenFile, RenameFile};
 use graph::{ZoomIn, ZoomOut, ZoomToActive, ZoomToFit};
 use notices::{Level, Notice, Notices};
 use history::{Log, ShowLog};
+use hierarchy::{CallHierarchy, TypeHierarchy};
 use hint::{HideHint, Hint, NextSignature, ParameterInfo, PreviousSignature};
+use database::{Databases, NewConsole, ShowDatabase};
+use docker::{Docker, ShowDocker};
+use publish::PublishProject;
+use http::{ExecuteHere, Http, RunAllRequests, ShowHttp};
 use coverage::{CoverTests, Coverage, RunWithCoverage, ToggleCoverageMarks};
 use packages::{Packages, ShowPackages};
 use page::Page;
@@ -126,13 +153,15 @@ use profiler::{ProfileProcess, Profiler, RunWithProfiler, StopProfiler};
 use preferences::ShowSettings;
 use snippets::{AcceptPlace, LeaveTemplate, NextPlace, PreviousPlace};
 use split::Split;
+use runs::Runs;
 use stash::{StashChanges, Stashes, Unstash};
-use terminal::{How, Running, Shells, ShowTerminal};
+use terminal::{Shells, ShowTerminal};
 use testing::{CoverTestsHere, DebugTestsHere, RunTestsHere, TestRun, Tests};
 use vcs::Vcs;
 use views::View;
 
 actions!([OpenSolution, SearchEverywhere, RecentFiles, Save, SaveAll, CloseTab, Build, Run, Debug, Test, Stop, Back, Forward]);
+actions!([GoToType, GoToFile, GoToSymbol, FindAction]);
 
 const MAX_OUTPUT_LINES: usize = 20_000;
 /// How long typing has to pause before a file is checked.
@@ -145,14 +174,16 @@ struct Document {
     stamp: Stamp,
     editor: Entity<EditorState>,
     dirty: bool,
-    /// Whether it is on the second side of a split.
-    right: bool,
+    /// Which pane of the editors it is in.
+    pane: usize,
     /// Whether its last change came from the file's other tab.
     echo: bool,
     /// The language server's side of a file that has one.
     buffer: Option<Rc<Buffer>>,
     /// What there is to say about markup without a server.
     markup: Option<Rc<Markup>>,
+    /// The text as saving it changed it, until it is edited.
+    tidied: Option<ropey::Rope>,
     page: Rc<Page>,
     /// Colors the lines of breakpoints, in files that can have them.
     stops: Option<page::Stops>,
@@ -232,13 +263,23 @@ enum Panel {
     Git,
     /// NuGet.
     Packages,
-    /// The program that was run.
+    /// The programs that were run.
     Run,
     /// Shells.
     Terminal,
     Coverage,
     Profiler,
+    /// Who calls what.
+    Hierarchy,
+    Bookmarks,
+    /// Local history.
+    Versions,
     Plugins,
+    /// Answers to the requests of `.http` files.
+    Http,
+    /// Data sources and SQL.
+    Database,
+    Docker,
 }
 
 /// What stands left of the code.
@@ -277,10 +318,29 @@ impl Task {
     }
 }
 
+/// What a job does.
+enum Work {
+    /// Those tests that the filter lets through.
+    Tests(Option<String>),
+    Build(steps::Build),
+    Tool(Tool),
+}
+
+/// What is known of the job that runs, for when it has ended.
+struct Doing {
+    task: Task,
+    label: SharedString,
+    /// If it is a build, the log that MSBuild writes.
+    log: Option<PathBuf>,
+    run: Option<TestRun>,
+    covers: Option<PathBuf>,
+}
+
 pub struct Workspace {
     focus: FocusHandle,
     scan: Option<Scan>,
     configurations: Configurations,
+    builds: Builds,
     tree: Entity<TreeState>,
     /// Shown behind a tree row's name, by row id.
     notes: Rc<HashMap<SharedString, SharedString>>,
@@ -298,6 +358,9 @@ pub struct Workspace {
     asked: Option<Arc<git::Blame>>,
     log: Log,
     packages: Packages,
+    http: Http,
+    databases: Databases,
+    docker: Docker,
     peek: Option<Peek>,
     trail: Trail,
     panel: Option<Panel>,
@@ -315,7 +378,13 @@ pub struct Workspace {
     checked: BTreeMap<PathBuf, Vec<Problem>>,
     analysis: Analysis,
     seen: HashSet<(PathBuf, u32, u32, String)>,
-    usages: Option<Rc<Usages>>,
+    usages: Option<Usages>,
+    /// What the usages are grouped by.
+    levels: crate::usages::Levels,
+    hierarchy: Option<hierarchy::Shown>,
+    bookmarks: Bookmarks,
+    versions: Versions,
+    scratches: Scratches,
     find: Find,
     tests: Tests,
     coverage: Coverage,
@@ -323,15 +392,15 @@ pub struct Workspace {
     plugins: Plugins,
     debugger: Debugger,
     shells: Shells,
-    running: Option<Running>,
-    /// What a program that is about to run waits for.
-    starting: Option<gpui_kit::Task<()>>,
+    runs: Runs,
     hint: Option<Hint>,
     rest: rest::Rest,
     job: Option<(Task, Job)>,
     notices: Notices,
     /// The settings, while they are open.
     preferences: WeakEntity<preferences::Preferences>,
+    #[cfg(test)]
+    searching: WeakEntity<Search>,
     editing_configurations: WeakEntity<ConfigurationEditor>,
     /// How many questions are open.
     asking: usize,
@@ -349,6 +418,10 @@ pub struct Workspace {
     _refresh: gpui_kit::Task<()>,
     /// The last question about usages, a rename or formatting.
     _code: gpui_kit::Task<()>,
+    /// Saves once nobody types any more.
+    _saving: gpui_kit::Task<()>,
+    /// Reformats what was saved.
+    _finishing: gpui_kit::Task<()>,
     _activation: Subscription,
     _appearance: Subscription,
 }
@@ -369,6 +442,7 @@ impl Workspace {
             focus,
             scan: None,
             configurations: Configurations::default(),
+            builds: Builds::default(),
             tree: cx.new(|cx| TreeState::new(cx)),
             notes: Rc::default(),
             left: Some(Left::Explorer),
@@ -383,6 +457,9 @@ impl Workspace {
             asked: None,
             log: Log::new(window, cx),
             packages: Packages::new(window, cx),
+            http: Http::new(window, cx),
+            databases: Databases::new(),
+            docker: Docker::new(),
             peek: None,
             trail: Trail::default(),
             panel: None,
@@ -398,6 +475,11 @@ impl Workspace {
             analysis: Analysis::default(),
             seen: HashSet::new(),
             usages: None,
+            hierarchy: None,
+            bookmarks: Bookmarks::default(),
+            versions: Versions::default(),
+            scratches: Scratches::default(),
+            levels: Default::default(),
             find: Find::new(window, cx),
             tests: Tests::default(),
             coverage: Coverage::default(),
@@ -405,13 +487,14 @@ impl Workspace {
             plugins: Plugins::default(),
             debugger: Debugger::new(window, cx),
             shells: Shells::default(),
-            running: None,
-            starting: None,
+            runs: Runs::default(),
             hint: None,
             rest: Default::default(),
             job: None,
             notices: Notices::default(),
             preferences: WeakEntity::new_invalid(),
+            #[cfg(test)]
+            searching: WeakEntity::new_invalid(),
             editing_configurations: WeakEntity::new_invalid(),
             asking: 0,
             stopped: false,
@@ -425,12 +508,14 @@ impl Workspace {
             names: HashMap::new(),
             _refresh: gpui_kit::Task::ready(()),
             _code: gpui_kit::Task::ready(()),
+            _saving: gpui_kit::Task::ready(()),
+            _finishing: gpui_kit::Task::ready(()),
             _appearance: cx.observe_window_appearance(window, |this, window, cx| this.repaint(window, cx)),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh(window, cx);
-                } else {
-                    this.save_by_itself(cx);
+                } else if Settings::of(cx).autosave {
+                    this.save_by_itself(window, cx);
                 }
             }),
         };
@@ -452,18 +537,24 @@ impl Workspace {
                 Ok(scan) => {
                     this.configurations = Configurations::load(&scan);
                     this.usages = None;
+                    this.hierarchy = None;
                     this.find.clear();
+                    this.find.scope = Scope::Solution;
                     this.packages.clear();
+                    this.http.clear();
                     this.tests = Tests::default();
                     this.clear_coverage(cx);
                     this.clear_profile(cx);
                     this.stop_debugging(cx);
                     this.load_breakpoints(&scan.solution.path);
+                    this.load_bookmarks(&scan.solution.path);
+                    this.load_versions(&scan.solution.path, cx);
                     this.names.clear();
                     this.start_servers(&scan, cx);
                     crate::settings::opened(&scan.solution.path);
                     this.recent = Recent::load(&scan.solution.path);
                     this.show(scan, cx);
+                    this.list_scratches(cx);
                     this.tell_solution(cx);
                     this.set_status("", cx);
                 }
@@ -486,7 +577,8 @@ impl Workspace {
             .children(project_items(projects, "folder:", &needs, &mut notes));
         notes.insert("solution".into(), count_projects(solution.projects.len()));
         self.notes = Rc::new(notes);
-        self.tree.update(cx, |tree, cx| replace_root(tree, root, cx));
+        let roots = std::iter::once(root).chain(self.scratches.item()).collect();
+        self.tree.update(cx, |tree, cx| replace_roots(tree, roots, cx));
         if let Some(folder) = solution.path.parent() {
             self.show_folder(folder, cx);
             self.show_git(folder, cx);
@@ -500,6 +592,7 @@ impl Workspace {
     /// Takes over what other programs did to the files in the meantime.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reread_files(cx);
+        self.list_scratches(cx);
         self.reread_git(cx);
         let target = self.scan.as_ref().map(|scan| scan.solution.path.clone());
         let open: Vec<(PathBuf, Stamp)> =
@@ -566,12 +659,14 @@ impl Workspace {
         .detach();
     }
 
-    fn search(&mut self, _: &SearchEverywhere, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scan) = &self.scan else {
+    fn search(&mut self, sort: Sort, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_none() && sort != Sort::Actions {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        let mut offers = keymap::offers(window, cx);
+        offers.extend(preferences::offers());
         let clients = self.server.iter().chain(&self.fsharp).cloned().collect();
-        let search = cx.new(|cx| Search::new(scan, clients, window, cx));
+        let search = cx.new(|cx| Search::new(sort, self.scan.as_ref(), offers, clients, window, cx));
         self.show_search(search, window, cx);
     }
 
@@ -598,9 +693,20 @@ impl Workspace {
         if let Some(document) = self.documents.get(self.active) {
             document.editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
         }
-        cx.subscribe_in(&search, window, |this, _, Chosen(hit), window, cx| {
+        #[cfg(test)]
+        {
+            self.searching = search.downgrade();
+        }
+        cx.subscribe_in(&search, window, |this, _, chosen, window, cx| {
+            // This gives the focus back, so a command runs where it was.
             window.close_dialog(cx);
-            this.open_file(&hit.path, hit.at, window, cx);
+            match chosen {
+                Chosen::Place(hit) => {
+                    this.open_file(&hit.path, hit.at, window, cx);
+                }
+                Chosen::Run(action) => window.dispatch_action(action.boxed_clone(), cx),
+                Chosen::Settings(page) => this.show_settings_page(*page, window, cx),
+            }
         })
         .detach();
         let opening = Cell::new(true);
@@ -765,6 +871,7 @@ impl Workspace {
             let buffer = shared.unwrap_or_else(|| Buffer::open(client, uri, editor.text()));
             buffer.attach(editor);
             buffer.show_values(self.debugger.paused.clone());
+            buffer.indent.set(document.page.indent.get());
             editor.lsp_mut().code_action_providers = vec![Rc::new(Fixes::new(this.clone()))];
             editor.lsp_mut().show_document = Some(Rc::new(move |target, window, cx| {
                 let Some(path) = lsp::path(target.uri.as_str()) else { return false };
@@ -938,7 +1045,7 @@ impl Workspace {
     ) {
         let index = match self.open_at(path) {
             Some(index) => index,
-            None => match self.open_view(path, self.side(self.active), window, cx) {
+            None => match self.open_view(path, self.pane(self.active), window, cx) {
                 Ok(index) => index,
                 Err(error) => return self.set_status(format!("{}: {error:#}", path.display()), cx),
             },
@@ -955,7 +1062,7 @@ impl Workspace {
     }
 
     /// Opens a tab, which starts as the file's other one if there is one.
-    fn open_view(&mut self, path: &Path, right: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
+    fn open_view(&mut self, path: &Path, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> Result<usize> {
         let (text, format, stamp, dirty) = match self.open_at(path).map(|index| &self.documents[index]) {
             Some(other) => (other.editor.read(cx).value().to_string(), other.format, other.stamp, other.dirty),
             None => {
@@ -980,7 +1087,7 @@ impl Workspace {
                     this.hint = None;
                     cx.notify();
                 }
-                InputEvent::Focus if this.front(this.side(index)) == Some(index) && index != this.active => {
+                InputEvent::Focus if this.front(this.pane(index)) == Some(index) && index != this.active => {
                     this.turn_to(index);
                     cx.notify();
                 }
@@ -991,9 +1098,11 @@ impl Workspace {
                     cx.notify();
                     this.check(index, CHECK_DELAY, cx);
                     this.find_hunks(index, changes::HUNK_DELAY, cx);
+                    this.paint(&this.documents[index], cx);
                     this.read_blame(index, blame::DELAY, cx);
                     this.find_tests(index, testing::FIND_DELAY, cx);
                     this.peek = None;
+                    this.save_later(window, cx);
                 }
                 _ => {}
             }
@@ -1016,6 +1125,7 @@ impl Workspace {
                 followed.follow(edit, text);
             }
             this.fill(&editor, event, cx);
+            this.follow_bookmarks(&editor, event);
             editor.update(cx, |editor, cx| editor.refresh_spacers(cx));
         }));
         events.push(cx.subscribe_in(&editor, window, |this, editor, event: &InputEditsEvent, window, cx| {
@@ -1031,6 +1141,9 @@ impl Workspace {
                 self.read_names(path, cx);
             }
         }
+        if self.open_at(path).is_none() {
+            self.bookmarks.settle(path, editor.read(cx).text());
+        }
         // The compared change comes after the documents.
         let comparing = self.comparing();
         self.documents.push(Document {
@@ -1039,10 +1152,11 @@ impl Workspace {
             stamp,
             editor,
             dirty,
-            right,
+            pane,
             echo: false,
             buffer: None,
             markup,
+            tidied: None,
             page,
             stops,
             base: None,
@@ -1055,16 +1169,19 @@ impl Workspace {
         });
         self.active += comparing as usize;
         let index = self.documents.len() - 1;
+        self.indent(index, cx);
         match marked {
             Some(rows) => self.documents[index].page.cover(rows),
             None => self.mark_coverage(index),
         }
         self.connect(index, cx);
+        self.complete_sql(&self.documents[index], cx);
         if self.documents[index].buffer.is_none() {
             self.check(index, Duration::ZERO, cx);
         }
         self.share_names();
         self.show_stops(&self.documents[index], cx);
+        self.paint(&self.documents[index], cx);
         self.read_bases(cx);
         self.find_tests(index, Duration::ZERO, cx);
         Ok(index)
@@ -1087,6 +1204,10 @@ impl Workspace {
 
     /// Replaces an open file's text with what is on disk.
     fn reload(&mut self, index: usize, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &self.documents[index];
+        let old = document::encode(&document.editor.read(cx).value(), document.format).into_bytes();
+        let why = ["Before another program changed it", "Changed by another program"];
+        self.keep_change(&document.path.clone(), [Some(old), Some(bytes.clone())], why, cx);
         for index in self.all_at(&self.documents[index].path.clone()) {
             self.reload_view(index, bytes.clone(), window, cx);
         }
@@ -1102,6 +1223,7 @@ impl Workspace {
         };
         (document.format, document.stamp, document.dirty) = (format, stamp, false);
         let focused = window.focused(cx);
+
         document.editor.update(cx, |editor, cx| {
             let at = editor.cursor_position();
             editor.set_value(text, window, cx);
@@ -1112,9 +1234,11 @@ impl Workspace {
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
-        let lines = document.editor.read(cx).text().lines_len();
-        self.debugger.marks.borrow_mut().clip(&document.path, lines);
+        let text = document.editor.read(cx).text();
+        self.debugger.marks.borrow_mut().clip(&document.path, text.lines_len());
+        self.bookmarks.settle(&document.path, text);
         self.show_stops(&self.documents[index], cx);
+        self.paint(&self.documents[index], cx);
         self.find_hunks(index, Duration::ZERO, cx);
         self.read_blame(index, Duration::ZERO, cx);
         self.find_tests(index, Duration::ZERO, cx);
@@ -1163,7 +1287,7 @@ impl Workspace {
             .iter()
             .any(|kind| document.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind)))
             || document.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("launchSettings.json"));
-        let saved = document.save(cx)?;
+        let saved = self.write(index, window, cx)?;
         if saved {
             self.saved_at(index, cx);
             self.look_over(cx);
@@ -1177,25 +1301,24 @@ impl Workspace {
     }
 
     /// Saves what can be saved without a question, as the window is left.
-    fn save_by_itself(&mut self, cx: &mut Context<Self>) {
+    fn save_by_itself(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Questions are windows too, and may be about just this.
-        if self.asking > 0 || !Settings::of(cx).autosave {
+        if self.asking > 0 {
             return;
         }
         let mut saved = false;
         for index in 0..self.documents.len() {
-            let document = &mut self.documents[index];
+            let document = &self.documents[index];
             if !document.dirty || document.generated() {
                 continue;
             }
-            let name = document.name();
-            match document.save(cx) {
+            let (name, path) = (document.name(), document.path.clone());
+            match self.write(index, window, cx) {
                 Ok(true) => {
                     self.saved_at(index, cx);
                     saved = true;
                 }
                 Ok(false) => {
-                    let path = document.path.clone();
                     let notice = Notice::new(Group::Files, Level::Warning, format!("{name} was not saved"))
                         .text("Another program changed it.")
                         .action("Choose a version…", move |this, window, cx| {
@@ -1289,7 +1412,10 @@ impl Workspace {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_at(self.active, window, cx);
+        let changed: Vec<_> = self.documents.get(self.active).into_iter().filter(|d| d.dirty).map(|d| d.path.clone()).collect();
+        if self.save_at(self.active, window, cx) {
+            self.finish_saving(changed, window, cx);
+        }
     }
 
     fn save_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1297,7 +1423,10 @@ impl Workspace {
     }
 
     fn save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_dirty(window, cx);
+        let changed = self.documents.iter().filter(|d| d.dirty).map(|d| d.path.clone()).collect();
+        if self.save_dirty(window, cx) {
+            self.finish_saving(changed, window, cx);
+        }
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1411,23 +1540,57 @@ impl Workspace {
         if self.busy() {
             return self.set_status("A task is already running", cx);
         }
-        let Some(Scan { solution, .. }) = &self.scan else {
+        if matches!(task, Task::Debug | Task::DebugTests) && self.debugger.session.is_some() {
+            return self.set_status("Something is being debugged already", cx);
+        }
+        if self.scan.is_none() {
             return self.set_status("Open a solution first", cx);
-        };
+        }
+        if !task.runs() {
+            let solution = self.scan.as_ref().map(|scan| scan.solution.path.clone()).unwrap_or_default();
+            let work = match task {
+                Task::Build => Work::Build(steps::Build { target: solution, ..Default::default() }),
+                _ => Work::Tests(filter),
+            };
+            self.start_job(task, work, window, cx);
+            return;
+        }
+        match self.configurations.chosen().cloned() {
+            Some(starts) => self.start_configuration(starts, task, window, cx),
+            None => self.set_status("No project here can be run", cx),
+        }
+    }
+
+    /// Whether it did.
+    fn start_job(&mut self, task: Task, work: Work, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(Scan { solution, .. }) = &self.scan else { return false };
         let (mut run, mut switches) = (None, Vec::new());
-        let mut covers = None;
-        let (args, target, dir) = match task {
-            Task::Build => {
-                (vec!["build".to_string()], solution.path.clone(), solution.dir().to_path_buf())
+        let (mut covers, mut other) = (None, None);
+        let mut label: SharedString = task.label().into();
+        let (mut log, mut title) = (None, String::new());
+        let (mut args, target, dir) = match work {
+            Work::Build(build) => {
+                if task == Task::Build {
+                    label = build.verb.name().into();
+                }
+                log = Some(crate::build::place());
+                title = build.title();
+                let dir = build.target.parent().unwrap_or(&build.target).to_path_buf();
+                (build.args(), build.target, dir)
             }
-            Task::Test | Task::DebugTests | Task::CoverTests => {
+            Work::Tool(tool) => {
+                other = Some(steps::command(&tool, &solution.path));
+                label = tool.program.clone().into();
+                (vec![tool.program, tool.args], PathBuf::new(), PathBuf::new())
+            }
+            Work::Tests(filter) => {
                 let some = filter.is_some();
                 let command = crate::testing::command(&solution.path, filter);
                 let mut args = command.args;
                 match task {
                     Task::DebugTests => switches.push(command.wait),
                     Task::CoverTests => {
-                        let Some(tool) = crate::coverage::installed() else { return };
+                        let Some(tool) = crate::coverage::installed() else { return false };
                         let report = crate::coverage::place();
                         args = [crate::coverage::args(&tool, &report), vec!["dotnet".to_string()], args].concat();
                         switches.extend(crate::coverage::SWITCHES);
@@ -1439,38 +1602,43 @@ impl Workspace {
                 run = command.results.map(|folder| TestRun { folder, some, solution: owner });
                 (args, solution.path.clone(), solution.dir().to_path_buf())
             }
-            Task::Run | Task::Debug | Task::Cover | Task::Profile => match self.configurations.chosen() {
-                Some(starts) => {
-                    let mut args = vec!["build".to_string()];
-                    if let Some(framework) = &starts.framework {
-                        args.extend(["--framework".to_string(), framework.clone()]);
-                    }
-                    let project = starts.project.clone();
-                    let dir = project.parent().unwrap_or(&project).to_path_buf();
-                    self.debugger.starts = Some(starts.clone());
-                    (args, project, dir)
-                }
-                None => return self.set_status("No project here can be run", cx),
-            },
         };
         if !self.save_dirty(window, cx) {
-            return;
+            return false;
         }
-        if matches!(task, Task::Cover | Task::CoverTests) {
+        if task == Task::CoverTests {
             self.coverage.began = Some(SystemTime::now());
         }
-        if task == Task::Debug {
-            self.debugger.since = Some(std::time::SystemTime::now());
-        }
-        let (job, mut events) = match Job::start(&args, &target, &dir, &switches) {
-            Ok(started) => started,
-            Err(error) => return self.set_status(format!("{error:#}"), cx),
+        let (said, started) = match other {
+            Some(command) => {
+                let started = Job::run(command).map_err(|error| error.context(format!("{label} did not start")));
+                (format!("> {}", args.join(" ")), started)
+            }
+            None => {
+                let said = format!("> dotnet {} {}", args.join(" "), target.display());
+                args.extend(log.as_deref().map(crate::build::switch));
+                (said, Job::start(&args, &target, &dir, &switches))
+            }
         };
-        self.output = Rc::new(vec![format!("> dotnet {} {}", args.join(" "), target.display()).into()]);
-        self.built.clear();
-        self.seen.clear();
-        let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
-        self.checked.retain(|path, _| open.contains(path));
+        let (job, mut events) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+                return false;
+            }
+        };
+        let goes_on = self.runs.goes_on();
+        self.builds.start(log.is_some().then_some(title), goes_on, self.scan.as_ref());
+        if goes_on {
+            // It adds to what the steps before it said.
+            Rc::make_mut(&mut self.output).extend([SharedString::default(), said.into()]);
+        } else {
+            self.output = Rc::new(vec![said.into()]);
+            self.built.clear();
+            self.seen.clear();
+            let open: HashSet<&PathBuf> = self.documents.iter().map(|d| &d.path).collect();
+            self.checked.retain(|path, _| open.contains(path));
+        }
         self.list_problems();
         if !(matches!(task, Task::Test | Task::CoverTests) && self.panel == Some(Panel::Tests)) {
             if Settings::of(cx).show_output {
@@ -1483,7 +1651,8 @@ impl Workspace {
             self.look_for_hosts(window, cx);
         }
         self.stopped = false;
-        self.set_status(format!("{}…", task.label()), cx);
+        self.set_status(format!("{label}…"), cx);
+        let mut doing = Doing { task, label, log, run, covers };
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Take what else has arrived, so a flood costs one repaint.
@@ -1494,7 +1663,7 @@ impl Workspace {
                     batch.push(event);
                 }
                 let received = this.update_in(cx, |this, window, cx| {
-                    this.receive(task, &mut run, &mut covers, batch, window, cx)
+                    this.receive(&mut doing, batch, window, cx)
                 });
                 if received.is_err() {
                     break;
@@ -1502,22 +1671,20 @@ impl Workspace {
             }
         })
         .detach();
+        true
     }
 
-    fn receive(
-        &mut self,
-        task: Task,
-        run: &mut Option<TestRun>,
-        covers: &mut Option<PathBuf>,
-        batch: Vec<Event>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn receive(&mut self, doing: &mut Doing, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        let Doing { task, label, log, run, covers } = doing;
+        let (task, builds) = (*task, log.is_some());
         let output = Rc::make_mut(&mut self.output);
         let (mut exited, mut hosts) = (None, Vec::new());
         for event in batch {
             match event {
                 Event::Line(line) => {
+                    if builds {
+                        self.builds.read(&line);
+                    }
                     if let Some(problem) = dotnet::parse_problem(&line) {
                         // MSBuild repeats every diagnostic in its summary.
                         let key = (
@@ -1550,12 +1717,16 @@ impl Workspace {
         if let Some(code) = exited {
             self.job = None;
             let status = match code {
-                _ if self.stopped => format!("{} stopped", task.label()),
-                Some(0) => format!("{} succeeded", task.label()),
-                Some(code) => format!("{} failed (exit code {code})", task.label()),
-                None => format!("{} was ended by a signal", task.label()),
+                _ if self.stopped => format!("{label} stopped"),
+                Some(0) => format!("{label} succeeded"),
+                Some(code) => format!("{label} failed (exit code {code})"),
+                None => format!("{label} was ended by a signal"),
             };
-            if task.label() == Task::Build.label() {
+            if log.is_some() || run.is_some() {
+                self.put_label(status.clone(), cx);
+            }
+            if let Some(log) = log.take() {
+                self.build_ended(log, code == Some(0), cx);
                 let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                 let facts = || json!({ "succeeded": code == Some(0) && !self.stopped, "errors": errors });
                 self.tell_plugins(Topic::Built, facts, cx);
@@ -1573,16 +1744,9 @@ impl Workspace {
             }
             match run.take() {
                 Some(run) => self.show_results(run, code != Some(0), status, cx),
-                None if task.runs() && code == Some(0) && !self.stopped => {
-                    match self.debugger.starts.take() {
-                        Some(starts) if task == Task::Debug => self.launch(starts, window, cx),
-                        Some(starts) if task == Task::Cover => self.run_covered(starts, window, cx),
-                        Some(starts) if task == Task::Profile => self.run_profiled(starts, window, cx),
-                        Some(starts) => self.run_program(starts, How { task, report: None }, |_| {}, window, cx),
-                        None => {}
-                    }
-                }
+                None if task.runs() && code == Some(0) && !self.stopped => self.go_on(window, cx),
                 None => {
+                    self.runs.give_up();
                     if code != Some(0) && !self.stopped {
                         let errors = self.built.iter().filter(|p| p.severity == Severity::Error).count();
                         let notice = Notice::new(Group::Build, Level::Error, status.clone());
@@ -1604,22 +1768,16 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether something runs that the solution's files are needed for.
+    /// Whether nothing else can be built or started yet. Programs that run do
+    /// not count.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.debugger.session.is_some() || self.runs()
+        self.job.is_some() || self.runs.is_starting()
     }
 
+    /// Stops everything.
     fn stop_job(&mut self, cx: &mut Context<Self>) {
-        // A program that was attached to may be what the job runs.
-        let only_detach = self.debugger.session.as_ref().is_some_and(|session| session.lets_go);
-        self.stop_debugging(cx);
-        self.stop_program(cx);
-        if only_detach {
-            return;
-        }
-        if let Some((_, job)) = &self.job {
-            self.stopped = true;
-            job.stop();
+        for (one, _) in self.stoppable() {
+            self.halt(&one, cx);
         }
     }
 
@@ -1668,7 +1826,7 @@ impl Workspace {
                     let kind = item.id.split(':').next().unwrap_or_default();
                     let need = ["framework", "package", "project"].contains(&kind);
                     let icon = match kind {
-                        _ if entry.depth() == 0 && !files => icons::SOLUTION,
+                        "solution" => icons::SOLUTION,
                         "needs" => icons::DEPENDENCIES,
                         "project" if is_file => icons::PROJECT,
                         _ if need => if is_file { icons::LIBRARY } else { icons::LIBRARIES },
@@ -1733,10 +1891,6 @@ impl Workspace {
             })))
     }
 
-    fn render_output(&self) -> UniformList {
-        lines("output", self.output.clone()).track_scroll(&self.output_scroll)
-    }
-
     fn render_panel(&self, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id, label: String, panel| {
             chosen_tab(shown == panel)
@@ -1763,23 +1917,21 @@ impl Workspace {
             Panel::Terminal => "Terminal",
             Panel::Coverage => "Coverage",
             Panel::Profiler => "Profiler",
+            Panel::Hierarchy => "Hierarchy",
+            Panel::Bookmarks => "Bookmarks",
+            Panel::Versions => "Local History",
             Panel::Plugins => "Plugins",
+            Panel::Http => "HTTP Client",
+            Panel::Database => "Database",
+            Panel::Docker => "Docker",
         };
         let list = match shown {
             Panel::Tests => self.render_test_rows(cx),
             Panel::Debug => self.render_frames(cx),
             Panel::Output | Panel::Git | Panel::Packages | Panel::Run | Panel::Terminal | Panel::Coverage
-            | Panel::Profiler | Panel::Plugins => self.render_output(),
-            Panel::Usages => {
-                let list = self.usages.as_ref().map(|found| found.list.clone()).unwrap_or_default();
-                let open = |this: &mut Self, i: usize, window: &mut Window, cx: &mut Context<Self>| {
-                    let found = this.usages.as_ref().and_then(|found| found.list.get(i).cloned());
-                    if let Some(found) = found {
-                        this.open_file(&found.path, Some(found.at), window, cx);
-                    }
-                };
-                match_list("usages", list, None, open, cx)
-            }
+            | Panel::Profiler | Panel::Hierarchy | Panel::Bookmarks | Panel::Versions | Panel::Plugins
+            | Panel::Http | Panel::Database | Panel::Docker => self.render_output(cx),
+            Panel::Usages => self.render_usages(cx),
             Panel::Find => {
                 let (list, selected) = (self.find.list.clone(), Some(self.find.selected));
                 match_list("matches", list, selected, Self::open_match, cx)
@@ -1821,7 +1973,7 @@ impl Workspace {
             }
         };
         let list = list.flex_1().min_w_0().h_full().text_sm();
-        let list = if shown == Panel::Output { look::code(list, cx) } else { list };
+
         card(cx)
             .child(
                 header()
@@ -1838,7 +1990,7 @@ impl Workspace {
                         )
                     })
                     .when(shown == Panel::Debug, |row| row.children(self.render_session_tab(cx)))
-                    .when(shown == Panel::Run, |row| row.children(self.render_run_tab()))
+                    .when(shown == Panel::Run, |row| row.child(self.render_run_tabs(cx)))
                     .when(shown == Panel::Terminal, |row| row.child(self.render_shells(cx)))
                     .when(shown == Panel::Plugins, |row| row.children(self.render_plugin_tabs(cx)))
                     .when(shown == Panel::Problems, |row| row.child(self.render_kinds(cx)))
@@ -1853,9 +2005,11 @@ impl Workspace {
                     ),
             )
             .when(shown == Panel::Find, |card| card.child(self.render_find(cx)))
+            .when(shown == Panel::Usages, |card| card.child(self.render_usage_bar(cx)))
             .when(shown == Panel::Tests, |card| card.child(self.render_test_bar(cx)))
             .when(shown == Panel::Coverage, |card| card.child(self.render_coverage_bar(cx)))
             .when(shown == Panel::Profiler, |card| card.child(self.render_profiler_bar(cx)))
+            .when(shown == Panel::Hierarchy, |card| card.child(self.render_hierarchy_bar(cx)))
             .when(shown == Panel::Run, |card| card.child(self.render_run_bar(cx)))
             .when(shown == Panel::Debug, |card| card.child(self.render_debug_bar(cx)))
             .child(
@@ -1868,9 +2022,16 @@ impl Workspace {
                         _ if shown == Panel::Terminal => row.child(self.render_shell()),
                         _ if shown == Panel::Coverage => row.child(self.render_coverage(cx)),
                         _ if shown == Panel::Profiler => row.child(self.render_profiler(cx)),
+                        _ if shown == Panel::Hierarchy => row.child(self.render_hierarchy(cx)),
+                        _ if shown == Panel::Bookmarks => row.child(self.render_bookmarks(cx)),
+                        _ if shown == Panel::Versions => row.child(self.render_versions(cx)),
                         _ if shown == Panel::Plugins => row.child(self.render_plugin_page(cx)),
                         _ if shown == Panel::Git => row.child(self.render_log(cx)),
                         _ if shown == Panel::Packages => row.child(self.render_packages(cx)),
+                        _ if shown == Panel::Http => row.child(self.render_http(cx)),
+                        _ if shown == Panel::Database => row.child(self.render_database(cx)),
+                        _ if shown == Panel::Docker => row.child(self.render_docker(cx)),
+                        _ if shown == Panel::Output => row.child(self.render_build(look::code(list, cx), cx)),
                         true => row.child(self.render_view(cx)),
                         false if shown == Panel::Debug => row.child(
                             div()
@@ -1904,6 +2065,9 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::clean_up))
+            .on_action(cx.listener(Self::build_project))
+            .on_action(cx.listener(Self::rebuild_solution))
+            .on_action(cx.listener(Self::clean_solution))
             .on_action(cx.listener(Self::next_error))
             .on_action(cx.listener(Self::previous_error))
             .on_action(cx.listener(Self::open_solution))
@@ -1911,7 +2075,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_chosen))
             .on_action(cx.listener(Self::delete_chosen))
             .on_action(cx.listener(Self::rename_chosen))
-            .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search(Sort::All, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToType, window, cx| this.search(Sort::Classes, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| this.search(Sort::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| this.search(Sort::Symbols, window, cx)))
+            .on_action(cx.listener(|this, _: &FindAction, window, cx| this.search(Sort::Actions, window, cx)))
             .on_action(cx.listener(Self::show_recent))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::replace_in_files))
@@ -1920,6 +2088,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_match))
             .on_action(cx.listener(Self::leave_find))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::call_hierarchy))
+            .on_action(cx.listener(Self::type_hierarchy))
+            .on_action(cx.listener(Self::toggle_bookmark))
+            .on_action(cx.listener(Self::next_bookmark))
+            .on_action(cx.listener(Self::previous_bookmark))
+            .on_action(cx.listener(Self::describe_bookmark))
+            .on_action(cx.listener(Self::show_bookmarks))
+            .on_action(cx.listener(Self::local_history))
+            .on_action(cx.listener(Self::ask_label))
+            .on_action(cx.listener(Self::ask_scratch))
+            .on_action(cx.listener(Self::run_scratch))
+            .map(|root| bookmarks::listen(root, cx))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::file_members))
             .on_action(cx.listener(Self::rename))
@@ -1946,6 +2126,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
             .on_action(cx.listener(Self::split_and_move))
+            .on_action(cx.listener(Self::split_and_move_down))
+            .on_action(cx.listener(Self::open_opposite))
+            .on_action(cx.listener(Self::move_opposite))
+            .on_action(cx.listener(Self::turn_split))
+            .on_action(cx.listener(Self::unsplit_all))
+            .on_action(cx.listener(Self::previous_splitter))
             .on_action(cx.listener(Self::unsplit))
             .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &Build, w, cx| this.start(Task::Build, w, cx)))
@@ -1961,7 +2147,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &StepInto, _, cx| this.go("stepIn", cx)))
             .on_action(cx.listener(|this, _: &StepOut, _, cx| this.go("stepOut", cx)))
             .on_action(cx.listener(|this, _: &Test, w, cx| this.start(Task::Test, w, cx)))
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_job(cx)))
+            .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(|this, _: &Back, w, cx| this.walk(false, w, cx)))
             .on_action(cx.listener(|this, _: &Forward, w, cx| this.walk(true, w, cx)))
             .size_full()
@@ -1981,6 +2167,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::annotate))
             .on_action(cx.listener(Self::show_log))
             .on_action(cx.listener(Self::show_packages))
+            .on_action(cx.listener(Self::show_http))
+            .on_action(cx.listener(Self::execute_here))
+            .on_action(cx.listener(Self::run_all_requests))
+            .on_action(cx.listener(Self::show_database))
+            .on_action(cx.listener(Self::new_console))
+            .on_action(cx.listener(Self::show_docker))
+            .on_action(cx.listener(Self::publish_project))
             .on_action(cx.listener(|this, _: &RunWithCoverage, w, cx| this.cover(Task::Cover, None, w, cx)))
             .on_action(cx.listener(|this, _: &CoverTests, w, cx| this.cover(Task::CoverTests, None, w, cx)))
             .on_action(cx.listener(Self::toggle_coverage))
@@ -2179,12 +2372,14 @@ fn needs_item(project: &Project, needs: &Needs) -> TreeItem {
 }
 
 /// Shows a new version of a tree, with the same rows open and selected.
-fn replace_root(tree: &mut TreeState, root: TreeItem, cx: &mut Context<TreeState>) {
-    if let Some(old) = tree.entry(0).filter(|old| old.item().id == root.id) {
-        keep_expanded(old.item(), &root);
+fn replace_roots(tree: &mut TreeState, roots: Vec<TreeItem>, cx: &mut Context<TreeState>) {
+    for old in (0..).map_while(|i| tree.entry(i)).filter(|entry| entry.depth() == 0) {
+        if let Some(root) = roots.iter().find(|root| root.id == old.item().id) {
+            keep_expanded(old.item(), root);
+        }
     }
     let selected = tree.selected_item().map(|item| item.id.clone());
-    tree.set_items(vec![root], cx);
+    tree.set_items(roots, cx);
     let selected = selected.and_then(|id| tree.index_of(&id));
     tree.set_selected_index(selected, cx);
 }
@@ -2208,6 +2403,7 @@ fn keep_expanded(old: &TreeItem, new: &TreeItem) {
 }
 
 /// A list of printed lines.
+
 fn lines(id: &'static str, lines: Rc<Vec<SharedString>>) -> UniformList {
     uniform_list(id, lines.len(), move |range, _, _| {
         range.map(|i| div().px_3().whitespace_nowrap().child(lines[i].clone())).collect()

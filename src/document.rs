@@ -94,7 +94,7 @@ pub fn language(path: &Path) -> &'static str {
     match extension.as_str() {
         "cs" | "csx" => "csharp",
         "html" | "htm" | "cshtml" | "razor" => "html",
-        "xml" | "xaml" | "axaml" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" | "slnx" | "config"
+        "xml" | "xaml" | "axaml" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" | "pubxml" | "slnx" | "config"
         | "resx" | "nuspec" | "xsd" | "xslt" | "svg" | "runsettings" | "ruleset" | "wxs" => "xml",
         "fs" | "fsx" => "fsharp",
         "fsi" => "fsharp-signature",

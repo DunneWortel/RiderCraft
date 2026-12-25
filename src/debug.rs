@@ -770,7 +770,7 @@ fn read_target(found: &Value, configuration: &Configuration, profile: Profile) -
 }
 
 /// Splits a command line: spaces part arguments, quotes hold them together.
-fn split(line: &str) -> Vec<String> {
+pub fn split(line: &str) -> Vec<String> {
     let (mut args, mut arg, mut quoted) = (Vec::new(), None::<String>, false);
     let mut rest = line.chars().peekable();
     while let Some(c) = rest.next() {

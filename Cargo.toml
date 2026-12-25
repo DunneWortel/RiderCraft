@@ -17,6 +17,7 @@ anyhow = "1"
 dirs = "6"
 debugger = { package = "ridercraft-debugger", path = "debugger" }
 lsp-types = "0.97"
+flate2 = "1"
 miniz_oxide = "0.9"
 regex = "1"
 roxmltree = "0.21"
@@ -27,6 +28,20 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 similar = "2.7"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip", "cookies"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+uuid = { version = "1", features = ["v4"] }
+# Databases.
+fallible-iterator = "0.3" # how rusqlite goes through statements
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls-platform-verifier = "0.7"
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 gpui-kit = { version = "1.1", features = ["tree-sitter-csharp", "tree-sitter-html"] }
 trash = "5"
 alacritty_terminal = "0.26.0"
@@ -37,6 +52,14 @@ tree-sitter-xml = "0.7.0"
 tree-sitter-vbnet = "1.1.1"
 tree-sitter-language = "0.1.9"
 
+# Windows' own TLS, as `rustls` there would need a second library for its ciphers.
+[target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "winauth", "native-tls", "sql-browser-tokio"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 
@@ -44,6 +67,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
 gpui-kit = { version = "1.1", features = ["test-support"] }
 gpui = { version = "=0.3.0", default-features = false }
 gpui_renderer_wgpu = "=0.3.0"
@@ -59,3 +83,4 @@ debug = false
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui-base = { path = "vendor/gpui-base" }
+gpui-component = { path = "vendor/gpui-component" }

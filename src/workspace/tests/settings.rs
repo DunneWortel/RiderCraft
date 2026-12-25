@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::{
-    settings::{Appears, Group, Settings},
+    keymaps::Keymap,
+    settings::{Appears, Endings, Group, Settings, Strip},
     workspace::{
+        Position, Save,
         notices::{Level, Notice},
         preferences::ShowSettings,
     },
@@ -297,6 +299,51 @@ fn keys_that_a_field_has_can_be_chosen(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn another_keymap_lies_under_the_own_keys(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| {
+        settings.keys.insert("Save".into(), vec!["ctrl-shift-r".into()]);
+        settings.keys.insert("CloseTab".into(), vec!["ctrl-f4".into()]);
+    });
+    cx.dispatch_action(ShowSettings);
+    cx.run_until_parked();
+    let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+    let keys = shown.read_with(cx, |shown, _| shown.keys.clone());
+    keys.update(cx, |keys, cx| {
+        assert_eq!(keys.clashes(cx), []);
+        keys.choose(Keymap::IntelliJ, cx);
+        // Both commands have it, and the page says so.
+        let names: Vec<_> = keys.clashes(cx).into_iter().map(|(.., name)| name).collect();
+        assert_eq!(names, ["Save", "Replace in files"].map(String::from));
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let settings = Settings::of(cx);
+        assert_eq!(settings.keymap, Keymap::IntelliJ);
+        // The one that the keymap has by itself is no change any more.
+        assert_eq!(settings.keys.keys().collect::<Vec<_>>(), ["Save"]);
+    });
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+
+    let tabs = |cx: &mut VisualTestContext| this.read_with(cx, |this, _| this.documents.len());
+    let file = sample.path("App/Program.cs");
+    open_file(&this, file.clone(), cx);
+    // The old keys do nothing, the new and the own ones do.
+    cx.simulate_keystrokes("x ctrl-w");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 1);
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text(&this, cx), "saved, not replaced in files");
+    cx.simulate_keystrokes("ctrl-f4");
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), 0);
+}
+
+#[gpui_kit::test]
 fn restored_keys_are_taken_back(cx: &mut TestAppContext) {
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);
@@ -313,4 +360,111 @@ fn restored_keys_are_taken_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let own = cx.update(|_, cx| Settings::of(cx).keys.clone());
     assert_eq!(own.into_iter().collect::<Vec<_>>(), [("SplitDown".to_string(), vec!["f8".to_string()])]);
+}
+
+#[gpui_kit::test]
+fn saving_takes_away_new_trailing_spaces(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    sample.write("App/Program.cs", "old  \nnew\nend\n");
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let put = |to: &str, cx: &mut VisualTestContext| {
+        this.update_in(cx, |this, window, cx| {
+            this.documents[0].editor.update(cx, |editor, cx| {
+                editor.select_all(window, cx);
+                editor.replace(to.to_string(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    put("old  \nnew  \nend", cx);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(sample.read("App/Program.cs"), "old  \nnew\nend", "only the line that changed");
+    assert!(!dirty(&this, cx), "what saving did is saved too");
+
+    choose(&this, cx, |settings| (settings.strip, settings.end_line) = (Strip::All, true));
+    put("old  \nnew \nend", cx);
+    assert!(dirty(&this, cx));
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(sample.read("App/Program.cs"), "old\nnew\nend\n");
+    assert!(!dirty(&this, cx));
+}
+
+#[gpui_kit::test]
+fn files_are_saved_when_nobody_types(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| settings.idle_save = 5);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("x");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.simulate_input("y");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(dirty(&this, cx), "typing starts the wait again");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(!dirty(&this, cx));
+    assert!(sample.read("App/Program.cs").contains("xy"));
+}
+
+#[gpui_kit::test]
+fn tab_goes_as_deep_as_the_file_or_the_settings_say(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    let begins = |expected: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(text(&this, cx), format!("{expected}one\ntwo\nthree\n"));
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        this.update_in(cx, |this, window, cx| {
+            this.documents[0].editor.update(cx, |editor, cx| {
+                editor.select_all(window, cx);
+                editor.replace("one\ntwo\nthree\n".to_string(), window, cx);
+                editor.set_cursor_position(Position::new(0, 0), window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    begins("    ", cx);
+    choose(&this, cx, |settings| settings.indent = 3);
+    begins("   ", cx);
+    choose(&this, cx, |settings| settings.tabs = true);
+    begins("\t", cx);
+    sample.write(".editorconfig", "[*.cs]\nindent_style = space\nindent_size = 5\n");
+    choose(&this, cx, |_| {});
+    begins("     ", cx);
+}
+
+#[gpui_kit::test]
+fn a_saved_file_is_reformatted_if_that_is_wanted(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    choose(&this, cx, |settings| settings.format_on_save = true);
+    let server = Server::connect(&this, cx);
+    open_file(&this, sample.path("App/Program.cs"), cx);
+    cx.simulate_input("x");
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(sample.read("App/Program.cs"), "xone\ntwo\nthree\n", "it does not wait for the server");
+    server.answer("textDocument/formatting", json!([{ "range": range(1, 0, 0), "newText": "    " }]), cx);
+    assert_eq!(sample.read("App/Program.cs"), "xone\n    two\nthree\n");
+    assert!(!dirty(&this, cx));
+}
+
+#[gpui_kit::test]
+fn new_files_end_their_lines_as_chosen(cx: &mut TestAppContext) {
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let dir = sample.path("App");
+    for (endings, name, expected) in [(Endings::Lf, "A", false), (Endings::Crlf, "B", true)] {
+        choose(&this, cx, |settings| settings.endings = endings);
+        this.update_in(cx, |this, window, cx| this.create(crate::files::Kind::Class, name, &dir, window, cx));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.join(format!("{name}.cs"))).unwrap().contains("\r\n"), expected);
+    }
 }

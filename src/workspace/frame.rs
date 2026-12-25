@@ -103,8 +103,8 @@ fn initials(name: &str) -> String {
 impl Workspace {
     pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let running = self.busy();
-        let idle = self.scan.is_some() && !running;
+        let running = !self.stoppable().is_empty();
+        let idle = self.scan.is_some() && !self.busy();
         let startup = self.configurations.chosen().map(|one| one.name.clone());
         let configurations = self.configurations.all().iter().enumerate();
         let configurations: Vec<(String, bool)> =
@@ -112,6 +112,7 @@ impl Workspace {
         let session = self.debugger.session.as_ref();
         let stopped = session.is_some_and(|session| session.stopped);
         let starts = idle && self.configurations.chosen().is_some();
+        let debugs = if session.is_some() { stopped } else { starts };
         let loaded = self.scan.is_some();
 
         let solution = self.scan.as_ref().map(|scan| scan.solution.name.clone());
@@ -185,18 +186,24 @@ impl Workspace {
                 tool("menu", icons::MENU, 30., "Main menu", true).ml(px(14.)).dropdown_menu(move |menu, _, cx| {
                     let menu = menu.menu("New solution…", Box::new(NewSolution))
                         .menu("Open solution…", Box::new(OpenSolution))
+                        .menu("New scratch file…", Box::new(NewScratch))
                         .menu_with_disabled("Search everywhere", Box::new(SearchEverywhere), !loaded)
+                        .menu("Find action…", Box::new(FindAction))
                         .menu_with_disabled("Recent files", Box::new(RecentFiles), !loaded)
                         .menu_with_disabled("Find in files", Box::new(FindInFiles), !loaded)
                         .menu("Save all", Box::new(SaveAll))
                         .separator()
                         .menu_with_disabled("Build", Box::new(Build), !idle)
                         .menu_with_disabled("Run", Box::new(Run), !starts)
-                        .menu_with_disabled("Debug", Box::new(Debug), !starts && !stopped)
+                        .menu_with_disabled("Debug", Box::new(Debug), !debugs)
                         .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                         .menu_with_disabled("Edit configurations…", Box::new(EditConfigurations), !loaded)
                         .menu("Attach to process…", Box::new(AttachToProcess))
                         .menu_with_disabled("Manage NuGet packages", Box::new(ShowPackages), !loaded)
+                        .menu("HTTP client", Box::new(ShowHttp))
+                        .menu("Database", Box::new(ShowDatabase))
+                        .menu("Docker", Box::new(ShowDocker))
+                        .menu("Publish…", Box::new(PublishProject))
                         .menu_with_disabled("Stop", Box::new(Stop), !running)
                         .separator()
                         .menu("Settings…", Box::new(ShowSettings));
@@ -228,12 +235,16 @@ impl Workspace {
                 tool("build-more", icons::CHEVRON_DOWN, 20., "Build and test", loaded).ml(px(5.)).dropdown_menu(
                     move |menu, _, _| {
                         menu.menu_with_disabled("Build solution", Box::new(Build), !idle)
+                            .menu_with_disabled("Rebuild solution", Box::new(RebuildSolution), !idle)
+                            .menu_with_disabled("Clean solution", Box::new(CleanSolution), !idle)
+                            .menu_with_disabled("Build this project", Box::new(BuildProject), !idle)
+                            .separator()
                             .menu_with_disabled("Run all tests", Box::new(Test), !idle)
                     },
                 ),
             );
         let startup = startup.map(|name| {
-            let icon = if running { icons::RUN_CONFIG_LIVE } else { icons::RUN_CONFIG };
+            let icon = self.icon_of(&name);
             Button::new("startup")
                 .ghost()
                 .h(px(28.))
@@ -275,7 +286,7 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.debug_again(w, cx)))
                 .into_any_element()
         } else {
-            tool("debug", icons::DEBUG, 28., keymap::tip("Debug", &Debug, cx), starts)
+            tool("debug", icons::DEBUG, 28., keymap::tip("Debug", &Debug, cx), debugs)
                 .on_click(cx.listener(|this, _, w, cx| this.debug(&Debug, w, cx)))
                 .into_any_element()
         };
@@ -283,7 +294,7 @@ impl Workspace {
             let detaches = session.is_some_and(|session| session.lets_go);
             let tooltip = if detaches { keymap::tip("Detach", &Stop, cx) } else { keymap::tip("Stop", &Stop, cx) };
             filled("stop", icons::STOP_FILLED, look::HALT, tooltip)
-                .on_click(cx.listener(|this, _, _, cx| this.stop_job(cx)))
+                .on_click(cx.listener(|this, _, w, cx| this.stop(&Stop, w, cx)))
         });
         let right = div()
             .flex()
@@ -293,7 +304,8 @@ impl Workspace {
             .child(
                 div().ml(px(7.)).flex().items_center().gap(px(6.)).child(go).child(debug).children(stop).child(
                     tool("run-more", icons::MORE, 28., "More", loaded).dropdown_menu(move |menu, _, _| {
-                        menu.menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
+                        menu.menu_with_disabled("Run", Box::new(Run), !starts)
+                            .menu_with_disabled("Run with coverage", Box::new(RunWithCoverage), !starts)
                             .menu_with_disabled("Run all tests with coverage", Box::new(CoverTests), !idle)
                             .menu_with_disabled("Run with profiler", Box::new(RunWithProfiler), !starts)
                             .menu("Profile process…", Box::new(ProfileProcess))
@@ -307,7 +319,7 @@ impl Workspace {
                 tool("search", icons::SEARCH_LARGE, 30., keymap::tip("Search everywhere", &SearchEverywhere, cx), loaded)
                     .ml(px(if running { 24. } else { 58. }))
                     .mr(px(10.))
-                    .on_click(cx.listener(|this, _, w, cx| this.search(&SearchEverywhere, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.search(Sort::All, w, cx))),
             )
             .child(
                 tool("settings", icons::SETTINGS, 30., keymap::tip("Settings", &ShowSettings, cx), true)
@@ -352,6 +364,18 @@ impl Workspace {
             .children((self.panel == Some(Panel::Profiler) || self.has_profile()).then(|| {
                 self.toggle("toggle-profiler", icons::PROFILER_WINDOW, "Profiler".into(), Panel::Profiler, cx)
             }))
+            .children((self.panel == Some(Panel::Http) || !self.http.history.is_empty()).then(|| {
+                self.toggle("toggle-http", icons::HTTP_WINDOW, "HTTP Client".into(), Panel::Http, cx)
+            }))
+            .children((self.panel == Some(Panel::Hierarchy) || self.hierarchy.is_some()).then(|| {
+                self.toggle("toggle-hierarchy", icons::STRUCTURE, "Hierarchy".into(), Panel::Hierarchy, cx)
+            }))
+            .children((self.panel == Some(Panel::Bookmarks) || !self.bookmarks.is_empty()).then(|| {
+                self.toggle("toggle-bookmarks", icons::BOOKMARKS_WINDOW, "Bookmarks".into(), Panel::Bookmarks, cx)
+            }))
+            .children((self.panel == Some(Panel::Versions)).then(|| {
+                self.toggle("toggle-versions", icons::VERSIONS_WINDOW, "Local History".into(), Panel::Versions, cx)
+            }))
             .children((!self.plugins.pages.is_empty()).then(|| {
                 self.toggle("toggle-plugins", icons::PLUGINS_WINDOW, "Plugins".into(), Panel::Plugins, cx)
             }))
@@ -366,6 +390,8 @@ impl Workspace {
             .child(div().flex_1())
             .child(self.toggle("toggle-tests", icons::TESTS_WINDOW, "Unit tests".into(), Panel::Tests, cx))
             .child(self.toggle("toggle-find", icons::FIND_WINDOW, "Find in files".into(), Panel::Find, cx))
+            .child(self.toggle("toggle-database", icons::DATABASE_WINDOW, "Database".into(), Panel::Database, cx))
+            .child(self.toggle("toggle-docker", icons::DOCKER_WINDOW, "Docker".into(), Panel::Docker, cx))
     }
 
     fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -408,7 +434,7 @@ impl Workspace {
         let shown = self.panel == Some(panel) || (panel == Panel::Find && self.panel == Some(Panel::Usages));
         let live = match panel {
             Panel::Debug => self.debugger.session.is_some(),
-            Panel::Run => self.running.as_ref().is_some_and(|running| running.live),
+            Panel::Run => self.runs.live().next().is_some(),
             _ => false,
         };
         let button = match shown {
@@ -418,6 +444,9 @@ impl Workspace {
         let button = button
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.panel = if shown { None } else { Some(panel) };
+                if this.panel == Some(Panel::Docker) {
+                    this.show_docker(&ShowDocker, window, cx);
+                }
                 if this.panel == Some(Panel::Terminal) {
                     this.show_terminal(&ShowTerminal, window, cx);
                 }

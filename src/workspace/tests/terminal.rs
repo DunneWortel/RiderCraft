@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{ClipboardItem, Focusable as _, Modifiers, MouseButton, point, px};
 
 use super::*;
-use crate::{debug::Event, terminal::Terminal, workspace::{How, Task}};
+use crate::{debug::Event, terminal::Terminal, workspace::{Task, runs::How}};
 
 /// What was typed for the program since the last time.
 fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
@@ -13,7 +13,7 @@ fn typed(sent: &std::sync::mpsc::Receiver<Value>) -> String {
     typed.map(|ask| ask["arguments"]["text"].as_str().unwrap().to_string()).collect()
 }
 
-fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
+pub(super) fn screen(console: &Entity<Terminal>, cx: &VisualTestContext) -> String {
     console.read_with(cx, |console, _| console.text())
 }
 
@@ -47,7 +47,7 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("backspace up ctrl-c enter");
     assert_eq!(typed(&sent), "Ada 1\x7f\x1b[A\x03\r");
     // This key is the window's: nothing stands, so nothing steps.
-    cx.simulate_keystrokes("f10 ctrl-shift-t");
+    cx.simulate_keystrokes("f10");
     assert_eq!(typed(&sent), "");
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into())));
     cx.simulate_keystrokes("ctrl-v");
@@ -92,7 +92,8 @@ fn a_debugged_program_has_a_terminal(cx: &mut TestAppContext) {
 }
 
 /// Waits for programs outside of the test.
-fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+#[track_caller]
+pub(super) fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     let start = Instant::now();
     loop {
         cx.run_until_parked();
@@ -130,37 +131,75 @@ fn a_shell_runs_in_the_solutions_folder(cx: &mut TestAppContext) {
     assert!(this.read_with(cx, |this, _| this.panel.is_none()));
 }
 
+/// Runs a script as if it were a project's program.
+fn begin(this: &Entity<Workspace>, name: &str, script: &str, sample: &Sample, cx: &mut VisualTestContext) -> Entity<Terminal> {
+    let (program, flag) = if cfg!(windows) { ("powershell", "-Command") } else { ("/bin/sh", "-c") };
+    let (program, args) = (program.to_string(), vec![flag.into(), script.into()]);
+    let launch = debug::Launch { program, args, dir: sample.0.clone(), ..Default::default() };
+    this.update_in(cx, |this, window, cx| {
+        this.begin(name, &launch, How { task: Task::Run, report: None }, window, cx).unwrap();
+        assert!(this.runs.is_live(name) && !this.busy() && this.panel == Some(Panel::Run));
+        this.runs.list[this.runs.shown].view.clone()
+    })
+}
+
+fn names(this: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+    this.read_with(cx, |this, _| this.runs.list.iter().map(|one| one.name.to_string()).collect())
+}
+
 #[gpui_kit::test]
 fn a_program_runs_and_is_stopped(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let sample = Sample::new();
     let (this, cx) = sample.open(cx);
-    let launch = |script: &str| {
-        let (program, flag) = if cfg!(windows) { ("powershell", "-Command") } else { ("/bin/sh", "-c") };
-        let program = program.to_string();
-        debug::Launch { program, args: vec![flag.into(), script.into()], dir: sample.0.clone(), ..Default::default() }
-    };
-    let begin = |script: &str, cx: &mut VisualTestContext| {
-        this.update_in(cx, |this, window, cx| this.begin("App", &launch(script), How { task: Task::Run, report: None }, window, cx)).unwrap();
-        this.read_with(cx, |this, _| {
-            assert!(this.busy() && this.panel == Some(Panel::Run));
-            this.running.as_ref().unwrap().view.clone()
-        })
-    };
-    let view = begin("echo hello; exit 4", cx);
-    until(cx, |cx| !this.read_with(cx, |this, _| this.busy()));
+    let view = begin(&this, "App", "echo hello; exit 4", &sample, cx);
+    until(cx, |cx| !this.read_with(cx, |this, _| this.is_live("App")));
     // PowerShell starts with an empty line.
     assert_eq!(screen(&view, cx).trim_start(), "hello\n\nProcess finished with exit code 4.");
     assert_eq!(this.read_with(cx, |this, _| this.status.clone()), "App exited with code 4");
 
-    let view = begin("echo hello; sleep 60", cx);
+    let view = begin(&this, "App", "echo hello; sleep 60", &sample, cx);
+    assert_eq!(names(&this, cx), ["App"]);
     until(cx, |cx| screen(&view, cx).contains("hello"));
+    // What runs already is not started once more without a question.
     this.update_in(cx, |this, window, cx| {
-        this.start(Task::Build, window, cx);
-        assert_eq!(this.status, "A task is already running");
+        this.start(Task::Run, window, cx);
+        assert!(this.job.is_none() && this.asking == 1);
         this.stop_job(cx);
         this.stop_job(cx);
     });
-    until(cx, |cx| !this.read_with(cx, |this, _| this.busy()));
+    until(cx, |cx| !this.read_with(cx, |this, _| this.is_live("App")));
     assert_eq!(this.read_with(cx, |this, _| this.status.clone()), "App was stopped");
+}
+
+#[gpui_kit::test]
+fn programs_run_beside_each_other(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    let first = begin(&this, "One", "echo first; sleep 60", &sample, cx);
+    let second = begin(&this, "Two", "echo second; sleep 60", &sample, cx);
+    assert_eq!(names(&this, cx), ["One", "Two"]);
+    until(cx, |cx| screen(&first, cx).contains("first") && screen(&second, cx).contains("second"));
+
+    // Stop asks which one: here the second of the list.
+    cx.simulate_keystrokes("shift-f5");
+    cx.run_until_parked();
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    // Not every shell heeds Ctrl+C here; then its time runs out.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    until(cx, |cx| !this.read_with(cx, |this, _| this.is_live("Two")));
+    assert!(this.read_with(cx, |this, _| this.is_live("One")));
+
+    // The tab of one that ended just closes, that of a live one asks.
+    this.update_in(cx, |this, window, cx| this.close_run(&second, window, cx));
+    assert_eq!(names(&this, cx), ["One"]);
+    this.update_in(cx, |this, window, cx| this.close_run(&first, window, cx));
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Stop and Close");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(3));
+    until(cx, |cx| names(&this, cx).is_empty());
 }

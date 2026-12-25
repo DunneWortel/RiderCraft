@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
+    market::fake,
     plugins::{Event, Installed, Program},
     settings::Settings,
     workspace::{Panel, plugins::RunPluginCommand, preferences::ShowSettings},
@@ -286,4 +287,109 @@ fn plugins_are_turned_on_in_the_settings(cx: &mut TestAppContext) {
     page.update(cx, |page, cx| page.remove("p", cx));
     assert!(cx.update(|_, cx| Installed::of(cx).list.is_empty()));
     assert!(!sample.path("plugins/p").exists());
+}
+
+/// A list on this machine, whose address is the user's.
+#[gpui_kit::test]
+fn plugins_come_from_a_list(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let sample = Sample::new();
+    let (this, cx) = sample.open(cx);
+    cx.update(|_, cx| cx.set_global(Installed::at(Some(sample.path("plugins")))));
+
+    let package = |id: &str, version: &str| {
+        let mut manifest = manifest();
+        (manifest["id"], manifest["version"]) = (json!(id), json!(version));
+        fake::pack(&[("plugin.json", &manifest.to_string())])
+    };
+    let (first, second) = (package("p", "1.0"), package("p", "1.10"));
+    let entry = |id: &str, name: &str, version: &str, file: &str, package: &[u8]| {
+        json!({ "id": id, "name": name, "version": version, "download": file, "sha256": fake::checksum(package) })
+    };
+    let bad = entry("bad", "Bad", "1.0", "second.zip", b"something else");
+    let old = json!({ "plugins": [entry("p", "Helper", "1.0", "first.zip", &first), bad] });
+    let new = json!({ "plugins": [entry("p", "Helper", "1.10", "second.zip", &second)] });
+    let url = fake::serve(vec![
+        ("old.json", old.to_string().into_bytes()),
+        ("new.json", new.to_string().into_bytes()),
+        ("first.zip", first),
+        ("second.zip", second),
+    ]);
+
+    cx.dispatch_action(ShowSettings);
+    cx.run_until_parked();
+    let shown = this.read_with(cx, |this, _| this.preferences.upgrade().unwrap());
+    shown.update_in(cx, |shown, window, cx| shown.search_for("marketplace", window, cx));
+    cx.run_until_parked();
+    assert_eq!(shown.read_with(cx, |shown, _| shown.section()), "Plugins");
+    let page = shown.read_with(cx, |shown, _| shown.plugins.clone());
+    let load = |list: &str, cx: &mut VisualTestContext| {
+        let address = format!("{url}{list}");
+        page.update_in(cx, |page, window, cx| {
+            page.market.list.update(cx, |input, cx| input.set_value(address, window, cx));
+            page.show_market(true, cx);
+            page.load_list(cx);
+        });
+        super::terminal::until(cx, |cx| page.read_with(cx, |page, _| page.market.fetching.is_none()));
+        cx.run_until_parked();
+    };
+    let get = |id: &str, cx: &mut VisualTestContext| {
+        page.update_in(cx, |page, window, cx| page.fetch(id, window, cx));
+        super::terminal::until(cx, |cx| page.read_with(cx, |page, _| page.market.fetching.is_none()));
+        cx.run_until_parked();
+    };
+    let versions = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| Installed::of(cx).list.iter().map(|one| one.version.clone()).collect::<Vec<_>>())
+    };
+
+    load("old.json", cx);
+    page.update_in(cx, |page, window, cx| {
+        assert_eq!(page.market.offers.len(), 2, "{:?}", page.market.said);
+        page.market.search.update(cx, |search, cx| search.set_value("help", window, cx));
+    });
+    page.read_with(cx, |page, cx| assert_eq!(page.market.found(cx).len(), 1));
+    assert!(cx.debug_bounds("offer-0").is_some());
+
+    // What is not what the list says is not even asked about.
+    get("bad", cx);
+    assert!(!cx.has_pending_prompt());
+    assert!(page.read_with(cx, |page, _| page.market.said.clone().unwrap().contains("checksum")));
+
+    for (answer, installed) in [("Cancel", vec![]), ("Install", vec!["1.0"])] {
+        get("p", cx);
+        let (title, question) = cx.pending_prompt().unwrap();
+        assert_eq!(title, "Install Helper 1.0?");
+        for part in ["ridercraft-no-such-program", "all your files", "Go For It", "a file is saved", "hey, cw"] {
+            assert!(question.contains(part), "{part} in {question}");
+        }
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        assert_eq!(versions(cx), installed);
+    }
+    // It is there, but off.
+    page.update(cx, |page, cx| {
+        assert!(page.on().is_empty());
+        page.turn("p", true, cx);
+    });
+
+    load("new.json", cx);
+    get("p", cx);
+    assert_eq!(cx.pending_prompt().unwrap().0, "Update Helper from 1.0 to 1.10?");
+    cx.simulate_prompt_answer("Update");
+    cx.run_until_parked();
+    assert_eq!(versions(cx), ["1.10"]);
+    assert_eq!(page.read_with(cx, |page, _| page.on().len()), 1, "an update stays on");
+
+    page.update_in(cx, |page, window, cx| page.ask_remove(window, cx));
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    assert!(versions(cx).is_empty());
+
+    // The address is kept with the other settings.
+    load("gone.json", cx);
+    assert!(page.read_with(cx, |page, _| page.market.said.clone().unwrap().contains("404")));
+    shown.update_in(cx, |shown, window, cx| shown.save(window, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| Settings::of(cx).plugin_list.clone()), format!("{url}gone.json"));
 }

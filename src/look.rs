@@ -67,6 +67,8 @@ pub const STOP_LINE: Shade = Shade(0x4a2421, 0xfae6e6);
 pub const SAME: Shade = Shade(0x373b39, 0xedebfc);
 pub const SAME_WRITTEN: Shade = Shade(0x402f33, 0xfce8f4);
 pub const AT: Shade = Shade(0xf2c55c, 0xffaf0f);
+/// The number on a bookmark.
+pub const ON_MARK: Shade = Shade(0x191a1c, 0x000000);
 pub const AT_LINE: Shade = Shade(0x6b4c1b, 0xffe8a8);
 pub const CALLER_LINE: Shade = Shade(0x2b3a4f, 0xd4e2ff);
 /// What stands beside code: boxes with the names of parameters and with types,
@@ -117,6 +119,11 @@ pub const FOCUS: Shade = Shade(0x3871e1, 0x3871e1);
 pub const NAME: Shade = Shade(0xe0956a, 0x7d3c3c);
 pub const STRING: Shade = Shade(0xc9a26d, 0x8c6c41);
 pub const NUMBER: Shade = Shade(0xed94c0, 0xab2f6b);
+/// The other colours of code, for files that `ink` colours.
+pub const KEYWORD: Shade = Shade(0x6c95eb, 0x0f54d6);
+pub const MEMBER: Shade = Shade(0x66c3cc, 0x0093a1);
+pub const COMMENT: Shade = Shade(0x85c46c, 0x248700);
+pub const TYPE: Shade = Shade(0xc191ff, 0x6b2fba);
 /// Methods that are not the user's own.
 pub const OUTSIDE: Shade = Shade(0x9876aa, 0x6b2fba);
 pub const RUNS: Shade = Shade(0x57965c, 0x338555);
@@ -254,8 +261,21 @@ pub fn features(cx: &App) -> FontFeatures {
 
 /// Takes over the size that the user chose for code.
 pub fn resize(cx: &mut App) {
-    let size = px(Settings::of(cx).code_size);
-    Theme::update(cx, |theme| theme.mono_font_size = size);
+    let (size, font) = (px(Settings::of(cx).code_size), code_font(cx));
+    Theme::update(cx, |theme| {
+        theme.mono_font_size = size;
+        theme.mono_font_family = font;
+    });
+}
+
+/// The font that came with the program.
+pub const CODE_FONT: &str = "JetBrains Mono";
+
+fn code_font(cx: &App) -> SharedString {
+    match Settings::of(cx).code_font.trim() {
+        "" => CODE_FONT.into(),
+        font => font.to_string().into(),
+    }
 }
 
 pub fn apply(cx: &mut App) {
@@ -264,6 +284,7 @@ pub fn apply(cx: &mut App) {
         log::error!("fonts: {error:#}");
     }
     teach();
+    crate::kinds::start(cx);
     repaint(cx);
 }
 
@@ -324,13 +345,13 @@ pub fn repaint(cx: &mut App) {
         Look::System => matches!(cx.window_appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight),
     };
     LIGHT.set(light);
-    let code_size = px(Settings::of(cx).code_size);
+    let (code_size, font) = (px(Settings::of(cx).code_size), code_font(cx));
     Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     Theme::update(cx, |theme| {
         let hsla = |shade: Shade| -> Hsla { shade.rgb().into() };
         theme.font_family = "Inter".into();
         theme.font_size = px(TEXT_SIZE);
-        theme.mono_font_family = "JetBrains Mono".into();
+        theme.mono_font_family = font;
         theme.mono_font_size = code_size;
         let code = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         code.editor_background = Some(hsla(PANEL));

@@ -115,13 +115,29 @@ main menu.
 The list beside the run button has a configuration for each profile in `launchSettings.json`, or for
 each project that has none. **Edit Configurations…** in it changes their arguments, working directory,
 environment and framework, or makes your own. The program runs in a terminal, where it can ask you for
-input.
+input. Several can run beside each other: each has a tab in the Run panel, and Stop asks which one to
+end. Only one is debugged at a time.
+
+**Before launch** in the same dialog lists what is done first, in order: build the project or the whole
+solution, run another configuration and wait for it, or run any program. If one fails, nothing starts.
+A **compound** (in the menu of the + button) starts several configurations together.
+
+**Build**, **Rebuild** and **Clean** are in the menu of the solution and of each project in the explorer;
+Shift+F6 builds the project of the file you are in. The Output panel shows each project, and each
+framework of it, with its errors, warnings and time, and beside it the text that `dotnet` printed, in
+which a click on a place opens it.
 
 ### Packages
 
 The NuGet panel, also **Manage NuGet Packages** on a project, lists the packages of the solution with
 their newer versions and known vulnerabilities. Search in it to install another, in one project or in
-all of them. It uses the package sources that `dotnet` is set up with.
+all of them, and choose there which source to look in.
+
+**Settings | Tools | NuGet Sources and Caches** lists the package sources of the solution's
+`nuget.config`, the user's and the computer's, and adds, changes, turns off and removes those of the
+first two. On Windows a password is locked up in the file, so that only the same user can read it;
+elsewhere, name an environment variable as `%NAME%`. The same page shows how large NuGet's caches are
+and clears them.
 
 ### Debugging
 
@@ -172,7 +188,9 @@ that were open last. Type the name of a live template, such as `foreach` or `pro
 fill it in; Tab goes on to its next place. The settings have the list of templates, where you can
 change them and add your own.
 
-The settings also have a light theme, and the Keymap page, where every command can get other keys.
+The settings also have a light theme, and the Keymap page. Choose there between the keys of Visual
+Studio, IntelliJ IDEA, ReSharper and Visual Studio Code, and give any command keys of your own, which
+stay when you choose another keymap. Keys that two commands have are marked.
 
 ### Languages
 
@@ -181,7 +199,47 @@ for WPF and Avalonia is completed from the assemblies of the project, so build i
 controls listed. Project files know what MSBuild does, and any XML is checked while you type. Visual
 Basic only has colours.
 
+### HTTP requests
+
+Write requests in a `.http` or `.rest` file, with `###` between them, and click the mark beside one or
+press Ctrl+Enter in it to send it. `@name = value` gives a variable for `{{name}}`; others come from
+the environment that is chosen in the HTTP panel, out of `http-client.env.json` and
+`http-client.private.env.json`, or are made up, such as `{{$uuid}}` and `{{$timestamp}}`. The panel keeps
+the last hundred answers. Scripts in `< {% %}` and `> {% %}` are not run, and the status bar says so.
+
+### Databases
+
+The Database panel shows what is in SQLite, PostgreSQL, SQL Server and MySQL databases; **+** adds one.
+Double-click a table for its rows. Double-click a cell or press Enter to change it; new, changed and
+deleted rows only reach the database when you submit them, all or none. A console is an `.sql` file that
+completes the names in the database: Ctrl+Enter runs the statement at the cursor, or what is selected.
+Any other `.sql` file does the same once a data source is chosen for it. Rows can be exported as CSV or
+JSON.
+
+Passwords are kept in Windows Credential Manager, or only until RiderCraft closes, and never written to
+a file.
+
+### Docker
+
+The Docker panel lists the containers, compose projects, images, volumes and networks of the engine on
+this computer, through the `docker` command, which has to be installed. Right-click a row, or choose it
+and use the buttons, to start, stop, restart or remove it, to follow its logs, or to open a shell in a
+Linux container. Compose files in the solution's and its projects' folders are listed too. In the
+explorer, right-click a Dockerfile to build its image, or a compose file to run it; the output is in the
+terminal.
+
+### Publishing
+
+Right-click a project and choose **Publish…** to put it in a folder, or in a container image of the
+engine on this computer. How it is done (configuration, runtime, self-contained, single file, trimming,
+ReadyToRun) is kept in `Properties/PublishProfiles/*.pubxml`, which Rider, Visual Studio and
+`dotnet publish` read too. `dotnet` runs in the terminal; close its tab to stop it.
+
 ### Files
+
+Saving takes the spaces off the ends of the lines you changed. It can also reformat the file or clean it
+up: **Settings | Tools | Actions on Save**. How deep code is indented comes from `.editorconfig`, then
+from the file itself, then from the settings.
 
 Files are saved when you switch to another program, unless that program changed them; the settings
 can turn this off.
@@ -201,6 +259,10 @@ A plugin is a folder with a `plugin.json` and, mostly, a program in any language
 live templates and lists of places, and change text. **Settings | Plugins** installs one from a folder.
 It does nothing until you turn it on there: its program can do on your computer whatever you can.
 
+The page also has a marketplace: give it the address of a list of plugins, and search, install, update
+and remove them there. There is no public list yet; anyone can put one on a server. A plugin is checked
+against its checksum in the list, and a question says what it may do before it is installed.
+
 [docs/plugins.md](docs/plugins.md) says how to write one, and
 [examples/plugins/todo](examples/plugins/todo) lists the TODO comments of a solution. Plugins made for
 Rider do not work.
@@ -208,22 +270,26 @@ Rider do not work.
 ## Shortcuts
 
 <details>
-<summary><b>As they come; the settings can change them</b></summary>
+<summary><b>With the keymap of Visual Studio; the settings have others and can change each</b></summary>
 <br>
 
 | Shortcut | |
 | --- | --- |
 | F5 | Debug the chosen configuration, or go on after a stop |
 | Ctrl+F5 | Run without the debugger |
+| Ctrl+Alt+Shift+Insert | New scratch file, with the selected text |
 | Ctrl+Alt+P | Attach to a running .NET program |
 | Shift+F5 | Stop |
+| Ctrl+Shift+B | Build the solution |
+| Shift+F6 | Build the project of the open or selected file |
 | Alt+F12 | Show the terminal and type there, or hide it |
 | F9 | Set or remove a breakpoint |
 | F10, F11, Shift+F11 | Step over, into, out |
 | Ctrl+F10 | Run to the cursor |
 | Ctrl+Shift+F10 | Go on from the cursor, without running what is between |
 | Alt+F10 | Apply code changes to the running program |
-| Ctrl+T | Search everywhere: types, members and files |
+| Ctrl+T | Search everywhere: types, members, files, actions and settings; Tab goes to the next tab |
+| Ctrl+Shift+A, Alt+Shift+T | The same, on the tab of actions or symbols |
 | Ctrl+E | Files that were open last |
 | Ctrl+Shift+F | Find text in all files, also with regular expressions |
 | Ctrl+Shift+H | Replace in all files; Alt+A replaces every match |
@@ -232,6 +298,10 @@ Rider do not work.
 | F12 | Go to definition |
 | Ctrl+F12 | Go to implementation |
 | Shift+F12 | Find usages |
+| Ctrl+K, Ctrl+T | Call hierarchy: who calls the member at the cursor, and what it calls |
+| Ctrl+K, Ctrl+K | Set or remove a bookmark |
+| Ctrl+K, Ctrl+N / Ctrl+K, Ctrl+P | Next, previous bookmark |
+| Ctrl+Shift+0 … 9, Ctrl+0 … 9 | Set or remove a bookmark with a number, and go to it |
 | Alt+\ | Members of the open file |
 | F2 or Ctrl+R, Ctrl+R | Rename in the whole solution |
 | F2, Delete in the explorer | Rename or delete the selected file, folder or project |
@@ -244,6 +314,7 @@ Rider do not work.
 | Shift+Alt+., Shift+Alt+; | Also select the next, or every, place with the same text |
 | Shift+Alt+=, Shift+Alt+- | Grow the selection by syntax, and shrink it again |
 | Tab, Shift+Tab | Fill in a live template, and go between its places |
+| Ctrl+Enter | Send the request at the cursor in a `.http` file, or run the statement in an `.sql` file |
 | Ctrl+Alt+K | Commit |
 | Ctrl+Shift+K | Push |
 | Alt+9 | The log of commits |

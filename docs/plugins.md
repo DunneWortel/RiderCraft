@@ -38,6 +38,39 @@ Only `id` is required.
 | `events` | What the program wants to hear of: `solution`, `opened`, `saved`, `built`. With any of them it starts with RiderCraft, otherwise at its first command |
 | `snippets` | Live templates. `place` is `statement`, `member`, `type` or `anywhere`; `$1` and `${1:text}` are filled in, and the cursor ends at `$0` |
 
+## A list of plugins
+
+**Settings | Plugins | Marketplace** installs from a list: a JSON file on any web server. RiderCraft knows
+no public one; enter the address of yours there. It has to start with `https://`, or be on the same
+computer, such as `http://127.0.0.1:8000/plugins.json`.
+
+```json
+{
+  "plugins": [
+    {
+      "id": "todo",
+      "name": "TODO List",
+      "version": "1.0.0",
+      "description": "Lists the TODO comments of the solution.",
+      "author": "You",
+      "download": "todo-1.0.0.zip",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    }
+  ]
+}
+```
+
+| Field | |
+| --- | --- |
+| `id`, `version` | The same as in the `plugin.json` of the plugin. If an id is there more than once, the latest version counts |
+| `download` | A zip file with the plugin's folder, or with what is in it. It can start at the address of the list |
+| `sha256` | The checksum of the zip file, such as from `sha256sum` or `certutil -hashfile todo-1.0.0.zip SHA256` |
+| `api` | Optional, as in `plugin.json`: plugins that need a newer RiderCraft are not listed |
+
+Entries without `id`, `version`, `download` or `sha256` are left out. Nothing is unpacked if the checksum
+is not the right one, and nothing is installed before the user has read what the plugin may do and said
+yes. The checksum protects the download, not the list: whoever can change the list can change both.
+
 ## Messages
 
 Each message is JSON on one line, in the form of [JSON-RPC 2.0](https://www.jsonrpc.org/specification).

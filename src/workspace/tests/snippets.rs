@@ -71,6 +71,10 @@ fn templates_are_in_the_menu(cx: &mut TestAppContext) {
         cursor_at(&this, 4, 8, cx);
         cx.simulate_input("cw");
         server.answer("textDocument/completion", json!({ "isIncomplete": false, "items": [] }), cx);
+        this.read_with(cx, |this, cx| {
+            let menu = this.documents[0].editor.read(cx).completion_menu_state();
+            assert_eq!(crate::kinds::offered(menu.items[0].kind), crate::icons::SNIPPET);
+        });
         cx.simulate_keystrokes(key);
         cx.run_until_parked();
         cx.simulate_input("1");

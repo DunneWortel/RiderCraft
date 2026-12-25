@@ -345,6 +345,13 @@ impl Workspace {
             let freed = plan.gone.contains(to) || plan.moves.iter().any(|(other, _)| other == to && other != from);
             anyhow::ensure!(freed || files::is_free(from, to), "{} is there already", to.display());
         }
+        let rewritten: Vec<_> = plan.elsewhere.iter().map(|file| file.path.clone()).collect();
+        let keep = |this: &Self, why: &str| {
+            if let Some(Err(error)) = this.versions.store.as_ref().map(|store| store.keep_files(&rewritten, why)) {
+                log::warn!("local history: {error:#}");
+            }
+        };
+        keep(self, "Before the refactoring");
         // New files first: what moves there must not vanish if that fails.
         let mut listed = !plan.moves.is_empty() || !plan.gone.is_empty();
         for file in plan.elsewhere.iter().filter(|file| file.stamp.is_none()) {
@@ -361,6 +368,7 @@ impl Workspace {
                 Err(error) => failed.push(format!("{} ({error})", path.display())),
             }
         }
+        keep(self, "Refactored");
         // The files that are not open are on disk already. Text that was
         // unsaved before stays the user's to save.
         let mut save = Vec::new();
@@ -383,6 +391,9 @@ impl Workspace {
                 }
             }
             for path in gone {
+                if let Some(Err(error)) = this.versions.store.as_ref().map(|store| store.keep_deleted(&path)) {
+                    log::warn!("local history: {error:#}");
+                }
                 match files::delete(&path) {
                     Ok(()) => this.forget(&path, window, cx),
                     Err(error) => failed.push(format!("{} ({error:#})", path.display())),
