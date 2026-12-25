@@ -60,6 +60,8 @@ impl Sample {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ridercraft-test-{}-{number}", std::process::id()));
+        // What a program with the same id left behind.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("App").join("Models")).unwrap();
         let sample = Self(dir);
         sample.write("Sample.slnx", r#"<Solution><Project Path="App/App.csproj" /></Solution>"#);
